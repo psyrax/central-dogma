@@ -61,6 +61,17 @@ impl Escucha {
         }
     }
 
+    /// El modo por su nombre corto (el de `memorias.toml`): auto, am, nfm, wfm.
+    pub fn de_nombre(nombre: &str) -> Option<Escucha> {
+        match nombre {
+            "auto" => Some(Escucha::Auto),
+            "am" => Some(Escucha::Am),
+            "nfm" => Some(Escucha::Nfm),
+            "wfm" => Some(Escucha::Wfm),
+            _ => None,
+        }
+    }
+
     /// El modo que le toca a un plan por su modulación; lo que no es voz ni radiodifusión, auto.
     pub fn de_modulacion(modulacion: &str) -> Escucha {
         match modulacion.to_lowercase().as_str() {

@@ -108,6 +108,33 @@ receptor; solo acepta `GET`.
 
   Con el servicio: `sh servicio/instalar-web.sh --datos-de-vuelos --mapa` (y `--sin-datos-de-vuelos`, `--sin-mapa`).
 
+## Sin pantalla, desde otra computadora
+
+Un deck sin monitor (`dogma --sin-pantalla`) se maneja y **se oye** desde otra computadora con `dogma-remoto`. Todo
+viaja por ssh: no se abre ningún puerto y el deck no guarda llaves nuevas. El cliente corre `ssh <deck> dogma --ctl …`
+para las órdenes, `dogma --ctl-estado` para el estado en vivo (una línea JSON por cambio o por segundo) y
+`dogma --ctl-audio` para el sonido de la señal fija (PCM S16LE mono, 48 kHz de fábrica; `--tasa 16000` para enlaces
+delgados). El audio admite dos oyentes a la vez; al tercero se le dice que está ocupado. Un oyente lento no frena al
+receptor (se le tira lo viejo) y el sonido del deck no cambia porque alguien escuche desde fuera. Lo que llega no se
+graba: se reproduce con `ffplay`, `play`, `pw-play`, `aplay` o `paplay`, el primero que haya.
+
+```sh
+# En el deck (por ssh), sin pantalla
+cd ~/Code/central-dogma && ./target/release/dogma --sin-pantalla --vueltas 0 --base ~/dogma/dogma.db
+
+# Desde la otra computadora (compila sin soapy ni pantalla: cargo build --release --bin dogma-remoto)
+dogma-remoto terminal-dogma estado
+dogma-remoto terminal-dogma sintonizar 96.1
+dogma-remoto terminal-dogma dial mover -2          # también: dial paso|modo|silenciador|buscar, memoria …, volumen …
+dogma-remoto terminal-dogma escuchar 96.1          # fija, suena aquí hasta Ctrl-C y al salir suelta (salvo --dejar)
+dogma-remoto terminal-dogma                        # consola: estado en vivo y las teclas del muro (H ayuda)
+dogma-remoto --ssh "mi-ssh ssh" terminal-dogma estado
+```
+
+La salida es 0 si el deck aceptó, 1 si dijo que no y 3 si no se llegó (ssh, dogma apagado, versión anterior, sin
+reproductor); cada caso dice qué hacer. `--deck-bin` cambia la ruta de `dogma` en el deck (de fábrica
+`~/Code/central-dogma/target/release/dogma`) y `--sin-sonido` mide nivel y tono en vez de sonar.
+
 ## Equipo
 
 - Raspberry Pi 500+ (sirve cualquier Linux arm64 o x86-64 con SoapySDR).
@@ -188,6 +215,8 @@ flowchart LR
     T --> P[pantalla.rs · muro]
     T --> C[control.rs · socket Unix]
     C --> CLI[dogma --ctl]
+    C --> RA[remoto.rs · audio y estado hacia afuera]
+    RA -. ssh .-> REM[dogma-remoto]
     R --> W[dogma-web]
     CAP --> W
     C --> W
@@ -205,6 +234,7 @@ flowchart LR
 | Muro | `src/pantalla.rs`, `src/pantalla/` (POSICIÓN sin fix y la mascota), `src/mascota.rs`, `src/tablero.rs` |
 | Control y agente | `src/control.rs`, `src/memoria.rs`, `src/bin/deck.rs`, `servicio/agente/` |
 | Web | `src/web.rs`, `src/web/`, `src/bin/dogma-web.rs` |
+| Sin pantalla, desde otra computadora | `src/remoto.rs`, `src/bin/dogma-remoto.rs` |
 | Seguro del teclado (Pi 500+) | `src/candado.rs`, `src/bin/dogma-candado.rs` |
 
 ## Límites

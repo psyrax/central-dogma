@@ -156,8 +156,21 @@ struct Args {
 
     /// Manda una orden al dogma que ya está corriendo y sale. Órdenes: estado | pantalla <nombre> |
     /// rotar | fijar <MHz> | barrer | audio si|no | aviso <texto> | boletin [id]
-    #[arg(long, value_name = "ORDEN", num_args = 1..)]
+    #[arg(long, value_name = "ORDEN", num_args = 1.., allow_hyphen_values = true)]
     ctl: Option<Vec<String>>,
+
+    /// Vuelca a la salida estándar el sonido de la señal fija del dogma que está corriendo, en PCM
+    /// crudo S16LE mono a esta tasa (48000, 24000, 16000, 12000 u 8000; sin valor, 48000), hasta
+    /// que alguien cierre. La cabecera JSON sale por stderr. Es lo que abre `dogma-remoto escuchar`
+    /// por ssh; no graba nada.
+    #[arg(long, value_name = "TASA", num_args = 0..=1, default_missing_value = "48000", conflicts_with = "ctl")]
+    ctl_audio: Option<u32>,
+
+    /// Imprime el estado del dogma que está corriendo, una línea JSON cada vez que cambia o cada
+    /// segundo, y atiende órdenes que lleguen por la entrada estándar (una por línea; su respuesta
+    /// sale como {"respuesta": …}). Es la conexión de la consola de `dogma-remoto`.
+    #[arg(long, conflicts_with_all = ["ctl", "ctl_audio"])]
+    ctl_estado: bool,
 
     /// Tabla de canales de televisión: busca el piloto de cada canal ATSC, mide cuáles llegan y sale.
     #[arg(long)]
@@ -219,6 +232,17 @@ fn correr() -> Result<()> {
     if let Some(orden) = &args.ctl {
         println!("{}", dogma::control::pedir(&dogma::control::ruta(), &orden.join(" "))?);
         return Ok(());
+    }
+    if let Some(tasa) = args.ctl_audio {
+        if !dogma::remoto::TASAS.contains(&tasa) {
+            bail!("--ctl-audio {tasa}: la tasa es una de {}", dogma::remoto::TASAS.map(|t| t.to_string()).join(", "));
+        }
+        let mut salida = std::io::stdout().lock();
+        return dogma::remoto::volcar_audio(&dogma::control::ruta(), tasa, &mut salida, &mut std::io::stderr());
+    }
+    if args.ctl_estado {
+        let salida: Arc<Mutex<dyn std::io::Write + Send>> = Arc::new(Mutex::new(std::io::stdout()));
+        return dogma::remoto::sesion_estado(&dogma::control::ruta(), std::io::BufReader::new(std::io::stdin()), salida);
     }
     let mut cfg = Config::leer(&args.bandas)?;
     // Ajustes de la pantalla encima de bandas.toml; las banderas mandan sobre los dos.
@@ -354,6 +378,12 @@ fn correr() -> Result<()> {
     });
     let tablero = Tablero::nuevo(&cfg);
     tablero.seleccionar(&seleccion);
+    // Las memorias del sintonizador para el control (`memoria …`), las mismas que lee el muro.
+    tablero.memorias_de(dogma::sintonizador::Fuentes {
+        propias: dogma::bandas::expandir(&args.memorias),
+        base: (!args.sin_registro).then(|| PathBuf::from(&args.base)),
+        cfg: cfg.clone(),
+    });
     if let Some(mhz) = args.fijar {
         let senal = catalogo.exacta(mhz).cloned().unwrap_or_else(|| Senal::manual(mhz, 200.0));
         if !senal.sintonizable() {

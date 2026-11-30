@@ -154,23 +154,27 @@ pub fn estancias_con(
         // Una escucha a pedido (`deck escuchar`) necesita el receptor: se sale, el motor la graba y vuelve aquí.
         let sigue = || !parar.load(Ordering::SeqCst) && !tablero.escucha_pendiente() && !tablero.busqueda_pendiente() && tablero.objetivo().as_ref() == Some(&senal);
         while sigue() {
-            if tablero.audio_pedido().0 {
-                match Modo::de(&senal) {
-                    Some(modo) => {
-                        if let Err(e) = oir(fuente, cfg, tablero, &sigue, &senal, &v, modo, destino, &mut lecturas, &mut bitacora) {
-                            // Un fallo del radio no se puede ignorar; uno del sonido solo lo apaga.
-                            if format!("{e:#}").contains("SIN RADIO") {
-                                tablero.audio_activo(false);
-                                return Err(e);
-                            }
-                            eprintln!("dogma: SIN AUDIO: {e:#}");
-                            tablero.audio_fallo(format!("{e:#}"));
+            // Suena si lo pidió quien está frente al deck o si hay un oyente remoto (`dogma-remoto`).
+            let pedido = tablero.audio_pedido().0;
+            match Modo::de(&senal) {
+                Some(modo) if pedido || tablero.oyentes_remotos() > 0 => {
+                    if let Err(e) = oir(fuente, cfg, tablero, &sigue, &senal, &v, modo, destino, &mut lecturas, &mut bitacora) {
+                        // Un fallo del radio no se puede ignorar; uno del sonido solo lo apaga.
+                        if format!("{e:#}").contains("SIN RADIO") {
+                            tablero.audio_activo(false);
+                            return Err(e);
                         }
-                        tablero.audio_activo(false);
+                        eprintln!("dogma: SIN AUDIO: {e:#}");
+                        tablero.audio_fallo(format!("{e:#}"));
                     }
-                    None => tablero.audio_fallo("esta señal es digital: no hay sonido que oír".into()),
+                    tablero.audio_activo(false);
+                    continue;
                 }
-                continue;
+                None if pedido => {
+                    tablero.audio_fallo("esta señal es digital: no hay sonido que oír".into());
+                    continue;
+                }
+                _ => {}
             }
             let t0 = Instant::now();
             let completo = barrer(fuente, &v.plan, &cfg.deteccion, bloques)?;
@@ -252,24 +256,40 @@ fn oir(
     let g = geometria(&v.plan, fuente.tasa());
     let centro = g.centros[0];
     let elegida = tablero.audio_salida();
-    let mut salida = Salida::abrir(&crate::ajustes::destino_para(destino, &elegida)?)?;
+    // El sonido del deck solo si se pidió ahí: un oyente remoto no enciende la bocina.
+    let local = tablero.audio_pedido().0;
+    let mut salida = if local { Some(Salida::abrir(&crate::ajustes::destino_para(destino, &elegida)?)?) } else { None };
     let mut demod = Demodulador::nuevo(modo, fuente.tasa(), senal.hz() - centro);
     let mut esp = Espectrometro::nuevo(g.n);
     // Bloques de ~20 ms: alcanza para un espectro y no se nota en el sonido.
     let n = (g.n * cfg.bloques(g.n)).max((fuente.tasa() / 50.0) as usize).div_ceil(g.n) * g.n;
     let mut muestras = vec![Complex32::default(); n];
     fuente.sintonizar(centro)?;
-    tablero.audio_activo(true);
-    println!("audio: {} en {:.4} MHz", modo.rotulo().to_lowercase(), senal.mhz);
+    tablero.audio_activo(local);
+    println!("audio: {} en {:.4} MHz{}", modo.rotulo().to_lowercase(), senal.mhz, if local { "" } else { " (solo para el oyente remoto)" });
     let mut medido: Option<Instant> = None;
     let mut presente = false;
+    let mut pleno = Vec::new();
+    // Sin bocina nada marca el paso: un radio de verdad entrega a su ritmo, pero una fuente
+    // sintética o una captura correrían sin freno y le mandarían al oyente remoto más sonido del
+    // que cabe en tiempo real. Se espera lo que falte para ir al ritmo de la tasa.
+    let (inicio, mut leidas) = (Instant::now(), 0u64);
     loop {
         let (pedido, volumen) = tablero.audio_pedido();
-        // Si en AJUSTES se eligió otra salida, se cierra esta y quien llama la vuelve a abrir.
-        if !pedido || !sigue() || tablero.audio_salida() != elegida {
+        let remotos = tablero.oyentes_remotos() > 0;
+        // Si en AJUSTES se eligió otra salida, se cierra esta y quien llama la vuelve a abrir. Lo
+        // mismo si el sonido del deck se encendió o se apagó mientras había un oyente remoto.
+        if pedido != local || !(pedido || remotos) || !sigue() || (local && tablero.audio_salida() != elegida) {
             return Ok(());
         }
         fuente.leer(&mut muestras)?;
+        leidas += muestras.len() as u64;
+        if salida.is_none() {
+            let debido = std::time::Duration::from_secs_f64(leidas as f64 / fuente.tasa());
+            if let Some(falta) = debido.checked_sub(inicio.elapsed()) {
+                std::thread::sleep(falta);
+            }
+        }
         if medido.is_none_or(|t| t.elapsed() >= PERIODO) {
             medido = Some(Instant::now());
             let (db, piso) = espectro_salto(&mut esp, &muestras, &g, &cfg.deteccion);
@@ -282,6 +302,16 @@ fn oir(
         // En voz, sin señal solo hay ruido fuerte: se calla. La FM de radiodifusión suena siempre.
         // En el sintonizador manual decide su silenciador.
         let silencio = tablero.silenciado(presente, modo == Modo::Wfm);
-        salida.escribir(&demod.procesar(&muestras, volumen, silencio))?;
+        if remotos {
+            // Al oyente remoto le llega a todo volumen (el suyo lo pone él); al deck, con el del
+            // deck y exactamente como sonaba sin oyentes (el recorte se aplica después del volumen).
+            let local = demod.procesar_con_pleno(&muestras, volumen, silencio, Some(&mut pleno));
+            tablero.difusion().publicar(&pleno);
+            if let Some(s) = &mut salida {
+                s.escribir(&local)?;
+            }
+        } else if let Some(s) = &mut salida {
+            s.escribir(&demod.procesar(&muestras, volumen, silencio))?;
+        }
     }
 }

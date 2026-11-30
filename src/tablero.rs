@@ -502,6 +502,17 @@ pub struct Tablero {
     seleccion: Arc<Mutex<EstadoSeleccion>>,
     /// El dial del sintonizador manual. Aparte de `Estado`, por lo mismo.
     dial: Arc<Mutex<crate::sintonizador::Dial>>,
+    /// El sonido de la señal fija hacia los oyentes remotos (`dogma-remoto`). Por lo mismo.
+    difusion: Arc<crate::remoto::Difusion>,
+    /// Las memorias del sintonizador que recorre el control (`memoria …`). El muro lleva las
+    /// suyas; las dos leen el mismo `memorias.toml`. `None` = nadie dijo de dónde salen.
+    memorias: Arc<Mutex<Option<MemoriasControl>>>,
+}
+
+/// Las memorias del sintonizador vistas desde el control, y cuándo se consultó la base.
+pub struct MemoriasControl {
+    pub lista: crate::sintonizador::Lista,
+    pub consultada: Option<Instant>,
 }
 
 /// Qué planes y turnos se barren: lo que hay, lo elegido en AJUSTES y lo que pidió el control.
@@ -605,6 +616,8 @@ impl Tablero {
             ganancia: Default::default(),
             seleccion: Arc::new(Mutex::new(seleccion)),
             dial: Arc::new(Mutex::new(dial)),
+            difusion: Default::default(),
+            memorias: Default::default(),
         }
     }
 
@@ -917,6 +930,22 @@ impl Tablero {
 
     pub fn audio_volumen(&self, pasos: i32) {
         self.cambiar(PRONTO, |e| e.audio.volumen = (e.audio.volumen as i32 + pasos).clamp(0, crate::audio::VOLUMEN_MAX as i32) as u8);
+    }
+
+    /// Pone el volumen del deck (0 a 10) tal cual.
+    pub fn audio_volumen_a(&self, volumen: u8) {
+        self.cambiar(PRONTO, |e| e.audio.volumen = volumen.min(crate::audio::VOLUMEN_MAX));
+    }
+
+    /// El reparto del sonido a los oyentes remotos.
+    pub fn difusion(&self) -> Arc<crate::remoto::Difusion> {
+        self.difusion.clone()
+    }
+
+    /// Cuántos oyentes remotos hay ahora. Con alguno, la señal fija se demodula aunque el
+    /// sonido del deck esté apagado.
+    pub fn oyentes_remotos(&self) -> usize {
+        self.difusion.oyentes()
     }
 
     pub fn audio_salida(&self) -> String {
@@ -1346,6 +1375,16 @@ impl Tablero {
         } else {
             !radiodifusion && !presente
         }
+    }
+
+    /// De dónde salen las memorias que recorre el control (`memorias.toml` y la base).
+    pub fn memorias_de(&self, fuentes: crate::sintonizador::Fuentes) {
+        *candado(&self.memorias) = Some(MemoriasControl { lista: crate::sintonizador::Lista::nueva(fuentes), consultada: None });
+    }
+
+    /// Trabaja con las memorias del control. `None` = no se dijo de dónde salen.
+    pub fn con_memorias<R>(&self, f: impl FnOnce(&mut MemoriasControl) -> R) -> Option<R> {
+        candado(&self.memorias).as_mut().map(f)
     }
 
     // ------------------------------------------------------------ qué se barre

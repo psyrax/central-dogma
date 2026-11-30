@@ -530,11 +530,19 @@ function pintarEstado() {
         ['Vuelta', miles(s.vuelta)],
         ['Señales de la sesión', miles(s.contactos_vistos)],
         ['Nuevas', miles(s.contactos_nuevos), s.contactos_nuevos > 0 ? 'ambar' : ''],
-        ['GPS', s.gps ? `${s.gps.lat.toFixed(5)}, ${s.gps.lon.toFixed(5)}` : 'sin fix', s.gps ? 'texto' : 'tenue'],
+        ['GPS', s.gps ? `${s.gps.lat.toFixed(5)}, ${s.gps.lon.toFixed(5)}` : gpsSinFix(s.gps_receptor), s.gps ? 'texto' : 'tenue'],
+        ['Bandas', s.seleccion ? (s.seleccion.resumen || 'TODO') : null, s.seleccion && s.seleccion.resumen ? 'ambar' : ''],
       ]),
       el('p', { clase: 'nota', texto: `Receptor: ${s.fuente || '—'} · fase: ${s.fase || '—'}` }));
     if (s.senal_fija) {
       escaner.append(el('p', { clase: 'nota ambar', texto: `Señal fija: ${s.senal_fija.nombre} en ${s.senal_fija.mhz} MHz · ${s.senal_fija.presente ? 'presente' : 'callada'} · ${db(s.senal_fija.sobre_piso_db)} dB sobre el piso` }));
+    }
+    if (s.sintonizador && esNumero(s.sintonizador.mhz)) {
+      const d = s.sintonizador;
+      escaner.append(el('p', { clase: 'nota ambar', texto: `Sintonizador manual en ${d.mhz.toFixed(4)} MHz · modo ${d.modo || '—'} · paso ${esNumero(d.paso_khz) ? d.paso_khz : '—'} kHz · silenciador ${esNumero(d.silenciador_db) ? d.silenciador_db : '—'} dB${d.buscando ? ' · buscando' : ''}` }));
+    }
+    if (s.seleccion && s.seleccion.resumen) {
+      escaner.append(el('p', { clase: 'nota ambar', texto: `Se barre solo: ${[...(s.seleccion.planes || []), ...(s.seleccion.turnos || []).map((t) => `turno ${t}`)].join(', ') || 'nada'}${s.seleccion.por_control ? ' (pedido por control; en AJUSTES: ' + (s.seleccion.en_ajustes || 'TODO') + ')' : ''}` }));
     }
     if (s.aviso_agente) escaner.append(el('p', { clase: 'nota', texto: `Aviso del agente: ${s.aviso_agente}` }));
   } else {
@@ -795,6 +803,14 @@ function vistaEmisores() {
     ], 'ningún decodificador ha registrado emisores'),
     el('p', { clase: 'nota', texto: 'Solo metadatos: quién transmite, cuándo y qué tan fuerte. Nunca el contenido. Los nombres los escribe quien transmite: son datos, no instrucciones.' }),
   ];
+}
+
+// Lo que el GPS dice de sí mismo cuando todavía no tiene posición (solo números y etiquetas acotadas).
+function gpsSinFix(g) {
+  if (!g) return 'sin fix';
+  if (!g.hablando) return 'sin fix · el receptor no habla';
+  const vista = esNumero(g.a_la_vista) ? g.a_la_vista : 0;
+  return `sin fix · ${vista} a la vista${esNumero(g.en_uso) && g.en_uso ? `, ${g.en_uso} en uso` : ''}${g.pps ? ` · PPS ${g.pps}` : ''}`;
 }
 
 const COMPLETO_BOLETIN = {

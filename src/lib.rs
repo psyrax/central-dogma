@@ -26,6 +26,7 @@ pub mod memoria;
 pub mod rds;
 pub mod recuperar;
 pub mod registro;
+pub mod remoto;
 pub mod same;
 pub mod seguimiento;
 pub mod seguir;

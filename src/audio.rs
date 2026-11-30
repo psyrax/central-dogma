@@ -163,6 +163,13 @@ impl Demodulador {
     /// Demodula un bloque. `volumen` de 0 a 10. Con `silencio` salen ceros (se conserva el ritmo
     /// para que el reproductor no se quede sin datos).
     pub fn procesar(&mut self, muestras: &[Complex32], volumen: u8, silencio: bool) -> Vec<i16> {
+        self.procesar_con_pleno(muestras, volumen, silencio, None)
+    }
+
+    /// Como `procesar`, y además deja en `pleno` el mismo sonido a todo volumen (para los oyentes
+    /// remotos, que ponen el suyo). El que devuelve es idéntico al de `procesar`: el sonido del
+    /// deck no cambia porque alguien escuche desde fuera.
+    pub fn procesar_con_pleno(&mut self, muestras: &[Complex32], volumen: u8, silencio: bool, mut pleno: Option<&mut Vec<i16>>) -> Vec<i16> {
         // 1. Centrar la señal.
         self.iq.clear();
         for m in muestras {
@@ -209,11 +216,18 @@ impl Demodulador {
         // 4. Llevar a 48 kHz interpolando entre muestras vecinas.
         let avance = self.tasa_sonido / TASA_AUDIO as f64;
         let ganancia = if silencio { 0.0 } else { 0.8 * volumen.min(VOLUMEN_MAX) as f32 / VOLUMEN_MAX as f32 };
+        let ganancia_plena = if silencio { 0.0 } else { 0.8 };
         let mut pcm = Vec::with_capacity((self.son.len() as f64 / avance) as usize + 2);
+        if let Some(p) = pleno.as_deref_mut() {
+            p.clear();
+        }
         for &actual in &self.son {
             while self.pos < 1.0 {
                 let v = self.ultima + (actual - self.ultima) * self.pos as f32;
                 pcm.push((v * ganancia).clamp(-1.0, 1.0).mul_add(32767.0, 0.0) as i16);
+                if let Some(p) = pleno.as_deref_mut() {
+                    p.push((v * ganancia_plena).clamp(-1.0, 1.0).mul_add(32767.0, 0.0) as i16);
+                }
                 self.pos += avance;
             }
             self.pos -= 1.0;

@@ -17,7 +17,20 @@ use std::time::Duration;
 /// Nombres de las pantallas de la rotación, en su orden.
 pub const PANTALLAS: [&str; 7] = ["espectro", "contactos", "bandas", "posicion", "redes", "sistema", "alertas"];
 
-const AYUDA: &str = "órdenes: estado | pantalla <espectro|contactos|bandas|posicion|redes|sistema|alertas> | rotar | fijar <MHz> | barrer | audio <si|no> | aviso <texto> | boletin [id] | escuchar <MHz> [segundos] [ancha] | escucha [id] | seguir <si|no|restaurar> | mascota <auto|reposo|escuchando|analizando|hallazgo|duda|fastidio|alarma|informe|dormida> | solo <todo|aviones|alertas|restaurar|plan o turno…> | sintonizar [MHz]";
+const AYUDA: &str = "órdenes: estado | pantalla <espectro|contactos|bandas|posicion|redes|sistema|alertas> | rotar | fijar <MHz> | barrer | audio <si|no> | aviso <texto> | boletin [id] | escuchar <MHz> [segundos] [ancha] | escucha [id] | seguir <si|no|restaurar> | mascota <auto|reposo|escuchando|analizando|hallazgo|duda|fastidio|alarma|informe|dormida> | solo <todo|aviones|alertas|restaurar|plan o turno…> | sintonizar [MHz] | dial <mover ±pasos|paso mas|menos|kHz|modo auto|am|nfm|wfm|siguiente|silenciador mas|menos|dB|buscar arriba|abajo> | memoria <siguiente|anterior|guardar|borrar|lista> | volumen <0-10|mas|menos>";
+
+/// La orden que pide el flujo de estado: una línea JSON cada vez que cambia, o cada segundo. No
+/// pasa por `atender`: la conexión se queda abierta (ver `servir` y `dogma --ctl-estado`).
+pub const FLUJO_ESTADO: &str = "seguir-estado";
+/// Quienes pueden mirar el flujo de estado a la vez.
+pub const MAX_FLUJOS_ESTADO: usize = 4;
+/// Cada cuánto sale una línea aunque nada cambie, y lo más seguido que sale si todo cambia.
+const FLUJO_CADA: Duration = Duration::from_secs(1);
+const FLUJO_MINIMO: Duration = Duration::from_millis(250);
+/// Contactos recientes que viajan en `estado`.
+const CONTACTOS_EN_ESTADO: usize = 8;
+/// Cada cuánto se vuelve a consultar la base para las memorias del barrido.
+const MEMORIAS_VIGENCIA: Duration = Duration::from_secs(15);
 
 /// Dónde vive el socket: `DOGMA_SOCKET`, o la carpeta de la sesión del usuario, o (sin ella) una
 /// carpeta privada en su casa. Nunca en una carpeta compartida como `/tmp`: ahí otro usuario
@@ -32,13 +45,13 @@ pub fn ruta() -> PathBuf {
     }
 }
 
-fn mi_uid() -> u32 {
+pub(crate) fn mi_uid() -> u32 {
     // SAFETY: getuid no tiene condiciones ni falla.
     unsafe { libc::getuid() }
 }
 
 /// De qué usuario es el proceso del otro lado del socket.
-fn uid_del_otro(c: &UnixStream) -> Option<u32> {
+pub(crate) fn uid_del_otro(c: &UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     let fd = c.as_raw_fd();
     #[cfg(target_os = "linux")]
@@ -155,6 +168,10 @@ pub fn atender(tablero: &Tablero, catalogo: &Catalogo, linea: &str) -> Value {
                 Err(e) => fallo(e),
             }
         }
+        "dial" => dial(tablero, resto),
+        "memoria" => memoria(tablero, catalogo, resto),
+        "volumen" => volumen(tablero, resto),
+        f if f == FLUJO_ESTADO => fallo("seguir-estado es un flujo y no cabe en una respuesta: pídelo con «dogma --ctl-estado»"),
         "mascota" => mascota(tablero, resto),
         "exploracion" | "exploración" => exploracion(tablero, resto),
         "hallazgo" => hallazgo(tablero, resto),
@@ -194,6 +211,9 @@ fn estado(tablero: &Tablero) -> Value {
                 "sobre_piso_db": e.fija.as_ref().map(|f| (f.sobre_piso_db * 10.0).round() / 10.0),
                 "audio": e.audio.pedido,
             })),
+            // El sonido: el del deck (pedido, si de verdad suena, volumen) y el que sale a los oyentes remotos.
+            "audio": json!({ "pedido": e.audio.pedido, "activo": e.audio.activo, "volumen": e.audio.volumen, "aviso": e.audio.aviso, "oyentes_remotos": tablero.oyentes_remotos(), "tope_oyentes": crate::remoto::MAX_OYENTES }),
+            "ultimos_contactos": ultimos_contactos(e),
             "gps": e.posicion.as_ref().and_then(|p| p.vigente()).map(|(lat, lon)| json!({ "lat": lat, "lon": lon })),
             "sondas": e.sondas.iter().map(|s| json!({ "nombre": s.nombre, "corriendo": s.corriendo, "emisores": s.distintos, "nuevos": s.nuevos })).collect::<Vec<_>>(),
             "emisores_en_base": e.conteo_emisores.iter().map(|(p, n)| (p.clone(), json!(n))).collect::<serde_json::Map<_, _>>(),
@@ -225,6 +245,153 @@ fn sintonizador(tablero: &Tablero) -> Value {
         return Value::Null;
     }
     json!({ "mhz": d.mhz, "paso_khz": d.paso_khz(), "modo": d.modo.rotulo().to_lowercase(), "silenciador_db": d.silenciador_db, "buscando": d.buscando || d.busqueda.is_some(), "aviso": d.aviso })
+}
+
+/// Los contactos de la sesión vistos más recientemente, para `estado`. Solo números y lo que
+/// escribe el programa (el plan de `bandas.toml` y la clase que dedujo el barrido).
+fn ultimos_contactos(e: &crate::tablero::Estado) -> Value {
+    let mut vistos: Vec<&crate::tablero::Visto> = e.vistos.iter().collect();
+    vistos.sort_by(|a, b| b.ultima.cmp(&a.ultima).then(b.snr_db.total_cmp(&a.snr_db)));
+    vistos.iter().take(CONTACTOS_EN_ESTADO).map(|v| json!({ "mhz": v.canal_hz as f64 / 1e6, "plan": v.plan, "clase": v.clase, "snr_db": (v.snr_db as f64 * 10.0).round() / 10.0, "veces": v.veces, "nuevo": v.nuevo, "ultima": v.ultima })).collect()
+}
+
+fn mas_o_menos(texto: &str) -> Option<i64> {
+    match texto {
+        "mas" | "más" | "+" => Some(1),
+        "menos" | "-" | "−" => Some(-1),
+        _ => None,
+    }
+}
+
+/// `dial …`: lo que en el muro hacen las teclas del sintonizador, con listas cerradas de valores.
+/// Solo con el sintonizador abierto (`sintonizar [MHz]`).
+fn dial(tablero: &Tablero, resto: &str) -> Value {
+    use crate::sintonizador::{Escucha, PASOS_KHZ, SILENCIADOR_MAX_DB, SILENCIADOR_PASO_DB};
+    const USO: &str = "dial <mover ±pasos | paso mas|menos|kHz | modo auto|am|nfm|wfm|siguiente | silenciador mas|menos|abierto|dB | buscar arriba|abajo>";
+    if !tablero.dial().activo {
+        return fallo("el dial es del sintonizador y no está abierto: primero «sintonizar [MHz]»");
+    }
+    let minusculas = resto.to_lowercase().replace(',', ".");
+    let palabras: Vec<&str> = minusculas.split_whitespace().collect();
+    match palabras.as_slice() {
+        ["mover", n] => match n.parse::<i64>() {
+            Ok(pasos) if pasos != 0 && pasos.abs() <= 1000 => tablero.dial_con(|d| d.mover(pasos)),
+            _ => return fallo("dial mover lleva un número de pasos entre -1000 y 1000 (sin el cero), p. ej.: dial mover -10"),
+        },
+        ["paso", p] => match mas_o_menos(p) {
+            Some(cuanto) => tablero.dial_con(|d| d.cambiar_paso(cuanto)),
+            None => match p.parse::<f64>().ok().and_then(|khz| PASOS_KHZ.iter().position(|x| *x == khz)) {
+                Some(i) => tablero.dial_con(|d| d.paso = i),
+                None => return fallo(format!("el paso del dial es «mas», «menos» o uno de estos kHz: {}", PASOS_KHZ.map(|k| k.to_string()).join(", "))),
+            },
+        },
+        ["modo", "siguiente"] => tablero.dial_con(|d| d.rotar_modo()),
+        ["modo", m] => match Escucha::de_nombre(m) {
+            Some(modo) => tablero.dial_con(|d| d.modo = modo),
+            None => return fallo("el modo del dial es uno de: auto, am, nfm, wfm, siguiente"),
+        },
+        ["silenciador", v] => match mas_o_menos(v) {
+            Some(cuanto) => tablero.dial_con(|d| d.silenciador(cuanto)),
+            None => match if *v == "abierto" { Some(0.0) } else { v.parse::<f32>().ok() }.filter(|db| (0.0..=SILENCIADOR_MAX_DB).contains(db) && db % SILENCIADOR_PASO_DB == 0.0) {
+                Some(db) => tablero.dial_con(|d| d.silenciador_db = db),
+                None => return fallo(format!("el silenciador es «mas», «menos», «abierto» o un número par de dB entre 0 y {SILENCIADOR_MAX_DB}")),
+            },
+        },
+        ["buscar", hacia @ ("arriba" | "abajo")] => {
+            let direccion: i8 = if *hacia == "arriba" { 1 } else { -1 };
+            tablero.dial_con(|d| {
+                d.busqueda = Some(direccion);
+                d.aviso = Some(format!("BUSCANDO la siguiente señal hacia {hacia}…"));
+            })
+        }
+        _ => return fallo(format!("no entiendo «dial {resto}». Es: {USO}")),
+    }
+    json!({ "ok": true, "sintonizador": sintonizador(tablero) })
+}
+
+/// `memoria <siguiente|anterior|guardar|borrar|lista>`: las memorias del sintonizador (teclas N,
+/// P, G y X del muro). Recorrer, guardar y borrar piden el sintonizador abierto; `lista` no.
+fn memoria(tablero: &Tablero, catalogo: &Catalogo, resto: &str) -> Value {
+    enum Hecho {
+        Lista(Value),
+        Ir(crate::sintonizador::Renglon),
+        Aviso(Result<String, String>),
+    }
+    let que = resto.to_lowercase();
+    if !["siguiente", "anterior", "guardar", "borrar", "lista"].contains(&que.as_str()) {
+        return fallo("memoria lleva una de: siguiente, anterior, guardar, borrar, lista");
+    }
+    let dial = tablero.dial();
+    if que != "lista" && !dial.activo {
+        return fallo("las memorias se recorren y se guardan desde el sintonizador, y no está abierto: primero «sintonizar [MHz]»");
+    }
+    let ts = crate::registro::ahora();
+    let excluida = |hz: f64| tablero.excluida(hz);
+    let hecho = tablero.con_memorias(|m| {
+        // `memorias.toml` se lee cada vez (pudo guardarlo el muro); la base, de vez en cuando.
+        if m.consultada.is_none_or(|t| t.elapsed() > MEMORIAS_VIGENCIA) {
+            m.lista.refrescar(catalogo, &excluida, ts);
+            m.consultada = Some(std::time::Instant::now());
+        } else {
+            m.lista.propias = crate::sintonizador::Memorias::leer(&m.lista.fuentes.propias);
+        }
+        m.lista.seguir_dial(dial.mhz);
+        match que.as_str() {
+            "lista" => Hecho::Lista(json!({
+                "ok": true,
+                "memorias": m.lista.renglones().iter().map(|r| json!({ "mhz": r.mhz, "modo": r.modo.rotulo().to_lowercase(), "nombre": r.nombre, "propia": r.propia, "plan": r.plan, "veces": r.veces })).collect::<Vec<_>>(),
+                "propias": m.lista.propias.lista.len(),
+                "archivo": m.lista.propias.ruta.display().to_string(),
+                "aviso": m.lista.propias.ilegible.clone().or(m.lista.aviso.clone()),
+            })),
+            "siguiente" | "anterior" => match m.lista.recorrer(if que == "siguiente" { 1 } else { -1 }) {
+                Some(r) => Hecho::Ir(r),
+                None => Hecho::Aviso(Err("no hay memorias: «memoria guardar» guarda la frecuencia del dial".into())),
+            },
+            "guardar" => {
+                // El nombre sale del catálogo si la señal está en él (el grupo de memorias no cuenta).
+                let nombre = catalogo.grupos.iter().filter(|g| g.nombre != "memorias").flat_map(|g| &g.senales).find(|s| (s.hz() - dial.mhz * 1e6).abs() <= (s.ancho_hz() / 2.0).max(10e3)).map(|s| s.nombre.clone());
+                Hecho::Aviso(m.lista.guardar(dial.mhz, dial.modo, nombre.as_deref()).map_err(|e| format!("NO SE GUARDÓ: {e:#}")))
+            }
+            _ => Hecho::Aviso(m.lista.borrar(dial.mhz).map_err(|e| format!("NO SE BORRÓ: {e:#}"))),
+        }
+    });
+    match hecho {
+        None => fallo("este dogma no tiene memorias del sintonizador (se abrió sin decir de dónde salen)"),
+        Some(Hecho::Lista(v)) => v,
+        Some(Hecho::Ir(r)) => {
+            tablero.dial_con(|d| {
+                if d.ir(r.mhz).is_ok() {
+                    d.modo = r.modo;
+                }
+            });
+            json!({ "ok": true, "memoria": { "mhz": r.mhz, "nombre": r.nombre, "propia": r.propia, "plan": r.plan }, "sintonizador": sintonizador(tablero) })
+        }
+        Some(Hecho::Aviso(r)) => {
+            let (bien, aviso) = match r {
+                Ok(a) => (true, a),
+                Err(a) => (false, a),
+            };
+            tablero.dial_con(|d| d.aviso = Some(aviso.clone()));
+            if bien {
+                json!({ "ok": true, "nota": aviso, "sintonizador": sintonizador(tablero) })
+            } else {
+                fallo(aviso)
+            }
+        }
+    }
+}
+
+/// `volumen <0-10|mas|menos>`: el volumen del sonido del deck (teclas + y − del muro). No toca lo
+/// guardado en AJUSTES ni el volumen de quien escucha en remoto, que es suyo.
+fn volumen(tablero: &Tablero, resto: &str) -> Value {
+    let pedido = resto.to_lowercase();
+    match (mas_o_menos(&pedido), pedido.parse::<u8>()) {
+        (Some(pasos), _) => tablero.audio_volumen(pasos as i32),
+        (None, Ok(v)) if v <= crate::audio::VOLUMEN_MAX => tablero.audio_volumen_a(v),
+        _ => return fallo(format!("volumen lleva un número de 0 a {}, «mas» o «menos»", crate::audio::VOLUMEN_MAX)),
+    }
+    json!({ "ok": true, "volumen": tablero.audio_pedido().1, "nota": "es el volumen del sonido del deck; solo por ahora: no cambia lo guardado en AJUSTES" })
 }
 
 /// Qué se barre, para `estado`: los planes y turnos vigentes (nombres de `bandas.toml`), si es
@@ -586,11 +753,13 @@ fn radio(r: &crate::recuperar::EstadoRadio) -> Value {
     })
 }
 
-/// El servidor de control. Al soltarlo deja de atender y quita su socket.
+/// El servidor de control. Al soltarlo deja de atender y quita su socket (y el del audio remoto).
 pub struct Servidor {
     ruta: PathBuf,
     parar: Arc<AtomicBool>,
     hilo: Option<std::thread::JoinHandle<()>>,
+    /// El audio hacia afuera, en su propio socket junto a este. `None` = no se pudo abrir.
+    _audio: Option<crate::remoto::ServidorAudio>,
 }
 
 impl Servidor {
@@ -611,25 +780,36 @@ impl Drop for Servidor {
     }
 }
 
-/// Empieza a atender en `ruta`. Si otro `dogma` ya atiende ahí, no lo pisa: devuelve error.
-pub fn servir(tablero: Tablero, catalogo: Catalogo, ruta: PathBuf) -> Result<Servidor> {
+/// Abre un socket Unix solo para el usuario en `ruta` (0600; si hay que crear la carpeta, 0700).
+/// Si otro `dogma` ya atiende ahí, no lo pisa: devuelve error.
+pub(crate) fn abrir_socket(ruta: &Path, que: &str) -> Result<UnixListener> {
     if ruta.exists() {
-        if UnixStream::connect(&ruta).is_ok() {
-            bail!("ya hay otro dogma atendiendo en {}. Este corre sin control; cierra el otro si no lo quieres", ruta.display());
+        if UnixStream::connect(ruta).is_ok() {
+            bail!("ya hay otro dogma atendiendo en {}. Este corre sin {que}; cierra el otro si no lo quieres", ruta.display());
         }
         // Quedó de un dogma que murió sin limpiar.
-        std::fs::remove_file(&ruta).with_context(|| format!("no se pudo quitar el socket viejo {}", ruta.display()))?;
+        std::fs::remove_file(ruta).with_context(|| format!("no se pudo quitar el socket viejo {}", ruta.display()))?;
     }
     // Si la carpeta hay que crearla, queda solo para el usuario.
     if let Some(carpeta) = ruta.parent().filter(|c| !c.as_os_str().is_empty() && !c.exists()) {
         std::fs::create_dir_all(carpeta).with_context(|| format!("no se pudo crear {}", carpeta.display()))?;
         std::fs::set_permissions(carpeta, std::fs::Permissions::from_mode(0o700))?;
     }
-    let escucha = UnixListener::bind(&ruta).with_context(|| format!("no se pudo abrir el control en {}. Pon otra ruta en DOGMA_SOCKET", ruta.display()))?;
-    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600))?;
+    let escucha = UnixListener::bind(ruta).with_context(|| format!("no se pudo abrir {que} en {}. Pon otra ruta en DOGMA_SOCKET", ruta.display()))?;
+    std::fs::set_permissions(ruta, std::fs::Permissions::from_mode(0o600))?;
+    Ok(escucha)
+}
+
+/// Empieza a atender en `ruta` (y el audio remoto en el socket de junto). Si otro `dogma` ya
+/// atiende ahí, no lo pisa: devuelve error.
+pub fn servir(tablero: Tablero, catalogo: Catalogo, ruta: PathBuf) -> Result<Servidor> {
+    let escucha = abrir_socket(&ruta, "control")?;
+    // Sin el socket del audio todo lo demás sigue: solo no habrá escucha remota.
+    let audio = crate::remoto::servir_audio(tablero.difusion(), crate::remoto::ruta_audio(&ruta)).map_err(|e| eprintln!("dogma: SIN AUDIO REMOTO: {e:#}")).ok();
     let parar = Arc::new(AtomicBool::new(false));
     let hilo = {
         let parar = parar.clone();
+        let flujos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || {
             for conexion in escucha.incoming() {
                 if parar.load(Ordering::SeqCst) {
@@ -647,23 +827,75 @@ pub fn servir(tablero: Tablero, catalogo: Catalogo, ruta: PathBuf) -> Result<Ser
                 if BufReader::new(std::io::Read::take(&c, 4096)).read_line(&mut linea).is_err() {
                     continue;
                 }
+                // El flujo de estado se queda con la conexión, en su propio hilo: quien mira no
+                // detiene las órdenes de los demás.
+                if linea.trim() == FLUJO_ESTADO {
+                    if flujos.fetch_add(1, Ordering::SeqCst) >= MAX_FLUJOS_ESTADO {
+                        flujos.fetch_sub(1, Ordering::SeqCst);
+                        let _ = writeln!(c, "{}", fallo(format!("ocupado: ya hay {MAX_FLUJOS_ESTADO} mirando el flujo de estado. Cierra uno (un dogma-remoto abierto) y vuelve a intentar")));
+                        continue;
+                    }
+                    let (tablero, parar, flujos) = (tablero.clone(), parar.clone(), flujos.clone());
+                    std::thread::spawn(move || {
+                        flujo_estado(c, &tablero, &parar);
+                        flujos.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    continue;
+                }
                 let respuesta = atender(&tablero, &catalogo, &linea);
                 let _ = writeln!(c, "{respuesta}");
             }
         })
     };
-    Ok(Servidor { ruta, parar, hilo: Some(hilo) })
+    Ok(Servidor { ruta, parar, hilo: Some(hilo), _audio: audio })
 }
 
-/// Manda una orden al `dogma` que esté corriendo y devuelve su respuesta (una línea de JSON).
-pub fn pedir(ruta: &Path, orden: &str) -> Result<String> {
-    let mut c = UnixStream::connect(ruta).with_context(|| {
+/// Manda el estado por `c` cada vez que cambia (como mucho cuatro veces por segundo) y, si no
+/// cambia, una vez por segundo. Cada línea es lo mismo que contesta `estado`, más `ts`.
+fn flujo_estado(mut c: UnixStream, tablero: &Tablero, parar: &AtomicBool) {
+    let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut anterior = Value::Null;
+    let mut enviado: Option<std::time::Instant> = None;
+    while !parar.load(Ordering::SeqCst) {
+        let mut ahora = estado(tablero);
+        if ahora != anterior || enviado.is_none_or(|t| t.elapsed() >= FLUJO_CADA) {
+            anterior = ahora.clone();
+            ahora["ts"] = json!(crate::registro::ahora());
+            if writeln!(c, "{ahora}").is_err() {
+                return;
+            }
+            enviado = Some(std::time::Instant::now());
+        }
+        std::thread::sleep(FLUJO_MINIMO);
+    }
+}
+
+/// Se conecta al `dogma` que esté corriendo y le pide el flujo de estado. Lo que se lee de la
+/// conexión son líneas JSON hasta que `dogma` cierre.
+pub fn abrir_flujo_estado(ruta: &Path) -> Result<UnixStream> {
+    let mut c = conectar(ruta)?;
+    c.set_write_timeout(Some(Duration::from_secs(3)))?;
+    // Sale una línea por segundo como poco: si en cinco no llega nada, dogma se colgó o se fue.
+    c.set_read_timeout(Some(Duration::from_secs(5)))?;
+    writeln!(c, "{FLUJO_ESTADO}")?;
+    Ok(c)
+}
+
+/// Conexión al control, comprobando que quien atiende sea un proceso de este usuario.
+fn conectar(ruta: &Path) -> Result<UnixStream> {
+    let c = UnixStream::connect(ruta).with_context(|| {
         format!("dogma no está corriendo (no hay control en {}). Ábrelo primero; por ssh: cd ~/Code/central-dogma && ./target/release/dogma --vueltas 0 --base ~/dogma/dogma.db", ruta.display())
     })?;
     // Que quien atiende sea un proceso de este usuario, no un socket que plantó otro.
     if uid_del_otro(&c) != Some(mi_uid()) {
         bail!("el control en {} lo atiende otro usuario: no le mando nada. Revisa quién lo creó (ls -l) o usa DOGMA_SOCKET", ruta.display());
     }
+    Ok(c)
+}
+
+/// Manda una orden al `dogma` que esté corriendo y devuelve su respuesta (una línea de JSON).
+pub fn pedir(ruta: &Path, orden: &str) -> Result<String> {
+    let mut c = conectar(ruta)?;
     c.set_read_timeout(Some(Duration::from_secs(3)))?;
     c.set_write_timeout(Some(Duration::from_secs(3)))?;
     writeln!(c, "{}", orden.replace(['\n', '\r'], " "))?;

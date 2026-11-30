@@ -74,6 +74,19 @@ pub fn barrer_con(
     bloques: usize,
     al_saltar: &mut dyn FnMut(f64),
 ) -> Result<EspectroBanda> {
+    Ok(barrer_midiendo(fuente, plan, det, bloques, al_saltar)?.0)
+}
+
+/// Igual que `barrer_con`, y además cuenta cuánto se acercaron las muestras al tope del
+/// convertidor en todo el barrido: con eso se vigila la ganancia del plan.
+pub fn barrer_midiendo(
+    fuente: &mut dyn FuenteIq,
+    plan: &Plan,
+    det: &Deteccion,
+    bloques: usize,
+    al_saltar: &mut dyn FnMut(f64),
+) -> Result<(EspectroBanda, crate::ganancia::Recorte)> {
+    let mut recorte = crate::ganancia::Recorte::default();
     let g = geometria(plan, fuente.tasa());
     let mut esp = Espectrometro::nuevo(g.n);
     let mut muestras = vec![Complex32::default(); g.n * bloques.max(1)];
@@ -84,9 +97,10 @@ pub fn barrer_con(
         al_saltar(*centro);
         fuente.sintonizar(*centro)?;
         fuente.leer(&mut muestras)?;
+        recorte.contar(&muestras);
         let (tramo, piso) = espectro_salto(&mut esp, &muestras, &g, det);
         piso_db.extend(std::iter::repeat(piso).take(tramo.len()));
         db.extend(tramo);
     }
-    Ok(EspectroBanda { f0_hz: plan.inicio_hz(), bin_hz: g.bin_hz, db, piso_db })
+    Ok((EspectroBanda { f0_hz: plan.inicio_hz(), bin_hz: g.bin_hz, db, piso_db }, recorte))
 }

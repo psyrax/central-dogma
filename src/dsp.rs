@@ -65,3 +65,29 @@ pub fn percentil(valores: &[f32], pct: f32) -> f32 {
     let idx = ((pct / 100.0) * (v.len() - 1) as f32).round() as usize;
     v[idx.min(v.len() - 1)]
 }
+
+/// Cuánta de la potencia media de `muestras` está en `hz` (algoritmo de Goertzel): un seno puro
+/// de amplitud A en esa frecuencia da A²/2, lo mismo que su potencia media.
+pub fn goertzel(muestras: &[f32], hz: f64, tasa: f64) -> f32 {
+    if muestras.is_empty() {
+        return 0.0;
+    }
+    let w = std::f64::consts::TAU * hz / tasa;
+    let k = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in muestras {
+        let s0 = x as f64 + k * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let n = muestras.len() as f64;
+    ((s1 * s1 + s2 * s2 - k * s1 * s2) * 2.0 / (n * n)) as f32
+}
+
+/// Potencia media de un tramo de sonido.
+pub fn potencia_media(muestras: &[f32]) -> f32 {
+    if muestras.is_empty() {
+        return 0.0;
+    }
+    muestras.iter().map(|x| x * x).sum::<f32>() / muestras.len() as f32
+}

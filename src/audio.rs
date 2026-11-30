@@ -63,19 +63,19 @@ fn pasabajos(corte_hz: f64, tasa_hz: f64, n: usize) -> Vec<f32> {
 }
 
 /// Filtro pasabajos que además reduce la tasa. Guarda lo que le falta entre una llamada y otra.
-struct Diezmador<T> {
+pub(crate) struct Diezmador<T> {
     coef: Vec<f32>,
     factor: usize,
     cola: Vec<T>,
 }
 
 impl<T: Copy + Default + std::ops::Mul<f32, Output = T> + std::ops::Add<Output = T>> Diezmador<T> {
-    fn nuevo(corte_hz: f64, tasa_hz: f64, factor: usize) -> Self {
+    pub(crate) fn nuevo(corte_hz: f64, tasa_hz: f64, factor: usize) -> Self {
         let factor = factor.max(1);
         Diezmador { coef: pasabajos(corte_hz, tasa_hz, 8 * factor + 1), factor, cola: Vec::new() }
     }
 
-    fn procesar(&mut self, entrada: &[T], salida: &mut Vec<T>) {
+    pub(crate) fn procesar(&mut self, entrada: &[T], salida: &mut Vec<T>) {
         self.cola.extend_from_slice(entrada);
         let n = self.coef.len();
         let mut i = 0;
@@ -324,6 +324,19 @@ impl Drop for Salida {
 
 /// Cabecera de un WAV mono de 16 bits a `TASA_AUDIO` con `bytes` de sonido.
 pub fn cabecera_wav(bytes: u32) -> Vec<u8> {
+    cabecera_wav_a(TASA_AUDIO, bytes)
+}
+
+/// Un WAV completo, mono de 16 bits, a la tasa que se diga.
+pub fn wav_a(tasa: u32, pcm: &[i16]) -> Vec<u8> {
+    let mut salida = cabecera_wav_a(tasa, (pcm.len() * 2) as u32);
+    salida.reserve(pcm.len() * 2);
+    pcm.iter().for_each(|v| salida.extend_from_slice(&v.to_le_bytes()));
+    salida
+}
+
+/// Cabecera de un WAV mono de 16 bits a `tasa` muestras por segundo.
+pub fn cabecera_wav_a(tasa: u32, bytes: u32) -> Vec<u8> {
     let mut c = Vec::with_capacity(44);
     c.extend_from_slice(b"RIFF");
     c.extend_from_slice(&(36 + bytes).to_le_bytes());
@@ -331,13 +344,43 @@ pub fn cabecera_wav(bytes: u32) -> Vec<u8> {
     c.extend_from_slice(&16u32.to_le_bytes());
     c.extend_from_slice(&1u16.to_le_bytes()); // PCM
     c.extend_from_slice(&1u16.to_le_bytes()); // mono
-    c.extend_from_slice(&TASA_AUDIO.to_le_bytes());
-    c.extend_from_slice(&(TASA_AUDIO * 2).to_le_bytes());
+    c.extend_from_slice(&tasa.to_le_bytes());
+    c.extend_from_slice(&(tasa * 2).to_le_bytes());
     c.extend_from_slice(&2u16.to_le_bytes());
     c.extend_from_slice(&16u16.to_le_bytes());
     c.extend_from_slice(b"data");
     c.extend_from_slice(&bytes.to_le_bytes());
     c
+}
+
+/// Lee un WAV mono de 16 bits cualquiera (con los trozos que traiga): su tasa y sus muestras.
+pub fn leer_wav_mono(ruta: &Path) -> Result<(u32, Vec<i16>)> {
+    let crudo = std::fs::read(ruta).with_context(|| format!("no se pudo leer {}", ruta.display()))?;
+    let pista = "Conviértelo con: ffmpeg -i entrada -ar 16000 -ac 1 -c:a pcm_s16le salida.wav";
+    if crudo.len() < 12 || &crudo[..4] != b"RIFF" || &crudo[8..12] != b"WAVE" {
+        bail!("{} no es un WAV. {pista}", ruta.display());
+    }
+    let (mut i, mut tasa) = (12, None);
+    while i + 8 <= crudo.len() {
+        let largo = u32::from_le_bytes(crudo[i + 4..i + 8].try_into().unwrap()) as usize;
+        let cuerpo = &crudo[i + 8..(i + 8).saturating_add(largo).min(crudo.len())];
+        match &crudo[i..i + 4] {
+            b"fmt " if cuerpo.len() >= 16 => {
+                let campo = |a: usize| u16::from_le_bytes([cuerpo[a], cuerpo[a + 1]]);
+                if campo(0) != 1 || campo(2) != 1 || campo(14) != 16 {
+                    bail!("{} debe ser PCM de 16 bits, mono. {pista}", ruta.display());
+                }
+                tasa = Some(u32::from_le_bytes(cuerpo[4..8].try_into().unwrap()));
+            }
+            b"data" => {
+                let Some(tasa) = tasa.filter(|t| *t >= 8000) else { bail!("{} no dice su formato o su tasa es menor a 8 kHz. {pista}", ruta.display()) };
+                return Ok((tasa, cuerpo.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])).collect()));
+            }
+            _ => {}
+        }
+        i = i.saturating_add(8).saturating_add(largo).saturating_add(largo % 2);
+    }
+    bail!("{} no trae sonido. {pista}", ruta.display())
 }
 
 /// Lee las muestras de un WAV escrito por `Salida` (para las pruebas).

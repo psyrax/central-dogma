@@ -2,9 +2,10 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use dogma::bandas::{Config, Plan};
 use dogma::catalogo::{Catalogo, Senal};
-use dogma::barrido::{barrer_con, geometria};
+use dogma::barrido::{barrer_midiendo, geometria};
 use dogma::detector::{clasificar, detectar};
 use dogma::fuente::{ArchivoIq, Emisor, FuenteIq, Sintetica};
+use dogma::ganancia::{Control, Medida, Modo};
 use dogma::registro::Registro;
 use dogma::atribuciones::Atribuciones;
 use dogma::recuperar::{Ajustes as AjustesRadio, BusSysfs, EstadoRadio, Novedad, RelojReal, Vigia, Vigilada};
@@ -150,7 +151,7 @@ struct Args {
     listar: bool,
 
     /// Manda una orden al dogma que ya está corriendo y sale. Órdenes: estado | pantalla <nombre> |
-    /// rotar | fijar <MHz> | barrer | audio si|no | aviso <texto>
+    /// rotar | fijar <MHz> | barrer | audio si|no | aviso <texto> | boletin [id]
     #[arg(long, value_name = "ORDEN", num_args = 1..)]
     ctl: Option<Vec<String>>,
 
@@ -166,6 +167,35 @@ struct Args {
     /// Con --rds: segundos que se escucha cada estación.
     #[arg(long, default_value_t = 6.0)]
     rds_segundos: f64,
+
+    /// Alerta temprana: se queda escuchando los siete canales de 162.400–162.550 MHz sin barrer,
+    /// hasta Ctrl-C (es lo que sirve para no perderse una alerta). Con un valor, solo ese canal en MHz.
+    #[arg(long, value_name = "MHZ", num_args = 0..=1, default_missing_value = "0")]
+    alerta: Option<f64>,
+
+    /// Con --alerta: termina tras estos segundos de escucha y espera a que acabe la transcripción.
+    #[arg(long, value_name = "SEGUNDOS")]
+    alerta_segundos: Option<f64>,
+
+    /// Prueba la cadena de alerta completa sin radio y sale: una fuente sintética «transmite» un
+    /// encabezado SAME de práctica, el tono de 1050 Hz y, si se da, la voz de ese WAV (16 bits,
+    /// mono). Nada sale al aire y nada toca la base real: todo va a una carpeta temporal.
+    #[arg(long, value_name = "WAV", num_args = 0..=1, default_missing_value = "")]
+    alerta_prueba: Option<String>,
+
+    /// Aviones: se queda solo en 1090 MHz con el decodificador del turno `adsb`, sin barrer, hasta
+    /// Ctrl-C. Guarda lo que cada avión difunde (indicativo, posición, altitud, velocidad, código).
+    #[arg(long, conflicts_with = "alerta")]
+    adsb: bool,
+
+    /// Con --adsb: termina tras estos segundos de escucha.
+    #[arg(long, value_name = "SEGUNDOS", requires = "adsb")]
+    adsb_segundos: Option<f64>,
+
+    /// Busca la mejor ganancia de cada plan (la más alta que no recorta ni mete más ruido del
+    /// útil), imprime la tabla, la guarda para los planes en "auto" y sale. Con --plan, solo esos.
+    #[arg(long)]
+    calibrar: bool,
 }
 
 fn main() {
@@ -200,6 +230,9 @@ fn correr() -> Result<()> {
         vigentes.seguir = true;
     }
     vigentes.aplicar(&mut cfg);
+    // El turno de aviones corre el mejor decodificador que haya instalado. Se decide aquí y no en
+    // bandas.toml porque el equipo puede tener una copia vieja de ese archivo.
+    let notas_adsb = dogma::adsb::resolver_turnos(&mut cfg, &std::env::var_os("PATH").unwrap_or_default());
     if args.salidas {
         let detectadas = dogma::ajustes::detectar();
         let mut ids = vec![String::new()];
@@ -228,7 +261,7 @@ fn correr() -> Result<()> {
         for p in &cfg.planes {
             let g = geometria(p, cfg.radio.tasa_hz);
             println!(
-                "{:8} {:>9.3}–{:<9.3} MHz  bin {:>6.2} kHz  {:>4} saltos  prioridad {}{}{}  {}",
+                "{:8} {:>9.3}–{:<9.3} MHz  bin {:>6.2} kHz  {:>4} saltos  prioridad {}{}{}  ganancia {}  {}",
                 p.nombre,
                 p.inicio_mhz,
                 p.fin_mhz,
@@ -237,6 +270,7 @@ fn correr() -> Result<()> {
                 p.prioridad,
                 if p.fondo { " (fondo)" } else { "" },
                 if p.seguir { " (seguir)" } else { "" },
+                ganancia_pedida(&cfg, p),
                 p.titulo
             );
         }
@@ -251,12 +285,25 @@ fn correr() -> Result<()> {
                 t.comando
             );
         }
+        let a = &cfg.alerta;
+        println!(
+            "turno {:14} {:>5.0} s cada {} vueltas{}  [same]  receptor propio; whisper {} ({})",
+            "alerta",
+            a.segundos,
+            a.cada,
+            if a.activo { "" } else { " (inactivo)" },
+            a.whisper,
+            a.modelo.rsplit('/').next().unwrap_or("")
+        );
         for s in &cfg.sondas {
             println!("sonda {:14} {}  [{}]  {}", s.nombre, if s.activo { "siempre" } else { "(inactiva)" }, s.protocolo, s.comando);
         }
         return Ok(());
     }
 
+    if args.adsb || !args.sin_turnos {
+        notas_adsb.iter().for_each(|n| eprintln!("{n}"));
+    }
     // Sin la tabla de atribuciones todo sigue; solo falta la columna de servicio y la anomalía de perfil.
     let atribuciones = Atribuciones::leer(&args.atribuciones).unwrap_or_else(|e| {
         eprintln!("dogma: SIN ATRIBUCIONES: {e:#}. Sigo sin ellas; pasa la ruta con --atribuciones <archivo>.");
@@ -310,18 +357,54 @@ fn correr() -> Result<()> {
     if args.tv || args.rds.is_some() {
         return tablas(&args, &cfg, &capturas, &catalogo, &parar);
     }
+    if args.calibrar {
+        return calibrar(&args, &cfg, &parar);
+    }
+    if args.alerta_prueba.is_some() {
+        return alerta_prueba(&args, &cfg, &tablero, &parar);
+    }
     // El control (por donde el agente opera el muro). Sin él todo lo demás sigue igual.
     let _control = if args.capturas.is_some() {
         None
     } else {
+        // Si otro `dogma` todavía está cerrando (puede tardar: espera a su turno o a su transcripción),
+        // su socket sigue atendiendo y al salir lo borra. Por eso no se abre una sola vez: se reintenta
+        // un rato en segundo plano, y este proceso se queda con el control en cuanto el otro termina
+        // (visto en la Pi el 2026-11-29: el nuevo quedaba sin control para siempre).
+        let puesto: Arc<Mutex<Option<dogma::control::Servidor>>> = Arc::new(Mutex::new(None));
         match dogma::control::servir(tablero.clone(), catalogo.clone(), dogma::control::ruta()) {
-            Ok(s) => Some(s),
+            Ok(s) => *puesto.lock().unwrap_or_else(|e| e.into_inner()) = Some(s),
             Err(e) => {
-                eprintln!("dogma: SIN CONTROL: {e:#}");
-                None
+                eprintln!("dogma: SIN CONTROL por ahora: {e:#}. Reintento cada 3 s durante 3 min");
+                let (puesto, tablero, catalogo, parar) = (puesto.clone(), tablero.clone(), catalogo.clone(), parar.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..60 {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        if parar.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Ok(s) = dogma::control::servir(tablero.clone(), catalogo.clone(), dogma::control::ruta()) {
+                            eprintln!("dogma: control abierto en {}", s.ruta().display());
+                            *puesto.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+                            return;
+                        }
+                    }
+                    eprintln!("dogma: SIN CONTROL: el otro dogma sigue atendiendo; este corre sin control");
+                });
             }
         }
+        Some(puesto)
     };
+    if args.adsb {
+        // Sin pantalla y sin abrir el receptor: el decodificador lo toma entero. El control sí atiende.
+        return adsb_continuo(&args, &cfg, &tablero, &parar);
+    }
+    if args.alerta.is_some() {
+        // Sin pantalla: la del muro para esto (ALERTAS) todavía no existe. El control sí atiende.
+        let vigia = vigia_de(&args, &cfg, &tablero, &parar, true)?;
+        let escuchar = || alerta_continua(&args, &cfg, &capturas, &tablero, &parar, &vigia);
+        return if args.alerta_segundos.is_none() && vigia.estado().aplica { vigia.vigilar(escuchar) } else { escuchar() };
+    }
     if hay_pantalla(&args)? {
         let vigia = vigia_de(&args, &cfg, &tablero, &parar, false)?;
         return con_pantalla(&args, &cfg, &atribuciones, &capturas, catalogo, panel, &tablero, &parar, &vigia);
@@ -422,6 +505,10 @@ fn tablas(args: &Args, cfg: &Config, capturas: &Path, catalogo: &Catalogo, parar
     use dogma::turnos::Mensaje;
     let (mut fuente, _, _) = abrir_fuente(args, cfg)?;
     let mut registro = if args.sin_registro { None } else { Some(Registro::abrir(&args.base)?) };
+    // La ganancia del plan que cubre lo que se va a medir (o del más cercano).
+    let mut control = Control::nuevo(cfg);
+    control.reabierto(fuente.as_ref());
+    let sin_muro = Tablero::nuevo(cfg);
     let seguir = || !parar.load(Ordering::SeqCst);
     let cuando = dogma::captura::iso(ahora());
     let mut guardar = |protocolo: &str, mensajes: &[Mensaje]| -> Result<()> {
@@ -433,6 +520,8 @@ fn tablas(args: &Args, cfg: &Config, capturas: &Path, catalogo: &Catalogo, parar
     };
 
     if args.tv {
+        // Los canales van de 470 a 608 MHz: toda la tabla con la ganancia del plan de UHF vecino.
+        ganancia_en(&mut control, fuente.as_mut(), 539e6, None, &sin_muro)?;
         eprintln!("canales de TV con {}: 30 canales, cuatro saltos cada uno", fuente.nombre());
         let lecturas = dogma::tv::recorrer(fuente.as_mut(), 64, &mut |c| eprint!("\r  RF {:>2}  {:.0} MHz   ", c.rf, c.inicio_hz / 1e6), &seguir)?;
         eprintln!();
@@ -476,6 +565,7 @@ fn tablas(args: &Args, cfg: &Config, capturas: &Path, catalogo: &Catalogo, parar
             if !seguir() {
                 break;
             }
+            ganancia_en(&mut control, fuente.as_mut(), mhz * 1e6, None, &sin_muro)?;
             let e = dogma::rds::escuchar(fuente.as_mut(), mhz * 1e6, args.rds_segundos, &seguir)?;
             eprintln!(
                 "  {mhz:>6.1}  señal {:>5.1} dB  {}",
@@ -507,6 +597,359 @@ fn tablas(args: &Args, cfg: &Config, capturas: &Path, catalogo: &Catalogo, parar
             eprintln!("tabla: {}", dogma::directorio::escribir_en(capturas, "ESTACIONES-FM.md", &texto)?.display());
         }
     }
+    Ok(())
+}
+
+/// La configuración de alerta con el canal pedido en `--alerta <MHz>` (0 = el más fuerte).
+fn alerta_con_canal(cfg: &Config, pedido: f64) -> Result<dogma::bandas::Alerta> {
+    let mut alerta = cfg.alerta.clone();
+    if pedido != 0.0 {
+        let Some(canal) = dogma::bandas::Alerta::canal(pedido) else {
+            bail!("--alerta {pedido}: no es uno de los siete canales ({}). Sin valor se escuchan los siete", dogma::bandas::CANALES_ALERTA_MHZ.map(|c| format!("{c:.3}")).join(", "));
+        };
+        alerta.canal_mhz = Some(canal);
+    }
+    Ok(alerta)
+}
+
+/// Escucha los canales de alerta e imprime lo que va pasando: los siete niveles cada cinco
+/// segundos y, enseguida, cada vez que una portadora aparece o se va.
+fn escuchar_alerta(oyente: &mut dogma::alerta::Oyente, fuente: &mut dyn FuenteIq, limite: Option<f64>, umbral_db: f32, parar: &AtomicBool) -> Result<dogma::alerta::Resumen> {
+    use dogma::alerta::Resumen;
+    use dogma::bandas::CANALES_ALERTA_MHZ;
+    let (mut impreso, mut antes) = (f64::MIN, None);
+    let resumen = oyente.escuchar(fuente, limite, true, parar, &|| None, &mut |l| {
+        if l.abierto == antes && l.segundos - impreso < 5.0 {
+            return;
+        }
+        let estado = match l.abierto {
+            Some(c) => format!("PORTADORA en {:.3} MHz ({:+.1} dB)", CANALES_ALERTA_MHZ[c], l.niveles[c]),
+            None => "sin señal".to_string(),
+        };
+        println!("{:>7.1} s  {}  → {estado}", l.segundos, Resumen::niveles(&l.niveles));
+        (impreso, antes) = (l.segundos, l.abierto);
+    })?;
+    let (mhz, db) = resumen.mas_fuerte();
+    if resumen.boletines.is_empty() && db < umbral_db {
+        println!(
+            "alerta: sin señal. En {:.0} s ninguno de los siete canales rebasó +{umbral_db:.0} dB sobre el piso (el más alto: {mhz:.3} MHz con {db:+.1} dB). No se guardó ni se transcribió nada.",
+            resumen.segundos
+        );
+    } else {
+        println!("alerta: {:.0} s de escucha, {} boletines; el canal más fuerte fue {mhz:.3} MHz con {db:+.1} dB", resumen.segundos, resumen.boletines.len());
+    }
+    Ok(resumen)
+}
+
+/// Lo que quedó en la base de los boletines de esta escucha, ya con su transcripción.
+fn imprimir_boletines(registro: &Arc<Mutex<Registro>>, resumen: &dogma::alerta::Resumen, capturas: &Path) {
+    let filas = registro.lock().unwrap_or_else(|e| e.into_inner()).boletines(50).unwrap_or_default();
+    for b in resumen.boletines.iter().filter_map(|b| filas.iter().find(|f| Some(f.id) == b.id)) {
+        println!("boletín {}  {:.3} MHz  {:.1} s  estado: {}", b.id, b.boletin.frecuencia_hz / 1e6, b.boletin.segundos, b.boletin.estado);
+        if let Some(s) = &b.boletin.same {
+            println!("    {}", s.linea());
+        }
+        if let Some(t) = &b.boletin.tono {
+            println!("    tono de atención de {t} Hz durante {:.1} s", b.boletin.tono_s);
+        }
+        if let Some(w) = &b.boletin.wav {
+            println!("    audio: {}", capturas.join(w).display());
+        }
+        match (&b.texto, &b.boletin.nota) {
+            (Some(t), _) => println!("    texto (transcripción automática, puede equivocarse): «{t}»"),
+            (None, Some(n)) => println!("    sin texto: {n}"),
+            _ => {}
+        }
+    }
+}
+
+/// `--alerta`: escucha continua de los canales de alerta temprana, sin barrer.
+fn alerta_continua(args: &Args, cfg: &Config, capturas: &Path, tablero: &Tablero, parar: &Arc<AtomicBool>, vigia: &Arc<Vigia>) -> Result<()> {
+    let alerta = alerta_con_canal(cfg, args.alerta.unwrap_or(0.0))?;
+    if args.alerta_segundos.is_some_and(|s| !(s > 0.0)) {
+        bail!("--alerta-segundos debe ser mayor que 0");
+    }
+    let (fuente, _, es_radio) = abrir_fuente(args, cfg)?;
+    let mut fuente: Box<dyn FuenteIq> = if es_radio { Box::new(Vigilada::nueva(fuente, vigia.clone())) } else { fuente };
+    let registro = if args.sin_registro { None } else { Some(Arc::new(Mutex::new(Registro::abrir(&args.base)?))) };
+    tablero.planes(&[], &fuente.nombre(), registro.is_some());
+    // Los siete canales con la ganancia de su plan.
+    let mut control = Control::nuevo(cfg);
+    control.reabierto(fuente.as_ref());
+    ganancia_en(&mut control, fuente.as_mut(), dogma::bandas::CANALES_ALERTA_MHZ[3] * 1e6, registro.as_ref(), tablero)?;
+    tablero.fase(Fase::Turno("alerta".into()));
+    vigia.actividad("escuchaba los canales de alerta temprana");
+    eprintln!(
+        "alerta: {} con {} · umbral +{:.0} dB sobre el piso · {}. Ctrl-C para terminar",
+        match alerta.canal_mhz {
+            Some(m) => format!("solo {m:.3} MHz"),
+            None => "los siete canales, 162.400–162.550 MHz".to_string(),
+        },
+        fuente.nombre(),
+        alerta.umbral_db,
+        if registro.is_some() { "con registro" } else { "sin registro: no se guarda audio ni se transcribe" }
+    );
+    let mut oyente = dogma::alerta::Oyente::nuevo(&alerta, capturas, registro.clone(), tablero.clone());
+    let resumen = escuchar_alerta(&mut oyente, fuente.as_mut(), args.alerta_segundos, alerta.umbral_db, parar)?;
+    drop(fuente);
+    // Con duración pedida alguien espera el resultado: se aguarda a whisper. Con Ctrl-C no: lo
+    // que falte queda pendiente y se retoma la próxima vez.
+    if let (Some(reg), Some(_)) = (&registro, args.alerta_segundos) {
+        if !resumen.boletines.is_empty() && !parar.load(Ordering::SeqCst) {
+            eprintln!("alerta: esperando la transcripción (tope de {:.0} s por boletín)…", alerta.tope_s);
+            oyente.cola().esperar_vacia(std::time::Duration::from_secs_f64((alerta.tope_s + 10.0) * resumen.boletines.len() as f64), parar);
+        }
+        imprimir_boletines(reg, &resumen, capturas);
+    }
+    Ok(())
+}
+
+/// Reloj para las tramas de los aviones: la hora del sistema al arrancar más el tiempo que ha
+/// pasado desde entonces. Así un ajuste de hora a media escucha (NTP) no junta como pareja dos
+/// tramas que no lo son.
+fn reloj_de_tramas() -> impl Fn() -> f64 {
+    let base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let inicio = Instant::now();
+    move || base + inicio.elapsed().as_secs_f64()
+}
+
+/// Manda a la base lo que el rastreador juntó y pone al día el tablero. Con `con_emisores` deja
+/// además la fila de cada avión en `emisores` (en un turno eso ya lo hizo el propio turno).
+/// Si la base falla se avisa una vez y se sigue sin guardar, como en el resto de dogma.
+fn volcar_aviones(rastreador: &mut dogma::adsb::Rastreador, registro: &mut Option<Arc<Mutex<Registro>>>, tablero: &Tablero, base: &str, con_emisores: bool) -> Option<dogma::registro::ResumenAviones> {
+    let lote = rastreador.volcar();
+    let mut resumen = None;
+    if let Some(reg) = registro.clone() {
+        let mut reg = reg.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guardado = reg.guardar_aeronaves(ahora(), &lote);
+        if con_emisores && guardado.is_ok() {
+            let mensajes: Vec<dogma::turnos::Mensaje> = lote
+                .iter()
+                .map(|c| dogma::turnos::Mensaje {
+                    identificador: format!("{:06X}", c.icao),
+                    descripcion: descripcion_avion("Modo S", c.indicativo.as_deref()),
+                    frecuencia_hz: Some(1090e6),
+                    potencia_db: None,
+                })
+                .collect();
+            if let Err(e) = reg.guardar_emisores("adsb", ahora(), &mensajes, Some(1090e6), None) {
+                guardado = Err(e);
+            }
+        }
+        match guardado {
+            Ok(r) => {
+                resumen = Some(r);
+                tablero.base(&reg);
+            }
+            Err(e) => {
+                eprintln!("dogma: SIN REGISTRO: {e:#}. Libera espacio o revisa {base}; sigo sin guardar.");
+                drop(reg);
+                *registro = None;
+            }
+        }
+    }
+    tablero.aviones(rastreador.recientes(dogma::tablero::MAX_AVIONES), rastreador.vistos(), rastreador.cuentas(), ahora());
+    resumen
+}
+
+/// Descripción de un avión en `emisores`: el formato y, si se le oyó, el indicativo (ya validado).
+fn descripcion_avion(formato: &str, indicativo: Option<&str>) -> String {
+    match indicativo {
+        Some(i) => format!("{formato} · {i}"),
+        None => formato.to_string(),
+    }
+}
+
+/// `--adsb`: solo aviones. El decodificador del turno `adsb` se queda con el receptor hasta
+/// Ctrl-C (o `--adsb-segundos`); no se barre nada. Cada pocos segundos se guarda lo oído.
+fn adsb_continuo(args: &Args, cfg: &Config, tablero: &Tablero, parar: &Arc<AtomicBool>) -> Result<()> {
+    use dogma::adsb::{Novedad as Nueva, Rastreador};
+    use dogma::bandas::{Formato, Turno};
+    use dogma::turnos::{Escucha, Fin};
+    /// Cada cuánto se manda a la base lo oído.
+    const VOLCADO: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Veces seguidas que el decodificador puede cerrarse solo, recién lanzado, antes de rendirse.
+    const MAX_FALLOS: u32 = 3;
+    if args.adsb_segundos.is_some_and(|s| !(s > 0.0)) {
+        bail!("--adsb-segundos debe ser mayor que 0");
+    }
+    // El turno de bandas.toml, esté activo o no (aquí se pidió a propósito); sin él, el de fábrica.
+    let turno = cfg.turnos.iter().find(|t| t.formato == Formato::Adsb).cloned().unwrap_or_else(|| Turno {
+        nombre: "adsb".into(),
+        titulo: "Aviones ADS-B 1090".into(),
+        protocolo: "adsb".into(),
+        formato: Formato::Adsb,
+        comando: dogma::adsb::mejor_comando("rtl_adsb", &std::env::var_os("PATH").unwrap_or_default()).0,
+        segundos: 20.0,
+        cada: 1,
+        frecuencia_mhz: Some(1090.0),
+        activo: true,
+    });
+    let decodificador = dogma::adsb::decodificador_de(&turno.comando);
+    let mut registro = if args.sin_registro { None } else { Some(Arc::new(Mutex::new(Registro::abrir(&args.base)?))) };
+    // El GPS (si está) da la distancia a cada avión; las demás sondas corren como siempre.
+    let sondas = sondas::lanzar(if args.sin_sondas { &[] } else { &cfg.sondas }, registro.clone(), Ritmo::default());
+    tablero.planes(&[], &format!("{decodificador} en 1090 MHz"), registro.is_some());
+    tablero.sondas(cfg, &sondas);
+    tablero.fase(Fase::Turno(turno.nombre.clone()));
+    eprintln!(
+        "adsb: escucha continua en 1090 MHz con «{}» · {}. Ctrl-C para terminar",
+        turno.comando,
+        if registro.is_some() { "con registro" } else { "sin registro: no se guarda nada" }
+    );
+    let reloj = reloj_de_tramas();
+    let mut rastreador = Rastreador::nuevo();
+    let inicio = Instant::now();
+    let mut fallos = 0;
+    let mut salida = Ok(());
+    while !parar.load(Ordering::SeqCst) {
+        let resta = args.adsb_segundos.map(|s| s - inicio.elapsed().as_secs_f64());
+        if resta.is_some_and(|r| r <= 0.0) {
+            break;
+        }
+        tablero.aviones_escucha(true, true, ahora());
+        let mut ultimo = Instant::now();
+        let r = dogma::turnos::correr_escuchando(
+            &turno,
+            parar,
+            Escucha {
+                segundos: resta,
+                acumular: false,
+                oyente: &mut |linea| {
+                    if let Some((icao, novedad)) = linea.and_then(|l| rastreador.linea(l, reloj())) {
+                        let que = match novedad {
+                            Nueva::AvionNuevo => format!("avión nuevo ({})", dogma::adsb::pais(icao).unwrap_or("país sin dato")),
+                            Nueva::Indicativo(i) => format!("indicativo {i}"),
+                            Nueva::PrimeraPosicion(lat, lon) => format!("posición {lat:.4}, {lon:.4}"),
+                        };
+                        println!("{}  {icao:06X}  {que}", dogma::captura::iso(ahora()));
+                    }
+                    if ultimo.elapsed() >= VOLCADO {
+                        ultimo = Instant::now();
+                        rastreador.deck(sondas.posicion.vigente());
+                        volcar_aviones(&mut rastreador, &mut registro, tablero, &args.base, true);
+                        tablero.sondas(cfg, &sondas);
+                    }
+                },
+            },
+        );
+        volcar_aviones(&mut rastreador, &mut registro, tablero, &args.base, true);
+        tablero.aviones_escucha(false, true, ahora());
+        let r = r?;
+        match r.fin {
+            // Se cumplió el tiempo pedido o llegó Ctrl-C.
+            Fin::TiempoCumplido => break,
+            Fin::Salio(0) => {
+                eprintln!("adsb: el decodificador terminó solo a los {:.1} s; no se relanza", r.segundos);
+                break;
+            }
+            Fin::Salio(codigo) => {
+                let problema = r.problema(&turno).unwrap_or_default();
+                // Si corrió un buen rato fue un tropiezo (el receptor se soltó): se relanza. Si
+                // muere recién lanzado varias veces seguidas, relanzarlo no lo va a arreglar.
+                fallos = if r.segundos < 10.0 { fallos + 1 } else { 1 };
+                if codigo == 127 || fallos >= MAX_FALLOS {
+                    salida = Err(anyhow::anyhow!("{problema}\n    Revisa que el receptor esté conectado y libre (¿hay otro dogma corriendo?) y vuelve a lanzar dogma --adsb"));
+                    break;
+                }
+                eprintln!("dogma: ADSB CAÍDO: {problema}\n    Se relanza en 3 s (intento {fallos} de {MAX_FALLOS}).");
+                let espera = Instant::now();
+                while espera.elapsed().as_secs() < 3 && !parar.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    tablero.fase(Fase::Terminado);
+    println!("adsb: {:.0} s de escucha · {} aviones en memoria · {}", inicio.elapsed().as_secs_f64(), rastreador.vistos(), rastreador.cuentas().texto());
+    for a in rastreador.recientes(dogma::tablero::MAX_AVIONES) {
+        println!("{}", linea_avion(&a));
+    }
+    if sondas.hay() {
+        println!("sondas al cerrar  {}", sondas.detener());
+    }
+    salida
+}
+
+/// Un avión en una línea, para la terminal.
+fn linea_avion(a: &dogma::tablero::AvionVisto) -> String {
+    let o = |t: Option<String>| t.unwrap_or_else(|| "—".into());
+    format!(
+        "      {}  {:<8}  {:<22}  alt {:>6} ft  vel {:>4} kt  rumbo {:>4}  código {}  pos {}{}  tramas {}",
+        a.icao,
+        a.indicativo.as_deref().unwrap_or("—"),
+        a.pais.as_deref().unwrap_or("país sin dato"),
+        o(a.altitud_ft.map(|v| v.to_string())),
+        o(a.velocidad_kt.map(|v| format!("{v:.0}"))),
+        o(a.rumbo.map(|v| format!("{v:.0}°"))),
+        a.codigo.as_deref().unwrap_or("—"),
+        o(a.posicion.map(|(lat, lon)| format!("{lat:.4}, {lon:.4}"))),
+        a.distancia_km.zip(a.marcacion).map(|(d, m)| format!(" (a {d:.0} km, al {m:.0}°)")).unwrap_or_default(),
+        a.mensajes
+    )
+}
+
+/// Día del año (1–366) y hora UTC de un instante, para armar un encabezado SAME.
+fn emision_same(ts: i64) -> String {
+    let iso = dogma::captura::iso(ts);
+    let n = |a: usize, b: usize| iso[a..b].parse::<i64>().unwrap_or(1);
+    let (ano, mes, dia) = (n(0, 4), n(5, 7), n(8, 10));
+    let bisiesto = ano % 4 == 0 && (ano % 100 != 0 || ano % 400 == 0);
+    let antes: i64 = [31, if bisiesto { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].iter().take((mes - 1) as usize).sum();
+    format!("{:03}{}{}", antes + dia, &iso[11..13], &iso[14..16])
+}
+
+/// `--alerta-prueba`: toda la cadena (medir, demodular, SAME, tono, WAV, whisper) contra una
+/// transmisión fabricada aquí mismo. Sirve para comprobar en el equipo real que multimon-ng y
+/// whisper responden, sin esperar a que haya una alerta. Usa base y carpeta temporales.
+fn alerta_prueba(args: &Args, cfg: &Config, tablero: &Tablero, parar: &Arc<AtomicBool>) -> Result<()> {
+    use dogma::alerta::TASA_VOZ;
+    let tasa_voz = TASA_VOZ as f64;
+    let encabezado = format!("ZCZC-CIV-DMO-000000+0015-{}-DOGMA-", emision_same(ahora()));
+    let mut sonido = vec![0.0f32; TASA_VOZ as usize / 2];
+    sonido.extend(dogma::same::generar(&encabezado, tasa_voz, 0.5));
+    sonido.extend(dogma::same::tono(&[1050.0], 3.0, tasa_voz, 0.5));
+    sonido.extend(vec![0.0; TASA_VOZ as usize / 2]);
+    let voz = args.alerta_prueba.as_deref().filter(|r| !r.is_empty());
+    if let Some(ruta) = voz {
+        let (tasa, pcm) = dogma::audio::leer_wav_mono(Path::new(ruta))?;
+        if pcm.is_empty() {
+            bail!("{ruta} no trae sonido");
+        }
+        // A la tasa de la prueba, tomando la muestra más cercana (para una prueba basta).
+        let n = (pcm.len() as f64 * tasa_voz / tasa as f64) as usize;
+        sonido.extend((0..n).map(|i| pcm[((i as f64 * tasa as f64 / tasa_voz) as usize).min(pcm.len() - 1)] as f32 / 32768.0 * 0.9));
+        sonido.extend(vec![0.0; TASA_VOZ as usize / 2]);
+    }
+    sonido.extend(dogma::same::generar("NNNN", tasa_voz, 0.5));
+    let dura = sonido.len() as f64 / tasa_voz;
+
+    let dir = std::env::temp_dir().join(format!("dogma-alerta-prueba-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let base = dir.join("prueba.db");
+    let registro = Arc::new(Mutex::new(Registro::abrir(&base.to_string_lossy())?));
+    let alerta = alerta_con_canal(cfg, 0.0)?;
+    println!("PRUEBA de la cadena de alerta: nada de esto se recibió del aire ni toca la base real.");
+    println!("se «transmite» en 162.475 MHz: {encabezado} ×3, tono de 1050 Hz 3 s{} y NNNN ×3 ({dura:.0} s)", if voz.is_some() { ", la voz del WAV" } else { "" });
+    println!("multimon: {}", if alerta.multimon.trim().is_empty() { "(no se usa)" } else { &alerta.multimon });
+    println!("whisper:  {} -m {} -l {}", alerta.whisper, alerta.modelo, alerta.idioma);
+    // Portadora 20 dB sobre el ruido total del receptor: una señal buena, no perfecta.
+    let mut fuente = dogma::fuente::Modulada::nueva(cfg.radio.tasa_hz, 162.475e6, 20.0, sonido, tasa_voz, 0xA1E47A);
+    let mut oyente = dogma::alerta::Oyente::nuevo(&alerta, &dir, Some(registro.clone()), tablero.clone());
+    let resumen = escuchar_alerta(&mut oyente, &mut fuente, Some(dura + 3.0), alerta.umbral_db, parar)?;
+    if !parar.load(Ordering::SeqCst) {
+        oyente.cola().esperar_vacia(std::time::Duration::from_secs_f64(alerta.tope_s + 10.0), parar);
+    }
+    imprimir_boletines(&registro, &resumen, &dir);
+    if let Some(aviso) = tablero.leer(|e| e.alerta.aviso.clone()) {
+        println!("aviso: {aviso}");
+    }
+    let leido = resumen.boletines.iter().any(|b| b.same.as_ref().is_some_and(|s| s.crudo == encabezado) && b.tono.as_deref() == Some("1050"));
+    println!("carpeta de la prueba (se puede borrar): {}", dir.display());
+    if !leido {
+        bail!("la prueba no leyó de vuelta el encabezado y el tono que transmitió: algo falla entre la demodulación y el decodificador");
+    }
+    println!("PRUEBA: el encabezado SAME y el tono se leyeron de vuelta bien.");
     Ok(())
 }
 
@@ -621,12 +1064,30 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
     tablero.planes(&planes, &equipo, registro.is_some());
     tablero.sondas(cfg, &sondas);
 
+    // La ganancia de cada plan. Vive fuera del motor: si el receptor se cae y el motor vuelve a
+    // arrancar, lo calibrado se conserva y solo hay que volver a ponerlo.
+    let mut ganancias = GANANCIAS.lock().unwrap_or_else(|e| e.into_inner());
+    let control = ganancias.get_or_insert_with(|| Control::nuevo(cfg));
+    {
+        let f = fuente.as_mut().expect("recién abierta");
+        control.reabierto(f.as_ref());
+        vigia.actividad("calibraba la ganancia de los planes");
+        let nombres: Vec<String> = planes.iter().map(|p| p.nombre.clone()).collect();
+        dogma::ganancia::preparar(control, f.as_mut(), &nombres, registro.as_deref(), tablero)?;
+    }
+
     let escribir_directorio = |registro: &Arc<Mutex<Registro>>| {
         let texto = dogma::directorio::generar(&registro.lock().unwrap_or_else(|e| e.into_inner()), cfg, atribuciones, ahora());
         if let Err(e) = texto.and_then(|t| dogma::directorio::escribir(capturas, &t)) {
             eprintln!("dogma: no se pudo escribir el directorio en {}: {e:#}", capturas.display());
         }
     };
+    // La escucha de alerta temprana usa el receptor propio (no lo cede), así que también corre
+    // con fuente sintética; con una captura no, porque no se resintoniza.
+    let mut oyente = (cfg.alerta.activo && !args.sin_turnos && se_resintoniza).then(|| dogma::alerta::Oyente::nuevo(&cfg.alerta, capturas, registro.clone(), tablero.clone()));
+    // Lo que se sabe de cada avión vive entre un turno `adsb` y el siguiente.
+    let mut rastreador = dogma::adsb::Rastreador::nuevo();
+    let reloj = reloj_de_tramas();
     let mut directorio_viejo = false;
     let mut seguidor = dogma::seguir::Seguidor::default();
     let destino_audio = |cfg: &Config| match &args.audio_wav {
@@ -666,12 +1127,15 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
             // Umbral y grabación se pueden cambiar en AJUSTES: cada plan arranca con lo vigente.
             let vigente = tablero.vigente(cfg);
             let cfg = &vigente;
-            let ctx = Contexto { cfg, atribuciones, capturas, equipo: &equipo };
+            let ctx = Contexto { cfg, atribuciones, capturas, equipo: &equipo, ganancia_db: None };
             // Señal fija pedida desde el menú (o con --fijar): el barrido espera hasta que se suelte.
             if tablero.objetivo().is_some() {
                 if se_resintoniza {
                     vigia.actividad("estaba en una señal fija");
-                    dogma::fija::seguir(f.as_mut(), cfg, tablero, parar, &destino_audio(cfg))?;
+                    // Cada señal fija se escucha con la ganancia del plan que la cubre.
+                    dogma::fija::estancias_con(f.as_mut(), cfg, tablero, parar, &destino_audio(cfg), &mut |f, senal| {
+                        ganancia_en(control, f, senal.hz(), registro.as_ref(), tablero)
+                    })?;
                     if parar.load(Ordering::SeqCst) {
                         break 'vueltas;
                     }
@@ -683,9 +1147,12 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                 }
             }
             vigia.actividad(format!("barría el plan {}", plan.nombre));
+            // La ganancia del plan se pone aquí y no se toca hasta que termine su barrido.
+            control.aplicar(f.as_mut(), &plan.nombre)?;
+            let ctx = Contexto { ganancia_db: control.db_de(&plan.nombre), ..ctx };
             let t0 = Instant::now();
             let g = geometria(plan, f.tasa());
-            let espectro = barrer_con(f.as_mut(), plan, &cfg.deteccion, cfg.bloques(g.n), &mut |hz| tablero.sintonia(n_plan, hz))?;
+            let (espectro, recorte) = barrer_midiendo(f.as_mut(), plan, &cfg.deteccion, cfg.bloques(g.n), &mut |hz| tablero.sintonia(n_plan, hz))?;
             let seg = t0.elapsed().as_secs_f64();
             let saltos = g.centros.len();
 
@@ -721,6 +1188,10 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                     }
                 }
             }
+            // Con ganancia por plan, el renglón dice con cuál se barrió y cuánto recortó.
+            if let Some(db) = control.db_de(&plan.nombre).filter(|_| control.activo()) {
+                nota += &format!("  ganancia {db:.1} dB  recorte {:.2} %", recorte.fraccion() * 100.0);
+            }
             println!(
                 "[{}] {:6} {:>4} saltos en {:>6.2} s ({:>5.1} ms/salto)  piso {:>6.1} dB  contactos {}{}",
                 vuelta,
@@ -747,6 +1218,12 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
             }
             tablero.barrido(n_plan, plan.paso_hz(), &espectro, &contactos, seg, nuevos_en_base, ahora());
             tablero.avisos(ahora(), &avisos);
+            // Vigilancia de la ganancia: lo que se decida aquí se aplica en el siguiente barrido
+            // de este plan. El piso de este barrido ya quedó en la historia con la ganancia vieja.
+            match control.tras_barrido(&plan.nombre, &Medida { piso_db: piso as f64, recorte }) {
+                Some(cambio) => dogma::ganancia::anotar(&cambio, control, registro.as_deref(), tablero),
+                None => tablero.publicar_ganancia(control, None),
+            }
             tablero.sondas(cfg, &sondas);
             if let Some(reg) = &registro {
                 tablero.base(&reg.lock().unwrap_or_else(|e| e.into_inner()));
@@ -759,7 +1236,9 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                     if parar.load(Ordering::SeqCst) || !tablero.seguir_contacto(senal) {
                         break;
                     }
-                    let (_, estancias) = dogma::fija::estancias(f.as_mut(), cfg, tablero, parar, &destino_audio(cfg))?;
+                    let (_, estancias) = dogma::fija::estancias_con(f.as_mut(), cfg, tablero, parar, &destino_audio(cfg), &mut |f, senal| {
+                        ganancia_en(control, f, senal.hz(), registro.as_ref(), tablero)
+                    })?;
                     anotar_estancias(&estancias, &plan.nombre, cfg, &mut seguidor, &registro);
                 }
             }
@@ -787,7 +1266,26 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                 drop(fuente.take()); // suelta el SDR
                 tablero.fase(Fase::Turno(turno.nombre.clone()));
                 std::thread::sleep(RESPIRO_SDR);
-                let r = dogma::turnos::correr_hasta(turno, &parar)?;
+                let es_adsb = turno.formato == dogma::bandas::Formato::Adsb;
+                let cuentas_antes = rastreador.cuentas();
+                let mut r = if es_adsb {
+                    // Las mismas líneas que cuenta el turno pasan, con su hora, al rastreador.
+                    rastreador.deck(sondas.posicion.vigente());
+                    tablero.aviones_escucha(true, false, ahora());
+                    let escucha = dogma::turnos::Escucha { segundos: Some(turno.segundos), acumular: true, oyente: &mut |linea| drop(linea.and_then(|l| rastreador.linea(l, reloj()))) };
+                    let r = dogma::turnos::correr_escuchando(turno, &parar, escucha);
+                    tablero.aviones_escucha(false, false, ahora());
+                    r?
+                } else {
+                    dogma::turnos::correr_hasta(turno, &parar)?
+                };
+                if es_adsb {
+                    // La fila de `emisores` lleva el indicativo, si el avión ya lo dijo.
+                    for m in &mut r.mensajes {
+                        let indicativo = u32::from_str_radix(&m.identificador, 16).ok().and_then(|icao| rastreador.indicativo(icao));
+                        m.descripcion = descripcion_avion(&m.descripcion, indicativo);
+                    }
+                }
                 // Si lo siguiente que pasa es que el receptor no vuelve, esto es lo que queda anotado.
                 let como = r.como_salio(&turno.nombre);
                 vigia.turno_termino(&turno.nombre, &como);
@@ -819,6 +1317,14 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                     nota
                 );
                 println!("      {como}");
+                if es_adsb {
+                    let guardado = volcar_aviones(&mut rastreador, &mut registro, tablero, &args.base, false);
+                    println!(
+                        "      aviones: {}{}",
+                        rastreador.cuentas().desde(cuentas_antes).texto(),
+                        guardado.map(|g| format!(" · en la base: {} nuevos, {} ya conocidos, {} puntos de traza", g.nuevos, g.repetidos, g.puntos)).unwrap_or_default()
+                    );
+                }
                 let mut vistos: Vec<&str> = r.mensajes.iter().map(|m| m.identificador.as_str()).collect();
                 vistos.sort();
                 vistos.dedup();
@@ -838,7 +1344,36 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                     break 'vueltas;
                 }
                 std::thread::sleep(RESPIRO_SDR);
-                fuente = Some(vigilada(reabrir_radio(cfg)?));
+                let reabierta = vigilada(reabrir_radio(cfg)?);
+                // Vuelve con la ganancia de arranque: el siguiente barrido pone la de su plan.
+                control.reabierto(reabierta.as_ref());
+                fuente = Some(reabierta);
+            }
+        }
+        // Turno de alerta temprana: unos segundos en los siete canales. Con una señal pedida no se
+        // atiende: toca en la siguiente vuelta que le corresponda.
+        if let Some(oyente) = oyente.as_mut().filter(|_| cfg.alerta.toca(vuelta) && tablero.objetivo().is_none()) {
+            if parar.load(Ordering::SeqCst) {
+                break 'vueltas;
+            }
+            let f = fuente.as_mut().expect("el radio se reabre al terminar cada turno");
+            vigia.actividad("escuchaba los canales de alerta temprana");
+            tablero.fase(Fase::Turno("alerta".into()));
+            ganancia_en(control, f.as_mut(), dogma::bandas::CANALES_ALERTA_MHZ[3] * 1e6, registro.as_ref(), tablero)?;
+            let r = oyente.escuchar(f.as_mut(), Some(cfg.alerta.segundos), false, parar, &|| sondas.posicion.vigente(), &mut |_| ())?;
+            let (mhz, db) = r.mas_fuerte();
+            println!(
+                "[{}] turno {:14} {:>5.1} s  boletines {}  más fuerte {mhz:.3} MHz {db:+.1} dB{}",
+                vuelta,
+                "alerta",
+                r.segundos,
+                r.boletines.len(),
+                if db < cfg.alerta.umbral_db { "  (sin señal)" } else { "" }
+            );
+            println!("      {}", dogma::alerta::Resumen::niveles(&r.maximos));
+            tablero.turno("alerta", ahora(), r.boletines.len(), None);
+            if let Some(reg) = &registro {
+                tablero.base(&reg.lock().unwrap_or_else(|e| e.into_inner()));
             }
         }
         if sondas.hay() {
@@ -856,6 +1391,93 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
     if sondas.hay() {
         println!("sondas al cerrar  {}", sondas.detener());
     }
+    Ok(())
+}
+
+/// La ganancia de cada plan en la sesión. Fuera del motor para que sobreviva a sus reinicios.
+static GANANCIAS: Mutex<Option<Control>> = Mutex::new(None);
+
+/// Lo que `bandas.toml` pide de ganancia para un plan, para `--listar` y `--calibrar`.
+fn ganancia_pedida(cfg: &Config, plan: &Plan) -> String {
+    match (plan.ganancia_db, cfg.radio.ganancia_db) {
+        (Some(g), _) => g.to_string(),
+        (None, Some(g)) => format!("{g} (global)"),
+        (None, None) => "del chip (global)".to_string(),
+    }
+}
+
+/// Pone la ganancia que le toca a una frecuencia suelta (señal fija, alerta, TV, RDS): la del
+/// plan que la cubre o, si ninguno, la del más cercano.
+fn ganancia_en(control: &mut Control, fuente: &mut dyn FuenteIq, hz: f64, registro: Option<&Arc<Mutex<Registro>>>, tablero: &Tablero) -> Result<()> {
+    if !control.activo() {
+        return Ok(());
+    }
+    let Some(nombre) = control.plan_para(hz) else { return Ok(()) };
+    dogma::ganancia::preparar(control, fuente, std::slice::from_ref(&nombre), registro.map(|r| r.as_ref()), tablero)?;
+    control.aplicar(fuente, &nombre)?;
+    Ok(())
+}
+
+/// `--calibrar`: busca la ganancia de cada plan, imprime la tabla y sale.
+fn calibrar(args: &Args, cfg: &Config, parar: &Arc<AtomicBool>) -> Result<()> {
+    let (mut fuente, planes, _) = abrir_fuente(args, cfg)?;
+    let mut control = Control::nuevo(cfg);
+    control.reabierto(fuente.as_ref());
+    if control.inerte() {
+        bail!("--calibrar necesita el receptor: {} no tiene ganancia que ajustar", fuente.nombre());
+    }
+    let mut registro = if args.sin_registro { None } else { Some(Registro::abrir(&args.base)?) };
+    let nombres: Vec<String> = planes.iter().map(|p| p.nombre.clone()).collect();
+    let (minima, maxima) = (control.escalones()[0], control.escalones()[control.escalones().len() - 1]);
+    let propio = control.medir_piso_propio(fuente.as_mut(), &nombres)?;
+    println!("calibración de ganancia con {}: {} escalones de {minima:.1} a {maxima:.1} dB", fuente.nombre(), control.escalones().len());
+    println!(
+        "piso propio del receptor {propio:.1} dB{}. Se busca la ganancia más alta con el piso del plan en {:.1} dB o menos,",
+        if cfg.ganancia.piso_propio_db.is_some() { " (de bandas.toml)" } else { " (el más bajo de estos planes con la ganancia mínima)" },
+        control.objetivo_db()
+    );
+    println!("recorte de {:.2} % o menos y picos a {:.0} dB o más del tope del convertidor.", cfg.ganancia.recorte_max * 100.0, dogma::ganancia::MARGEN_PICO_DB);
+    println!();
+    println!("{:8} {:>16} {:>9} {:>9} {:>11} {:>9} {:>8} {:>7}", "plan", "bandas.toml", "elegida", "piso dB", "sobre el", "recorte", "medidas", "tardó");
+    println!("{:8} {:>16} {:>9} {:>9} {:>11} {:>9} {:>8} {:>7}", "", "", "dB", "", "propio dB", "%", "", "s");
+    let mut guardadas = 0;
+    let mut avisos = Vec::new();
+    for plan in &planes {
+        if parar.load(Ordering::SeqCst) {
+            break;
+        }
+        let t0 = Instant::now();
+        let c = control.buscar(fuente.as_mut(), &plan.nombre)?;
+        println!(
+            "{:8} {:>16} {:>9.1} {:>9.1} {:>+11.1} {:>9.2} {:>8} {:>7.1}",
+            plan.nombre,
+            ganancia_pedida(cfg, plan),
+            c.db,
+            c.piso_db,
+            c.piso_db - propio,
+            c.recorte * 100.0,
+            c.medidas,
+            t0.elapsed().as_secs_f64()
+        );
+        if let Some(a) = &c.aviso {
+            avisos.push(format!("{}: {a}", plan.nombre));
+        }
+        // Solo los planes en «auto» usan lo guardado; para los demás la tabla es una sugerencia.
+        if control.plan(&plan.nombre).is_some_and(|p| p.modo == Modo::Auto) {
+            if let Some(reg) = registro.as_mut() {
+                reg.ganancia_asentar(ahora(), &c, true)?;
+                guardadas += 1;
+            }
+        }
+    }
+    println!();
+    for a in &avisos {
+        println!("AVISO  {a}");
+    }
+    if guardadas > 0 {
+        println!("{guardadas} planes en \"auto\" arrancan con su ganancia de esta tabla (guardada en {}).", args.base);
+    }
+    println!("Para dejar fija una ganancia: ganancia_db = <dB> dentro de su [[plan]]; para que se calibre sola: ganancia_db = \"auto\".");
     Ok(())
 }
 
@@ -919,7 +1541,7 @@ fn abrir_radio(cfg: &Config, chequear: bool, prueba_hz: f64) -> Result<Box<dyn F
     /// Menos que esto entre ganancia mínima y máxima se considera «no responde».
     const MINIMO_DB: f64 = 3.0;
     let r = &cfg.radio;
-    let mut radio = dogma::fuente::Soapy::abrir(&r.args, r.tasa_hz, r.ganancia_db, r.asentamiento_ms)?;
+    let mut radio = dogma::fuente::Soapy::abrir(&r.args, r.tasa_hz, r.ganancia_al_abrir(), r.asentamiento_ms)?;
     if chequear {
         let delta = radio.respuesta_a_ganancia(prueba_hz)?;
         if delta < MINIMO_DB {

@@ -12,6 +12,16 @@ pub trait FuenteIq {
     fn sintonizar(&mut self, hz: f64) -> Result<()>;
     /// Llena `buf` completo o devuelve error.
     fn leer(&mut self, buf: &mut [Complex32]) -> Result<()>;
+    /// Ganancias que ofrece el sintonizador, en dB y de menor a mayor. Vacía = esta fuente no
+    /// tiene ganancia que ajustar (sintética, captura) y `fijar_ganancia` no hace nada.
+    fn ganancias(&self) -> Vec<f64> {
+        Vec::new()
+    }
+    /// Fija la ganancia (`None` = el control automático del chip) y deja la fuente asentada.
+    /// Toda la decisión de cuál poner vive en `ganancia.rs`; aquí solo se obedece.
+    fn fijar_ganancia(&mut self, _db: Option<f64>) -> Result<()> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- sintética
@@ -109,6 +119,70 @@ impl FuenteIq for Sintetica {
                 im += amp * fase.sin();
             }
             *m = Complex32::new(re as f32, im as f32);
+            self.t += 1;
+        }
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------------------- modulada
+
+/// Ruido más un emisor de FM angosta que transmite un sonido dado, una sola vez: la portadora
+/// dura lo que dura el sonido y después solo queda ruido. Es para probar sin radio todo lo que
+/// va del aire al sonido (pruebas y `dogma --alerta-prueba`). No transmite nada.
+pub struct Modulada {
+    tasa: f64,
+    centro: f64,
+    hz: f64,
+    amplitud: f64,
+    desviacion_hz: f64,
+    sonido: Vec<f32>,
+    tasa_sonido: f64,
+    t: u64,
+    fase: f64,
+    ruido: Sintetica,
+}
+
+impl Modulada {
+    /// `db`: potencia de la portadora respecto a la potencia total del ruido. `sonido` va de −1 a 1.
+    pub fn nueva(tasa: f64, hz: f64, db: f64, sonido: Vec<f32>, tasa_sonido: f64, semilla: u64) -> Self {
+        Modulada { tasa, centro: 0.0, hz, amplitud: 10f64.powf(db / 20.0), desviacion_hz: 5_000.0, sonido, tasa_sonido, t: 0, fase: 0.0, ruido: Sintetica::nueva(tasa, Vec::new(), semilla) }
+    }
+
+    /// Segundos que dura la transmisión.
+    pub fn segundos(&self) -> f64 {
+        self.sonido.len() as f64 / self.tasa_sonido
+    }
+}
+
+impl FuenteIq for Modulada {
+    fn nombre(&self) -> String {
+        format!("sintética (FM angosta en {:.3} MHz, {:.0} s)", self.hz / 1e6, self.segundos())
+    }
+    fn tasa(&self) -> f64 {
+        self.tasa
+    }
+    fn sintonizar(&mut self, hz: f64) -> Result<()> {
+        self.centro = hz;
+        Ok(())
+    }
+    fn leer(&mut self, buf: &mut [Complex32]) -> Result<()> {
+        use std::f64::consts::TAU;
+        self.ruido.leer(buf)?;
+        let desfase = self.hz - self.centro;
+        if desfase.abs() >= self.tasa / 2.0 {
+            self.t += buf.len() as u64;
+            return Ok(());
+        }
+        for m in buf.iter_mut() {
+            let pos = self.t as f64 * self.tasa_sonido / self.tasa;
+            let i = pos as usize;
+            if i + 1 < self.sonido.len() {
+                let x = self.sonido[i] as f64 + (self.sonido[i + 1] - self.sonido[i]) as f64 * pos.fract();
+                self.fase = (self.fase + TAU * self.desviacion_hz * x / self.tasa) % TAU;
+                let angulo = TAU * desfase * (self.t as f64 / self.tasa) + self.fase;
+                *m += Complex32::new((self.amplitud * angulo.cos()) as f32, (self.amplitud * angulo.sin()) as f32);
+            }
             self.t += 1;
         }
         Ok(())
@@ -319,6 +393,30 @@ mod radio {
         }
         fn leer(&mut self, buf: &mut [Complex32]) -> Result<()> {
             Self::leer_en(&mut self.flujo, buf)
+        }
+        fn ganancias(&self) -> Vec<f64> {
+            // SoapySDR solo da el rango; los escalones reales los pone `ganancia::escalones`.
+            match self.dev.gain_range(Rx, 0) {
+                Ok(r) => crate::ganancia::escalones(r.minimum, r.maximum),
+                Err(_) => Vec::new(),
+            }
+        }
+        fn fijar_ganancia(&mut self, db: Option<f64>) -> Result<()> {
+            match db {
+                Some(g) => {
+                    self.dev.set_gain_mode(Rx, 0, false)?;
+                    self.dev.set_gain(Rx, 0, g)?;
+                }
+                None => self.dev.set_gain_mode(Rx, 0, true)?,
+            }
+            // El chequeo de salud restaura esta ganancia, no la de arranque.
+            self.ganancia_db = db;
+            // Como al resintonizar: lo que ya está en la cola se leyó con la ganancia anterior.
+            Self::vaciar(&mut self.flujo)?;
+            if !self.descarte.is_empty() {
+                Self::leer_en(&mut self.flujo, &mut self.descarte)?;
+            }
+            Ok(())
         }
     }
 }

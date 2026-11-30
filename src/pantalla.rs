@@ -1,4 +1,4 @@
-//! La pantalla: seis vistas que rotan, dibujadas a mano sobre egui.
+//! La pantalla: siete vistas que rotan, dibujadas a mano sobre egui.
 //!
 //! Solo lee del `Tablero`. Se redibuja cuando el tablero cambia, una vez por segundo para el
 //! reloj y dos veces por segundo durante una alerta; nunca en animación continua.
@@ -6,7 +6,7 @@
 
 use crate::ajustes::{Dispositivo, Fila, Idioma, Panel, Prueba, FILAS};
 use crate::catalogo::{Catalogo, Cursor, Senal, RANGO_RECEPTOR_MHZ};
-use crate::tablero::{Emisor, Estado, Fase, Rotacion, Tablero, VistaPlan, CASCADA_DB};
+use crate::tablero::{Emisor, Estado, EstadoAlerta, Fase, Rotacion, Tablero, VistaPlan, CASCADA_DB};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,19 +34,22 @@ pub struct Opciones {
 }
 
 /// (título, japonés, inglés, archivo).
-pub const PANTALLAS: [(&str, &str, &str, &str); 6] = [
+pub const PANTALLAS: [(&str, &str, &str, &str); 7] = [
     ("ESPECTRO", "スペクトル", "SPECTRUM", "espectro"),
     ("CONTACTOS", "接触", "CONTACTS", "contactos"),
     ("BANDAS", "周波数帯", "BANDS", "bandas"),
     ("POSICIÓN", "位置", "POSITION", "posicion"),
     ("REDES", "無線網", "NETWORKS", "redes"),
     ("SISTEMA", "システム", "SYSTEM", "sistema"),
+    ("ALERTAS", "警報", "ALERTS", "alertas"),
 ];
 const CONTACTOS: usize = 1;
 /// Cuánto se queda la pantalla en CONTACTOS cuando aparece una señal nueva.
 const ALERTA: Duration = Duration::from_secs(30);
 /// ESPECTRO sigue al plan en curso, pero no cambia de plan más seguido que esto.
 const MINIMO_POR_PLAN: Duration = Duration::from_secs(4);
+/// Cuántos segundos se anuncia en la cabecera un encabezado SAME recién oído.
+const SAME_RECIENTE_S: i64 = 600;
 
 const NEGRO: Color32 = Color32::from_rgb(0, 0, 0);
 const VERDE: Color32 = Color32::from_rgb(0x39, 0xff, 0x6a);
@@ -371,10 +374,11 @@ impl Muro {
             return false;
         }
         let total = PANTALLAS.len();
-        // Tras las pantallas: CONTACTOS con la alerta encendida, los ajustes, el menú y una señal fija.
-        // Con el estado de ejemplo, además, ESPECTRO con el panel del agente abierto.
+        // Tras las pantallas: CONTACTOS con el aviso de contacto nuevo, los ajustes, el menú y una
+        // señal fija. Con el estado de ejemplo, además, ESPECTRO con el panel del agente abierto y
+        // ESPECTRO con la franja de un encabezado SAME recién oído.
         let ultima = match (&self.ejemplo, &c.senal) {
-            (Some(_), _) => total + 4,
+            (Some(_), _) => total + 5,
             (None, Some(_)) => total + 3,
             (None, None) => total + 1,
         };
@@ -393,6 +397,12 @@ impl Muro {
             ej.fija = (c.siguiente == total + 3).then(fija_ejemplo);
             c.fija_desde = ej.fija.is_some().then_some(ahora);
             self.agente_forzado = c.siguiente == total + 4;
+            // Es la última captura: el encabezado de ejemplo se queda «recién oído».
+            if c.siguiente == total + 5 {
+                if let Some(s) = ej.alerta.ultimo_same.as_mut() {
+                    s.ts = crate::registro::ahora() - 45;
+                }
+            }
         } else if c.siguiente == total + 3 {
             match c.fija_desde {
                 None => {
@@ -413,11 +423,14 @@ impl Muro {
         }
         let (indice, nombre) = match c.siguiente {
             n if n < total => (n, format!("{:02}-{}.png", n + 1, PANTALLAS[n].3)),
-            n if n == total => (CONTACTOS, "07-alerta.png".to_string()),
-            n if n == total + 1 => (0, "10-ajustes.png".to_string()),
-            n if n == total + 2 => (0, "08-menu.png".to_string()),
-            n if n == total + 3 => (0, "09-senal.png".to_string()),
-            _ => (0, "11-agente.png".to_string()),
+            // «contacto-nuevo» era «07-alerta»: cambió de nombre para no confundirse con la
+            // pantalla ALERTAS (07-alertas), y todo lo que sigue se recorrió un número.
+            n if n == total => (CONTACTOS, "08-contacto-nuevo.png".to_string()),
+            n if n == total + 1 => (0, "11-ajustes.png".to_string()),
+            n if n == total + 2 => (0, "09-menu.png".to_string()),
+            n if n == total + 3 => (0, "10-senal.png".to_string()),
+            n if n == total + 4 => (0, "12-agente.png".to_string()),
+            _ => (0, "13-same.png".to_string()),
         };
         self.rot.ir(indice, ahora);
         c.pendiente = Some((nombre, ahora));
@@ -939,7 +952,8 @@ impl L<'_> {
     fn mono_cabe(&self, pos: Pos2, al: Align2, s: &str, tam: f32, minimo: f32, c: Color32, max: f32) -> Rect {
         let minimo = minimo.max(LETRA_MINIMA);
         let t = self.tam_que_cabe(s, tam, FontFamily::Monospace, max);
-        if t >= minimo.min(tam) {
+        // Se vuelve a medir: con letra muy chica el ancho va por píxeles enteros y encoger no basta.
+        if t >= minimo.min(tam) && (t >= tam || self.ancho(s, t, FontFamily::Monospace) <= max) {
             return self.mono(pos, al, s, t, c);
         }
         // Ni con la letra mínima cabe: se recorta, midiendo lo que de verdad ocupa cada letra.
@@ -954,6 +968,29 @@ impl L<'_> {
         for renglon in partir(s, letras) {
             self.mono(pos2(pos.x, y), Align2::LEFT_TOP, renglon, tam, c);
             y += self.s(tam * 1.35);
+        }
+        y
+    }
+
+    /// Como `parrafo`, pero sin pasar de la `y` de `tope` ni de `lineas` renglones: si sobra texto,
+    /// el último renglón termina en «…». Devuelve la `y` donde termina.
+    fn parrafo_hasta(&self, pos: Pos2, s: &str, tam: f32, c: Color32, max: f32, tope: f32, lineas: usize) -> f32 {
+        let alto = self.s(tam * 1.35);
+        let caben = (((tope + 0.5 - pos.y) / alto).floor().max(0.0) as usize).min(lineas);
+        // Las letras por renglón salen de lo que mide la letra de verdad, para que ningún renglón
+        // tenga que encogerse y quede de otro tamaño que sus vecinos.
+        let por_letra = (self.ancho("0000000000", tam, FontFamily::Monospace) / 10.0).max(1.0);
+        let letras = ((max / por_letra).floor() as usize).max(12);
+        let renglones = partir(s, letras);
+        let mut y = pos.y;
+        for (i, renglon) in renglones.iter().take(caben).enumerate() {
+            let texto: String = if i + 1 == caben && renglones.len() > caben {
+                renglon.chars().take(letras - 1).chain(std::iter::once('…')).collect()
+            } else {
+                renglon.clone()
+            };
+            self.mono_cabe(pos2(pos.x, y), Align2::LEFT_TOP, &texto, tam, tam * 0.85, c, max);
+            y += alto;
         }
         y
     }
@@ -1204,7 +1241,8 @@ impl Muro {
             (_, 2) => bandas(&l, cuerpo, e, ahora),
             (_, 3) => posicion(&l, cuerpo, e, ahora),
             (_, 4) => redes(&l, cuerpo, e, ts),
-            _ => sistema(&l, cuerpo, e, ts),
+            (_, 5) => sistema(&l, cuerpo, e, ts),
+            _ => alertas(&l, cuerpo, e, ts),
         }
         if let Some(m) = fallo {
             aviso_fallo(&l, cuerpo, m);
@@ -1300,14 +1338,27 @@ impl Muro {
         // Banda bajo el título: una línea, o franjas de advertencia si hay alerta o fallo.
         let (sobre, bajo, tam_banda) = if l.chica { (10.0, 6.0, 15.0) } else { (14.0, 10.0, 20.0) };
         let banda = Rect::from_min_max(pos2(r.left() + l.s(28.0), r.bottom() - l.s(sobre)), pos2(r.right() - l.s(28.0), r.bottom() + l.s(bajo)));
-        if fallo || alerta {
-            let (c, texto) = if fallo {
-                (ROJO, format!("{} · FALLO · REINTENTANDO", l.l2("警告", "WARNING")))
+        // Un encabezado SAME recién oído se anuncia en cualquier pantalla. El fallo manda sobre él,
+        // y él sobre el contacto nuevo. Una prueba se dice como prueba: franja quieta y atenuada.
+        let same = e.alerta.ultimo_same.as_ref().filter(|s| (0..SAME_RECIENTE_S).contains(&(ts - s.ts)));
+        if fallo || alerta || same.is_some() {
+            let (c, texto, encendida) = if fallo {
+                (ROJO, format!("{} · FALLO · REINTENTANDO", l.l2("警告", "WARNING")), true)
+            } else if let Some(s) = same {
+                let prueba = crate::same::es_prueba(&s.same.evento);
+                let evento = crate::same::evento(&s.same.evento).map(str::to_uppercase).unwrap_or_else(|| s.same.evento.clone());
+                let texto = if prueba {
+                    format!("SAME · PRUEBA · {evento} · HACE {}", hace(ts - s.ts).to_uppercase())
+                } else {
+                    format!("{} · ALERTA SAME · {evento} · HACE {}", l.l2("警告", "WARNING"), hace(ts - s.ts).to_uppercase())
+                };
+                // Lo que no quepa en la banda se recorta.
+                let caben = ((banda.width() - l.s(120.0)) / (l.s(tam_banda + 2.0) * 0.62)) as usize;
+                (AMBAR, recorta(&texto, caben.max(12)), !prueba && (self.captura.is_some() || ts % 2 == 0))
             } else {
-                (AMBAR, format!("{} · CONTACTO NUEVO · {}", l.l2("警告", "WARNING"), l.l2("新規信号", "NEW SIGNAL")))
+                // Parpadeo lento: medio segundo sí, medio no.
+                (AMBAR, format!("{} · CONTACTO NUEVO · {}", l.l2("警告", "WARNING"), l.l2("新規信号", "NEW SIGNAL")), self.alerta_forzada || ts % 2 == 0 || !alerta)
             };
-            // Parpadeo lento: medio segundo sí, medio no.
-            let encendida = fallo || self.alerta_forzada || ts % 2 == 0 || !alerta;
             l.franjas(banda, if encendida { c } else { c.gamma_multiply(0.45) });
             let caja = Rect::from_center_size(banda.center(), vec2(l.s(tam_banda + 2.0) * texto.chars().count() as f32 * 0.62 + l.s(40.0), banda.height()));
             l.p.rect_filled(caja, 0.0, NEGRO);
@@ -2434,6 +2485,316 @@ fn sistema(l: &L, r: Rect, e: &Estado, ts: i64) {
     lista_avisos(l, da, e, ts);
 }
 
+/// ALERTAS: los siete canales de alerta temprana (162.400–162.550 MHz), el último encabezado SAME
+/// y el último boletín con su transcripción. Reglas:
+/// - apaisada: tres columnas (ESCUCHA, SAME y BOLETÍN, que se queda con el ancho de sobra);
+///   vertical: ESCUCHA y SAME arriba y el BOLETÍN abajo, a lo ancho;
+/// - cada panel se llena de arriba abajo en orden de importancia y lo que no cabe se queda fuera;
+/// - chica: titulares, renglones y letra más chicos; estrecha (800x480): ESCUCHA toma un poco más
+///   de ancho, que es donde más renglones se parten.
+///
+/// El texto del boletín, la emisora y las zonas vienen del aire: aquí solo se dibujan como texto.
+fn alertas(l: &L, r: Rect, e: &Estado, ts: i64) {
+    let hueco = l.s(20.0);
+    let cajas = if l.forma == Forma::Vertical {
+        let corte = r.top() + r.height() * 0.54;
+        let w = (r.width() - hueco) / 2.0;
+        [
+            Rect::from_min_max(r.min, pos2(r.left() + w, corte)),
+            Rect::from_min_max(pos2(r.left() + w + hueco, r.top()), pos2(r.right(), corte)),
+            Rect::from_min_max(pos2(r.left(), corte + hueco), r.max),
+        ]
+    } else {
+        let util = r.width() - hueco * 2.0;
+        let (w1, w2) = if l.estrecha() { (util * 0.33, util * 0.27) } else { (util * 0.30, util * 0.28) };
+        [
+            Rect::from_min_size(r.min, vec2(w1, r.height())),
+            Rect::from_min_size(pos2(r.left() + w1 + hueco, r.top()), vec2(w2, r.height())),
+            Rect::from_min_max(pos2(r.left() + w1 + w2 + hueco * 2.0, r.top()), r.max),
+        ]
+    };
+    let d = l.panel(cajas[0], "G-01", &format!("ESCUCHA / {}", l.l2("受信", "LISTENING")), VERDE_MEDIO);
+    let ds = l.panel(cajas[1], "G-02", &format!("ENCABEZADO SAME / {}", l.l2("警報符号", "SAME HEADER")), VERDE_MEDIO);
+    let db = l.panel(cajas[2], "G-03", &format!("ÚLTIMO BOLETÍN / {}", l.l2("放送文", "BULLETIN")), VERDE_MEDIO);
+    escucha_alerta(l, d, &e.alerta, ts);
+    same_alerta(l, ds, &e.alerta, ts);
+    boletin_alerta(l, db, &e.alerta, ts);
+}
+
+/// Tope de la barra de nivel de un canal de alerta, en dB sobre el piso.
+const ALERTA_BARRA_DB: f32 = 30.0;
+
+/// Panel ESCUCHA de ALERTAS: qué está haciendo el receptor, el aviso de que con un solo receptor
+/// casi no se escucha, los siete canales con su nivel, los contadores y, abajo, el aviso del motor.
+fn escucha_alerta(l: &L, d: Rect, a: &EstadoAlerta, ts: i64) {
+    let ancho = d.width();
+    let (titular, color) = if !a.activo {
+        ("APAGADA".to_string(), VERDE_TENUE)
+    } else if let Some(mhz) = a.canal_abierto.filter(|_| a.escuchando) {
+        (format!("OYENDO {mhz:.3}"), VERDE)
+    } else if a.escuchando {
+        ("ESCUCHANDO".to_string(), VERDE)
+    } else if a.continuo {
+        ("SIN ESCUCHAR".to_string(), VERDE_MEDIO)
+    } else {
+        ("EN ESPERA".to_string(), VERDE_MEDIO)
+    };
+    let t = l.tit_cabe(d.left_top(), Align2::LEFT_TOP, &titular, if l.chica { 34.0 } else { 52.0 }, color, ancho);
+    let mut y = t.bottom() + l.s(2.0);
+    // Lo honesto va arriba, donde no se pierde: fuera del modo continuo casi no se escucha.
+    y = if !a.activo {
+        l.parrafo_hasta(pos2(d.left(), y), "la escucha de alerta temprana no corre en esta sesión", 15.0, VERDE_MEDIO, ancho, d.bottom(), 3)
+    } else if a.continuo {
+        l.parrafo_hasta(pos2(d.left(), y), "escucha continua (dogma --alerta): no se barre", 15.0, VERDE_MEDIO, ancho, d.bottom(), 3)
+    } else {
+        let aviso = if l.angosta {
+            format!("Se oye {:.0} s cada {} vueltas: una alerta real casi seguro se pierde. Vigilar: dogma --alerta", a.segundos, a.cada)
+        } else {
+            format!("UN SOLO RECEPTOR: se oye {:.0} s cada {} vueltas y una alerta real casi seguro se pierde. Para vigilar: dogma --alerta", a.segundos, a.cada)
+        };
+        l.parrafo_hasta(pos2(d.left(), y), &aviso, 15.0, AMBAR, ancho, d.bottom(), 5)
+    } + l.s(6.0);
+
+    // Los canales: frecuencia, barra de nivel con la marca del umbral y los dB sobre el piso.
+    let (alto, tam) = if l.chica {
+        (l.s(18.0), 15.0)
+    } else if l.forma == Forma::Vertical {
+        (l.s(28.0), 20.0)
+    } else {
+        (l.s(34.0), 20.0)
+    };
+    if a.canales.is_empty() {
+        l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, "sin datos de los canales", 16.0, 13.0, VERDE_TENUE, ancho);
+        y += l.s(26.0);
+    } else if y + l.s(22.0) + alto * a.canales.len() as f32 <= d.bottom() {
+        let letra = l.s(tam) * 0.61;
+        let x_barra = d.left() + letra * 8.6;
+        let fin_barra = d.right() - letra * 9.8;
+        let con_barra = fin_barra - x_barra >= l.s(36.0);
+        l.mono(pos2(d.left(), y), Align2::LEFT_TOP, "MHz", 14.0, VERDE_MEDIO);
+        l.mono(pos2(d.right(), y), Align2::RIGHT_TOP, "dB SOBRE EL PISO", 14.0, VERDE_MEDIO);
+        y += l.s(22.0);
+        l.linea(pos2(d.left(), y - l.s(3.0)), pos2(d.right(), y - l.s(3.0)), 1.0, VERDE_TENUE);
+        for (i, c) in a.canales.iter().enumerate() {
+            let yc = y + alto * (i as f32 + 0.5);
+            let color = if c.presente { AMBAR } else { VERDE };
+            if c.presente {
+                l.p.rect_filled(Rect::from_min_max(pos2(d.left() - l.s(8.0), yc - alto / 2.0 + 1.0), pos2(d.left() - l.s(2.0), yc + alto / 2.0 - 1.0)), 0.0, AMBAR);
+            }
+            l.mono(pos2(d.left(), yc), Align2::LEFT_CENTER, format!("{:.3}", c.mhz), tam, if c.sobre_piso_db.is_some() { color } else { VERDE_MEDIO });
+            if con_barra {
+                let riel = Rect::from_min_max(pos2(x_barra, yc - alto * 0.2), pos2(fin_barra, yc + alto * 0.2));
+                l.p.rect_filled(riel, 0.0, VERDE_FONDO);
+                if let Some(db) = c.sobre_piso_db {
+                    let lleno = riel.width() * (db / ALERTA_BARRA_DB).clamp(0.015, 1.0);
+                    l.p.rect_filled(Rect::from_min_size(riel.min, vec2(lleno, riel.height())), 0.0, if c.presente { AMBAR } else { VERDE_MEDIO });
+                }
+                let x_umbral = riel.left() + riel.width() * (a.umbral_db / ALERTA_BARRA_DB).clamp(0.0, 1.0);
+                l.linea(pos2(x_umbral, yc - alto * 0.36), pos2(x_umbral, yc + alto * 0.36), 1.0, VERDE);
+            }
+            match c.sobre_piso_db {
+                Some(db) => l.mono(pos2(d.right(), yc), Align2::RIGHT_CENTER, format!("{db:+.1}"), tam, color),
+                None => l.mono(pos2(d.right(), yc), Align2::RIGHT_CENTER, "sin medir", tam, VERDE_TENUE),
+            };
+        }
+        y += alto * a.canales.len() as f32 + l.s(4.0);
+        let presentes: Vec<String> = a.canales.iter().filter(|c| c.presente).map(|c| format!("{:.3}", c.mhz)).collect();
+        let portadora = match (a.canal_abierto, presentes.is_empty()) {
+            (Some(mhz), _) => format!("demodulando {mhz:.3}"),
+            (None, false) => format!("portadora en {}", presentes.join(" y ")),
+            (None, true) => "sin portadora".to_string(),
+        };
+        if y + l.s(20.0) <= d.bottom() {
+            let c = if presentes.is_empty() { VERDE_MEDIO } else { AMBAR };
+            l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, &format!("umbral +{:.0} dB · {portadora}", a.umbral_db), 15.0, 13.0, c, ancho);
+            y += l.s(if l.chica { 22.0 } else { 26.0 });
+        }
+    }
+
+    let filas = [
+        ("ÚLTIMA ESCUCHA", a.ultima_escucha.map(|t| format!("hace {}", hace(ts - t))).unwrap_or_else(|| "todavía no".into())),
+        (
+            "BOLETINES",
+            format!("{} sesión · {} base", a.boletines, a.boletines_en_base.map(|n| n.to_string()).unwrap_or_else(|| "sin".into())),
+        ),
+        (
+            "TRANSCRIPCIÓN",
+            match (a.cola, a.transcribiendo) {
+                (0, None) => "cola vacía".to_string(),
+                (n, None) => format!("{n} en cola"),
+                (n, Some(id)) => format!("{n} en cola · #{id}"),
+            },
+        ),
+        ("ÚLTIMA PORTADORA", a.ultima_portadora.map(|t| format!("hace {}", hace(ts - t))).unwrap_or_else(|| "ninguna".into())),
+    ];
+    let alto_fila = l.s(if l.chica { 19.0 } else { 26.0 });
+    // Abajo, el aviso del motor (falta whisper, tope de disco…): al menos dos renglones suyos,
+    // aunque le quiten lugar a los contadores.
+    let alto_aviso = l.s(15.0 * 1.35);
+    let mut tope = d.bottom();
+    if let Some(aviso) = a.aviso.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let texto = format!("AVISO: {aviso}");
+        let letras = ((ancho / (l.s(15.0) * 0.61)) as usize).max(12);
+        let sobran = ((d.bottom() - y - alto_fila * filas.len() as f32 - l.s(10.0)) / alto_aviso).floor().max(2.0) as usize;
+        let renglones = partir(&texto, letras).len().min(sobran).min(6);
+        let y_aviso = d.bottom() - alto_aviso * renglones as f32;
+        if y_aviso >= y {
+            l.parrafo_hasta(pos2(d.left(), y_aviso), &texto, 15.0, AMBAR, ancho, d.bottom(), renglones);
+            tope = y_aviso - l.s(6.0);
+        }
+    }
+    for (rotulo, valor) in &filas {
+        if y + alto_fila > tope + 0.5 {
+            break;
+        }
+        let r = l.mono(pos2(d.left(), y), Align2::LEFT_TOP, rotulo, 15.0, VERDE_MEDIO);
+        l.mono_cabe(pos2(d.right(), y), Align2::RIGHT_TOP, valor, 16.0, 13.0, VERDE, d.right() - r.right() - l.s(14.0));
+        y += alto_fila;
+    }
+}
+
+/// Panel ENCABEZADO SAME de ALERTAS: el último encabezado, desglosado. Si es una prueba se dice en
+/// grande y en verde; si no, ALERTA en ámbar (el rojo queda para los fallos del equipo).
+fn same_alerta(l: &L, d: Rect, a: &EstadoAlerta, ts: i64) {
+    let Some(v) = &a.ultimo_same else {
+        l.vacio(d, "SIN ENCABEZADO", "no se ha oído ningún encabezado SAME en esta sesión");
+        return;
+    };
+    let s = &v.same;
+    let prueba = crate::same::es_prueba(&s.evento);
+    let (titular, color) = if prueba { ("PRUEBA", VERDE) } else { ("ALERTA", AMBAR) };
+    let tam = if l.chica { 64.0 } else { 104.0 };
+    let t = l.tit_cabe(d.left_top(), Align2::LEFT_TOP, titular, tam, color, d.width() * 0.62);
+    l.tit_cabe(pos2(d.right(), t.center().y), Align2::RIGHT_CENTER, &s.evento, tam * 0.5, VERDE_MEDIO, d.width() * 0.3);
+    let mut y = t.bottom() + l.s(2.0);
+    let evento = crate::same::evento(&s.evento).map(str::to_uppercase).unwrap_or_else(|| "EVENTO SIN TRADUCCIÓN".to_string());
+    y = l.parrafo_hasta(pos2(d.left(), y), &evento, if l.chica { 20.0 } else { 26.0 }, color, d.width(), d.bottom(), 3);
+    // SAME no trae suma de verificación: un código mal leído sigue pareciendo un encabezado bueno.
+    let nota = match (prueba, l.chica) {
+        (true, false) => "prueba o demostración: no es una emergencia",
+        (true, true) => "no es una emergencia",
+        (false, false) => "sin suma de verificación: puede venir mal leído",
+        (false, true) => "puede venir mal leído",
+    };
+    y = l.parrafo_hasta(pos2(d.left(), y), nota, 15.0, VERDE_MEDIO, d.width(), d.bottom(), if l.chica { 1 } else { 2 }) + l.s(4.0);
+    if y + l.s(12.0) > d.bottom() {
+        return;
+    }
+    l.linea(pos2(d.left(), y), pos2(d.right(), y), 1.0, VERDE_TENUE);
+    y += l.s(10.0);
+
+    let tam_v = if l.chica { 18.0 } else { 22.0 };
+    // Un dato con su rótulo arriba, si cabe. Devuelve la `y` donde sigue el siguiente.
+    let campo = |x: f32, y: f32, w: f32, rotulo: &str, valor: &str, lineas: usize| -> f32 {
+        if y + l.s(18.0 + tam_v * 1.35) > d.bottom() + 0.5 {
+            return y;
+        }
+        l.mono_cabe(pos2(x, y), Align2::LEFT_TOP, rotulo, 14.0, 13.0, VERDE_MEDIO, w);
+        let y = y + l.s(18.0);
+        if lineas == 1 {
+            // Un dato corto se encoge antes que partirse.
+            l.mono_cabe(pos2(x, y), Align2::LEFT_TOP, valor, tam_v, 13.0, VERDE, w);
+            return y + l.s(tam_v * 1.35 + 8.0);
+        }
+        l.parrafo_hasta(pos2(x, y), valor, tam_v, VERDE, w, d.bottom(), lineas) + l.s(8.0)
+    };
+    let origen = format!("{} · {}", s.origen, crate::same::origen(&s.origen).unwrap_or("código fuera de la norma"));
+    y = campo(d.left(), y, d.width(), "ORIGEN", &origen, 2);
+    // Las zonas van tal cual llegaron: no hay tabla verificada para traducirlas.
+    y = campo(d.left(), y, d.width(), &format!("ZONAS ({})", s.zonas.len()), &s.zonas.join(" "), if l.chica { 2 } else { 4 });
+    let emitido = format!("día {} {:02}:{:02}", s.dia_del_ano, s.hora, s.minuto);
+    let oido = format!("OÍDO {:.3}", v.mhz);
+    let pares = [
+        (("VIGENCIA", format!("{} min", s.vigencia_min)), ("EMITIDO (UTC)", emitido)),
+        (("EMISORA", s.emisora.clone()), (oido.as_str(), format!("hace {}", hace(ts - v.ts)))),
+    ];
+    let medio = d.width() / 2.0;
+    for (izq, der) in &pares {
+        if d.width() >= l.s(200.0) {
+            campo(d.left() + medio, y, medio, der.0, &der.1, 1);
+            y = campo(d.left(), y, medio - l.s(10.0), izq.0, &izq.1, 1);
+        } else {
+            y = campo(d.left(), y, d.width(), izq.0, &izq.1, 1);
+            y = campo(d.left(), y, d.width(), der.0, &der.1, 1);
+        }
+    }
+}
+
+/// Cómo se dice en pantalla cada estado de transcripción de un boletín (ver `BoletinVisto::estado`).
+fn estado_boletin(estado: &str) -> (&'static str, Color32) {
+    match estado {
+        "pendiente" => ("EN COLA PARA TRANSCRIBIR", AMBAR),
+        "transcribiendo" => ("TRANSCRIBIENDO", AMBAR),
+        "listo" => ("TRANSCRITO", VERDE),
+        "sin-voz" => ("SIN VOZ RECONOCIBLE", VERDE_MEDIO),
+        "sin-whisper" => ("SIN TRANSCRIBIR: FALTA WHISPER", AMBAR),
+        "tope" => ("SIN TRANSCRIBIR: SE ACABÓ EL TIEMPO", AMBAR),
+        "error" => ("FALLÓ LA TRANSCRIPCIÓN", ROJO),
+        "silencio" => ("SOLO SILENCIO", VERDE_MEDIO),
+        "corto" => ("MUY CORTO PARA TRANSCRIBIR", VERDE_MEDIO),
+        "sin-audio" => ("SIN AUDIO GUARDADO", AMBAR),
+        "omitido" => ("OMITIDO: LA COLA ESTABA LLENA", VERDE_MEDIO),
+        _ => ("ESTADO DESCONOCIDO", VERDE_MEDIO),
+    }
+}
+
+/// Panel ÚLTIMO BOLETÍN de ALERTAS: de dónde salió, en qué va su transcripción, si trajo tono de
+/// atención o SAME y el texto, hasta donde quepa. El texto es de una máquina y se dice.
+fn boletin_alerta(l: &L, d: Rect, a: &EstadoAlerta, ts: i64) {
+    let Some(b) = &a.ultimo_boletin else {
+        l.vacio(d, "SIN BOLETINES", "ningún canal ha traído voz en esta sesión");
+        return;
+    };
+    let ancho = d.width();
+    // En orden de importancia: si no cabe, lo que se recorta es el número de fila en la base.
+    let numero = b.id.map(|i| format!("#{i}")).unwrap_or_else(|| "sin base".into());
+    let ficha = if l.estrecha() {
+        format!("{:.3} · hace {} · {:.0} s · +{:.0} dB · {numero}", b.mhz, hace(ts - b.ts), b.segundos, b.nivel_db)
+    } else {
+        format!("{:.3} MHz · hace {} · dura {:.0} s · +{:.0} dB · {numero}", b.mhz, hace(ts - b.ts), b.segundos, b.nivel_db)
+    };
+    let mut y = d.top();
+    l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, &ficha, 18.0, 13.0, VERDE, ancho);
+    y += l.s(28.0);
+    let (estado, color) = estado_boletin(&b.estado);
+    let tam_estado = if l.chica { 22.0 } else { 30.0 };
+    l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, estado, tam_estado, 15.0, color, ancho);
+    y += l.s(tam_estado * 1.35 + 2.0);
+    let tono = match &b.tono {
+        Some(t) => format!("TONO DE ATENCIÓN DE {t} Hz"),
+        None => "sin tono de atención".to_string(),
+    };
+    l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, &tono, 16.0, 13.0, if b.tono.is_some() { AMBAR } else { VERDE_MEDIO }, ancho);
+    y += l.s(22.0);
+    let senas = format!("{} · {}", if b.same.is_some() { "con encabezado SAME" } else { "sin encabezado SAME" }, if b.con_audio { "audio guardado" } else { "sin audio guardado" });
+    l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, &senas, 16.0, 13.0, VERDE_MEDIO, ancho);
+    y += l.s(28.0);
+    l.linea(pos2(d.left(), y), pos2(d.right(), y), 1.0, VERDE_TENUE);
+    y += l.s(10.0);
+
+    let texto = b.texto.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    // El último renglón del panel es para la advertencia.
+    let tope = if texto.is_some() { d.bottom() - l.s(28.0) } else { d.bottom() };
+    if let Some(nota) = b.nota.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        y = l.parrafo_hasta(pos2(d.left(), y), nota, 16.0, VERDE_MEDIO, ancho, tope, 3) + l.s(8.0);
+    }
+    match texto {
+        Some(t) => {
+            let tam = match (l.chica, l.forma) {
+                (true, _) => 17.0,
+                (_, Forma::Vertical) => 20.0,
+                _ => 22.0,
+            };
+            l.parrafo_hasta(pos2(d.left(), y), t, tam, VERDE, ancho, tope, usize::MAX);
+            l.mono_cabe(pos2(d.left(), d.bottom()), Align2::LEFT_BOTTOM, "transcripción automática: puede equivocarse", 15.0, 13.0, AMBAR, ancho);
+        }
+        None if y + l.s(22.0) <= d.bottom() => {
+            l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, "sin texto", 16.0, 13.0, VERDE_TENUE, ancho);
+        }
+        None => {}
+    }
+}
+
 /// Cartel de fallo sobre el cuerpo de cualquier pantalla: qué pasó y qué hacer, tal cual lo dice el motor.
 /// El titular se achica con el alto del cartel y nunca pasa de poco más de la mitad de su ancho.
 fn aviso_fallo(l: &L, r: Rect, mensaje: &str) {
@@ -2730,6 +3091,61 @@ pub fn estado_ejemplo(con_fija: bool) -> Estado {
         muro: None,
         aviso_agente: Some((ts, "revisando la banda aérea de ejemplo y comparando los contactos nuevos contra el catálogo antes de proponer cuáles conviene seguir de cerca durante la próxima vuelta completa del barrido de todas las bandas".into())),
         radio: Default::default(),
+        alerta: alerta_ejemplo(ts),
+        aviones: Default::default(),
+    }
+}
+
+/// La alerta temprana del estado de ejemplo: una práctica (DMO) y su boletín, inventados. El
+/// encabezado es de hace rato para que no encienda la franja de la cabecera.
+pub fn alerta_ejemplo(ts: i64) -> EstadoAlerta {
+    let niveles = [Some(1.2), Some(0.4), None, Some(3.8), Some(-0.6), Some(2.1), Some(18.4)];
+    let canales = crate::bandas::CANALES_ALERTA_MHZ
+        .iter()
+        .zip(niveles)
+        .map(|(mhz, sobre_piso_db)| {
+            let presente = sobre_piso_db.is_some_and(|db| db >= 6.0);
+            crate::tablero::CanalAlerta { mhz: *mhz, sobre_piso_db, presente, ultima_portadora: presente.then_some(ts - 40) }
+        })
+        .collect();
+    let crudo = "ZCZC-CIV-DMO-000000+0015-3340421-XEEJEMPL-";
+    EstadoAlerta {
+        activo: true,
+        canales,
+        umbral_db: 6.0,
+        escuchando: false,
+        continuo: false,
+        canal_abierto: None,
+        segundos: 20.0,
+        cada: 6,
+        ultima_escucha: Some(ts - 40),
+        ultima_portadora: Some(ts - 40),
+        ultimo_same: crate::same::desglosar(crudo).map(|same| crate::tablero::SameVisto { ts: ts - 1500, mhz: 162.55, same }),
+        ultimo_boletin: Some(crate::tablero::BoletinVisto {
+            id: Some(41),
+            ts: ts - 1490,
+            mhz: 162.55,
+            segundos: 47.0,
+            nivel_db: 18.4,
+            same: Some(crudo.into()),
+            tono: Some("1050".into()),
+            estado: "listo".into(),
+            texto: Some(
+                "Este es un mensaje de práctica del sistema de alerta de ejemplo. Repetimos: esto es solamente una práctica y no se \
+                 requiere ninguna acción de su parte. Si esto hubiera sido una emergencia real, a continuación habría escuchado \
+                 las instrucciones de las autoridades de ejemplo para su zona, los lugares de reunión y los teléfonos de \
+                 información. Las emisoras de esta región de ejemplo participan en estas prácticas el primer miércoles de cada \
+                 mes. Con esto termina la práctica; continuamos con la programación habitual de ejemplo. Gracias por su atención."
+                    .into(),
+            ),
+            nota: None,
+            con_audio: true,
+        }),
+        boletines: 3,
+        boletines_en_base: Some(42),
+        cola: 1,
+        transcribiendo: Some(42),
+        aviso: Some("multimon-ng de ejemplo no está instalado: se usa solo el decodificador propio".into()),
     }
 }
 
@@ -2740,9 +3156,9 @@ fn refrescar_ejemplo(e: &Estado) {
     }
 }
 
-/// Las vistas que se pueden pedir al banco: las seis de la rotación, la alerta, el menú, la señal
-/// fija (pide un estado con `fija`) y los ajustes.
-pub const VISTAS: [&str; 10] = ["espectro", "contactos", "bandas", "posicion", "redes", "sistema", "alerta", "menu", "senal", "ajustes"];
+/// Las vistas que se pueden pedir al banco: las siete de la rotación, CONTACTOS con el aviso de
+/// contacto nuevo, el menú, la señal fija (pide un estado con `fija`) y los ajustes.
+pub const VISTAS: [&str; 11] = ["espectro", "contactos", "bandas", "posicion", "redes", "sistema", "alertas", "contacto-nuevo", "menu", "senal", "ajustes"];
 
 /// Un texto dibujado en un cuadro.
 pub struct Texto {
@@ -2792,9 +3208,9 @@ impl Banco {
     /// Dibuja `vista` (una de `VISTAS`) con el estado `e` en una pantalla de `ancho` x `alto`.
     pub fn cuadro(&mut self, ancho: f32, alto: f32, vista: &str, agente: bool, e: &Estado) -> Cuadro {
         let ahora = Instant::now();
-        let indice = PANTALLAS.iter().position(|p| p.3 == vista).unwrap_or(if vista == "alerta" { CONTACTOS } else { 0 });
+        let indice = PANTALLAS.iter().position(|p| p.3 == vista).unwrap_or(if vista == "contacto-nuevo" { CONTACTOS } else { 0 });
         self.muro.rot.ir(indice, ahora);
-        self.muro.alerta_forzada = vista == "alerta";
+        self.muro.alerta_forzada = vista == "contacto-nuevo";
         self.muro.ajustes_abierto = vista == "ajustes";
         self.muro.menu = vista == "menu";
         let pantalla = Rect::from_min_size(Pos2::ZERO, vec2(ancho, alto));

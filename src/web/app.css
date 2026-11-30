@@ -217,6 +217,16 @@ tr.fila:hover td { background: #06200e; }
 .grafica .punto { fill: var(--verde); }
 .grafica text { fill: var(--medio); font: 11px var(--dato); }
 
+/* ------------------------------------------------------------ traza de un avión */
+.traza { display: block; width: 100%; height: auto; max-height: 520px; border: 1px solid var(--oscuro); }
+.traza .malla { stroke: var(--oscuro); stroke-width: 1; }
+.traza .camino { fill: none; stroke: var(--medio); stroke-width: 1.5; }
+.traza .paso { fill: var(--verde); }
+.traza .ultimo { fill: none; stroke: var(--ambar); stroke-width: 2; }
+.traza .escala { stroke: var(--medio); stroke-width: 2; }
+.traza text { fill: var(--medio); font: 11px var(--dato); }
+.traza text.fin { fill: var(--ambar); }
+
 /* ------------------------------------------------------------ ayuda */
 .prosa { max-width: 72ch; color: var(--verde); }
 .prosa h2 { font: 600 24px/1.1 var(--titulo); color: var(--ambar); margin: 18px 0 6px; text-transform: uppercase; }
@@ -267,3 +277,16 @@ tr.fila:hover td { background: #06200e; }
   .franja.alerta { animation: pulso 1.6s steps(2, jump-none) infinite; }
   @keyframes pulso { 50% { opacity: 0.72; } }
 }
+
+/* Alertas: boletines de los canales de alerta temprana */
+.canales { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; margin: 0 0 12px; }
+.canal { border: 1px solid var(--medio); padding: 6px 8px; min-width: 0; }
+.canal b { display: block; color: var(--verde); font: 600 18px/1.1 var(--titulo); }
+.canal span { color: var(--medio); font-size: 12px; }
+.canal.presente { border-color: var(--ambar); }
+.canal.presente b, .canal.presente span { color: var(--ambar); }
+.boletin { border-top: 1px solid var(--medio); padding: 10px 0; }
+.boletin.alerta { border-left: 3px solid var(--ambar); padding-left: 10px; }
+.boletin .same { color: var(--ambar); font: 13px/1.35 var(--dato); overflow-wrap: anywhere; margin: 4px 0; }
+.boletin .transcrito { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.boletin audio { display: block; width: 100%; max-width: 520px; margin: 6px 0; }

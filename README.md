@@ -15,7 +15,10 @@ nombres de estaciones de FM vienen del catálogo, que es información pública.
   lo registra en SQLite con cuántas veces y cuándo se vio.
 - **Graba 2 s de IQ** (SigMF) de cada señal nueva y avisa de **anomalías**: señal nueva en un canal que llevaba
   vacío, cambios de potencia, ausencias, subidas del piso.
-- **Cede el receptor por turnos** a decodificadores (`rtl_433`, `rtl_adsb`, `rtl_fm | multimon-ng`) y lo retoma.
+- **Cede el receptor por turnos** a decodificadores (`rtl_433`, `dump1090` o `rtl_adsb`, `rtl_fm | multimon-ng`) y
+  lo retoma.
+- **Guarda lo que difunden los aviones** por ADS-B (1090 MHz): indicativo, posición, altitud, velocidad, rumbo,
+  código de transpondedor y el país de su dirección ICAO. `dogma --adsb` se queda solo en eso.
 - **Se queda en una señal** («señal fija») con audio, desde un menú de señales conocidas, o sola cuando un contacto
   aparece («seguir»).
 - **Sondas pasivas** opcionales junto al SDR: GPS (NMEA), anuncios Bluetooth LE y balizas wifi. Solo metadatos.
@@ -27,8 +30,8 @@ nombres de estaciones de FM vienen del catálogo, que es información pública.
 
 ## El muro
 
-Seis pantallas que rotan (ESPECTRO, CONTACTOS, BANDAS, POSICIÓN, REDES, SISTEMA) más el menú de señales, la señal
-fija y los ajustes.
+Siete pantallas que rotan (ESPECTRO, CONTACTOS, BANDAS, POSICIÓN, REDES, SISTEMA, ALERTAS) más el menú de señales,
+la señal fija y los ajustes.
 
 | | |
 |---|---|
@@ -97,8 +100,12 @@ cargo test --features pantalla   # incluye la prueba que dibuja cada vista a onc
 # Quedarse en una frecuencia, con audio
 ./target/release/dogma --fijar 96.1 --audio
 
+# Solo aviones: se queda en 1090 MHz sin barrer (Ctrl-C para terminar)
+./target/release/dogma --adsb --base ~/dogma/dogma.db
+
 # Tablas
-./target/release/dogma --listar          # planes de banda
+./target/release/dogma --listar          # planes de banda (y la ganancia que pide cada uno)
+./target/release/dogma --calibrar        # busca la ganancia de cada plan, imprime la tabla y sale
 ./target/release/dogma --tv              # canales de televisión que llegan
 ./target/release/dogma --rds             # nombre y texto de las estaciones de FM
 ./target/release/dogma --directorio --base ~/dogma/dogma.db
@@ -126,7 +133,10 @@ flowchart LR
     B --> R[(SQLite · registro.rs)]
     B --> CAP[captura.rs · SigMF]
     B --> T[tablero.rs]
-    TU[turnos.rs · rtl_433, rtl_adsb, multimon-ng] --> R
+    TU[turnos.rs · rtl_433, dump1090 o rtl_adsb, multimon-ng] --> R
+    TU --> AV[adsb.rs · tramas y rastreador de aviones]
+    AV --> R
+    AV --> T
     SO[sondas.rs · GPS, BLE, wifi] --> R
     REC[recuperar.rs] -. vigila .-> F
     T --> P[pantalla.rs · muro]
@@ -144,6 +154,7 @@ flowchart LR
 | Base de datos | `src/registro.rs` |
 | Grabaciones y directorio | `src/captura.rs`, `src/directorio.rs` |
 | Decodificadores por turnos y sondas | `src/turnos.rs`, `src/sondas.rs`, `sondas/*.sh` |
+| Aviones (ADS-B): tramas, posición y país | `src/adsb.rs`, `src/adsb/simulada.rs` |
 | Señal fija, seguir y audio | `src/fija.rs`, `src/seguir.rs`, `src/audio.rs` |
 | Muro | `src/pantalla.rs`, `src/tablero.rs` |
 | Control y agente | `src/control.rs`, `src/memoria.rs`, `src/bin/deck.rs`, `servicio/agente/` |
@@ -156,8 +167,11 @@ flowchart LR
   inyectan, no sondean.
 - **De terceros, solo metadatos.** De redes y aparatos ajenos se guarda identificador, nivel y cuándo; nunca
   contenido ni credenciales.
-- Lo captado del aire (nombres de redes, texto RDS) se trata como dato: se escapa al mostrarlo y el agente tiene
-  orden de no obedecerlo.
+- **Los aviones son la excepción a propósito:** ADS-B es una baliza pública que el avión difunde para que
+  cualquiera la reciba, y de ella sí se guarda lo que dice (indicativo, posición, altitud, velocidad, código). No
+  se consulta internet ni se cruza con bases de matrículas o de personas. Los barcos (AIS) no se escuchan.
+- Lo captado del aire (nombres de redes, texto RDS, indicativos de vuelo) se trata como dato: se valida, se escapa
+  al mostrarlo y el agente tiene orden de no obedecerlo.
 - Revisa qué permite la ley de tu país antes de escuchar o grabar.
 
 ## Licencia

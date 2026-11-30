@@ -277,3 +277,8 @@ Los ATIS (127.650 AICM, 127.700 AIFA) también son buena señal de prueba: trans
 12. **TDT: frecuencias centrales calculadas**, no leídas de una fuente; los canales RF sí vienen de Wikipedia (sin
     fecha). Wikipedia dice «18 estaciones» y su tabla trae 20. XHCSBO, XHSCAG y XHCSAA son concesiones sociales de las
     que no confirmé ni marca ni que estén al aire.
+13. **Alerta temprana 162.400–162.550 MHz (grupo «alerta», agregado el 2026-11-29).** Las siete frecuencias y su ancho
+    (25 kHz) vienen del «Documento de Referencia» de la Unidad de Espectro Radioeléctrico del IFT (noviembre de 2023),
+    que las da por espectro protegido para la difusión de alertas tempranas (acuerdo del Pleno publicado en el DOF el
+    4 de enero de 2021). El documento **no** trae lista de transmisores ni dice qué canal se usa en cada ciudad: los
+    nombres del catálogo son solo «canal 1» a «canal 7», y si alguno transmite aquí hay que medirlo.

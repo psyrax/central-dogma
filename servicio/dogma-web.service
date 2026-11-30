@@ -11,10 +11,12 @@ Documentation=file://%h/Code/central-dogma/servicio/dogma-web.service
 # en web.env (el archivo manda sobre esta línea). Fuera de loopback dogma-web exige la ficha.
 Environment=DOGMA_WEB_ESCUCHA=127.0.0.1:8737
 Environment=DOGMA_WEB_BASE=%h/dogma/dogma.db
+# Opciones de más, p. ej. --sin-ficha (instalar-web.sh --red --sin-ficha). Vacío de fábrica.
+Environment=DOGMA_WEB_EXTRA=
 EnvironmentFile=-%h/.config/central-dogma/web.env
 # Desde el repo: ahí están bandas.toml y catalogo.toml (cómo se oye cada plan y los nombres).
 WorkingDirectory=%h/Code/central-dogma
-ExecStart=%h/Code/central-dogma/target/release/dogma-web --base ${DOGMA_WEB_BASE} --escucha ${DOGMA_WEB_ESCUCHA}
+ExecStart=%h/Code/central-dogma/target/release/dogma-web --base ${DOGMA_WEB_BASE} --escucha ${DOGMA_WEB_ESCUCHA} $DOGMA_WEB_EXTRA
 # El procesador es del escáner: la web espera su turno.
 Nice=10
 NoNewPrivileges=yes

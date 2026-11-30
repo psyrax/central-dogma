@@ -4,9 +4,15 @@
 [radio]
 args = "driver=rtlsdr"
 tasa_hz = 2048000
-# Ganancia fija en dB. Con ganancia automática el piso de ruido se mueve entre saltos
-# y la detección pierde referencia; por eso va fija. Comentar la línea para automática.
-ganancia_db = 32.8
+# Ganancia en dB: un número (la misma para todos los planes) o "auto" (cada plan busca la suya al
+# arrancar y se vigila en cada barrido; ver [ganancia] más abajo). Cada [[plan]] puede traer la
+# suya con ganancia_db = <dB> o "auto"; sin la clave vale esta. Va en "auto" porque una sola no
+# sirve: medido el 2026-11-29 con las antenas afuera, la FM recorta el convertidor a 32.8 dB y de
+# 88 a 162 MHz el ruido de antena ya manda con menos de 9 dB, mientras que de 433 MHz para arriba
+# el piso es el del receptor aun a 32.8 dB. Para ver qué elige sin barrer: dogma --calibrar
+# El control automático del propio chip no se usa: mueve el piso de ruido entre saltos y la
+# detección pierde referencia.
+ganancia_db = "auto"
 # Tras resintonizar se vacía la cola del receptor y además se descarta este tiempo de muestras
 # nuevas. Medido el 2026-11-28 con el NESDR: los resultados no cambian entre 0 y 40 ms.
 asentamiento_ms = 5
@@ -67,6 +73,20 @@ presencia = 0.8        # fracción de barridos para considerar habitual una señ
 ausencia = 5           # barridos seguidos sin una señal habitual para avisar que falta
 margen_db = 3.0        # una señal nueva a ras del umbral se graba pero no se anuncia como anomalía
 
+# Ganancia de los planes en "auto". Toda la sección es opcional: estos son los valores de fábrica.
+# La calibración deja a cada plan la ganancia más alta que no recorta el convertidor y cuyo piso
+# de ruido no pasa del piso propio del receptor más objetivo_db. Después, en cada barrido: si
+# recorta baja un escalón; con el piso bajo (o alto) varios barridos seguidos sube (o baja) uno.
+# [ganancia]
+# objetivo_db = 10.0     # dB que el piso de un plan puede quedar sobre el piso propio del receptor
+# histeresis_db = 3.0    # banda muerta: sube bajo (objetivo − esto), baja sobre (objetivo + esto)
+# barridos = 3           # barridos seguidos para subir o bajar por piso, y mínimo entre dos cambios
+# recorte_max = 0.001    # fracción de muestras en el tope del convertidor que ya cuenta como recorte
+# veda_barridos = 30     # tras bajar, barridos del plan sin volver a la ganancia que se dejó
+# vigilar = true         # false = calibrar al arrancar y no tocarla más
+# caduca_h = 12          # horas que vale la ganancia guardada en la base antes de buscarla otra vez
+# piso_propio_db = -45.0 # sin la clave se mide al arrancar (el más bajo de los planes a ganancia mínima)
+
 # Frecuencias que nunca se reportan: portadoras fijas y espurias del propio receptor.
 # [[ignorada]]
 # mhz = 28.8
@@ -115,6 +135,19 @@ resolucion_khz = 6.25
 modulacion = "nfm"
 prioridad = 4
 seguir = true          # con «seguir» encendido, el escáner se detiene en sus contactos
+
+# Los siete canales protegidos para alertas tempranas (IFT, «Documento de Referencia», noviembre de
+# 2023): 162.400 a 162.550 MHz, 25 kHz cada uno. Si este plan falta, dogma lo agrega solo mientras
+# [alerta] esté activo. Sin «seguir»: de estos canales se ocupa el turno de alerta.
+[[plan]]
+nombre = "alerta"
+titulo = "Alerta temprana 162.400–162.550"
+inicio_mhz = 162.3875
+fin_mhz = 162.5625
+paso_khz = 25
+resolucion_khz = 6.25
+modulacion = "nfm"
+prioridad = 6
 
 [[plan]]
 nombre = "70cm"
@@ -181,7 +214,8 @@ fondo = true           # solo corre si se pide por nombre
 
 # ---------------------------------------------------------------------------------------------
 # Turnos de decodificador: cada tantas vueltas de barrido, dogma suelta el SDR y se lo presta a un
-# decodificador por un tiempo fijo. Solo se registra quién emitió, nunca el contenido.
+# decodificador por un tiempo fijo. Solo se registra quién emitió, nunca el contenido; la excepción
+# son los aviones (formato adsb): lo que difunden es una baliza pública y sí se guarda.
 # formato: rtl433 | adsb | aprs
 
 [[turno]]
@@ -209,6 +243,11 @@ nombre = "adsb"
 titulo = "Aviones ADS-B 1090"
 protocolo = "adsb"
 formato = "adsb"
+# Con «rtl_adsb» a secas dogma elige al arrancar: si está instalado dump1090-mutability (o dump1090)
+# corre ese con --raw --fix --gain 40, que corrige errores de bit y ve bastantes más aviones; si no,
+# rtl_adsb. Para mandar tú (otra ganancia, otro receptor) escribe aquí el comando completo: debe
+# imprimir tramas «*8D…;» y cualquier comando que no sea «rtl_adsb» a secas se corre tal cual.
+# 20 s cada 3 vueltas ve poco: sube «segundos» o baja «cada», o quédate solo en esto con dogma --adsb
 comando = "rtl_adsb"
 frecuencia_mhz = 1090.0
 segundos = 20
@@ -223,6 +262,30 @@ comando = "rtl_fm -f 144.39M -M fm -s 22050 -g 40 - | multimon-ng -q -t raw -a A
 frecuencia_mhz = 144.39
 segundos = 20
 cada = 5
+
+# ---------------------------------------------------------------------------------------------
+# Alerta temprana: cada tantas vueltas el receptor se queda unos segundos en los siete canales de
+# 162.400–162.550 MHz (caben en una sola sintonía: se miden todos y se demodula el que trae
+# portadora). Del sonido sale el encabezado SAME, el tono de atención y un WAV que whisper.cpp
+# pasa a texto en una cola aparte. Sin portadora no se guarda nada. Toda la sección es opcional:
+# estos son los valores de fábrica. Para vigilar de continuo (sin barrer): dogma --alerta
+[alerta]
+activo = true
+segundos = 20          # lo que dura la escucha dentro de la rotación
+cada = 6               # cada cuántas vueltas de barrido
+umbral_db = 6.0        # dB del canal sobre el piso para darlo por portadora
+# canal_mhz = 162.550  # escuchar solo este canal; sin la clave, el más fuerte de los siete
+max_boletin_s = 120    # una emisora continua se parte en audios de este largo
+min_voz_s = 2.0        # lo más corto que se manda a transcribir
+max_mb = 200           # tope de los WAV (capturas/alerta); al llegar se borran los rutinarios viejos
+whisper = "~/opt/whisper.cpp/build/bin/whisper-cli"
+modelo = "~/opt/whisper.cpp/models/ggml-small.bin"   # ggml-base.bin tarda un tercio y acierta menos
+idioma = "es"
+hilos = 3
+tope_s = 300           # segundos que se le dan a una transcripción antes de matarla
+cola_max = 4           # boletines que pueden esperar; los que traen SAME o tono pasan primero
+# Segundo decodificador SAME (el propio siempre corre). Vacío = no usarlo.
+multimon = "multimon-ng -q -t raw -a EAS -"
 
 # ---------------------------------------------------------------------------------------------
 # Agente: la tecla T de la pantalla abre una terminal con Claude Code encima del muro (el barrido

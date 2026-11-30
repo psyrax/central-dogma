@@ -852,6 +852,12 @@ impl FuenteIq for Vigilada {
     fn sintonizar(&mut self, hz: f64) -> Result<()> {
         self.dentro.sintonizar(hz)
     }
+    fn ganancias(&self) -> Vec<f64> {
+        self.dentro.ganancias()
+    }
+    fn fijar_ganancia(&mut self, db: Option<f64>) -> Result<()> {
+        self.dentro.fijar_ganancia(db)
+    }
     fn leer(&mut self, buf: &mut [Complex32]) -> Result<()> {
         self.dentro.leer(buf)?;
         if self.faltan > 0 {

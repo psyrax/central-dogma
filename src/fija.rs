@@ -42,6 +42,7 @@ pub fn ventana(senal: &Senal, tasa: f64) -> Ventana {
         fondo: false,
         grabar: false,
         seguir: false,
+        ganancia_db: None,
     };
     let g = geometria(&plan, tasa);
     let salto = g.utiles as f64 * g.bin_hz;
@@ -103,12 +104,26 @@ pub fn seguir(fuente: &mut dyn FuenteIq, cfg: &Config, tablero: &Tablero, parar:
 /// Como `seguir`, y además devuelve lo que pasó en cada señal en la que el escáner se había
 /// detenido solo (las que fija el usuario no dejan estancia).
 pub fn estancias(fuente: &mut dyn FuenteIq, cfg: &Config, tablero: &Tablero, parar: &AtomicBool, destino: &Destino) -> Result<(u64, Vec<Estancia>)> {
+    estancias_con(fuente, cfg, tablero, parar, destino, &mut |_, _| Ok(()))
+}
+
+/// Como `estancias`, llamando a `al_fijar` antes de sintonizar cada señal (también cuando el
+/// usuario cambia de una a otra sin soltar): ahí el motor pone la ganancia del plan que la cubre.
+pub fn estancias_con(
+    fuente: &mut dyn FuenteIq,
+    cfg: &Config,
+    tablero: &Tablero,
+    parar: &AtomicBool,
+    destino: &Destino,
+    al_fijar: &mut dyn FnMut(&mut dyn FuenteIq, &Senal) -> Result<()>,
+) -> Result<(u64, Vec<Estancia>)> {
     let mut lecturas = 0u64;
     let mut hechas = Vec::new();
     while let Some(senal) = tablero.objetivo() {
         if parar.load(Ordering::SeqCst) {
             break;
         }
+        al_fijar(fuente, &senal)?;
         let v = ventana(&senal, fuente.tasa());
         let g = geometria(&v.plan, fuente.tasa());
         let bloques = cfg.bloques(g.n);

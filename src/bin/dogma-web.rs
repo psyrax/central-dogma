@@ -43,6 +43,11 @@ struct Args {
     #[arg(long)]
     renovar_ficha: bool,
 
+    /// Fuera de este equipo, entrar sin ficha: cualquiera que alcance el puerto ve todo. Úsalo
+    /// solo si el cortafuegos limita quién llega (la red de casa).
+    #[arg(long)]
+    sin_ficha: bool,
+
     /// Tope de conexiones atendidas a la vez.
     #[arg(long, default_value_t = web::MAX_CONEXIONES_DEFECTO)]
     max_conexiones: usize,
@@ -68,7 +73,7 @@ fn main() -> Result<()> {
         .parse()
         .with_context(|| format!("«{}» no es una dirección válida. Formato: IP:PUERTO, p. ej. 127.0.0.1:8737 o 0.0.0.0:8737", args.escucha))?;
     // Fuera de este equipo no se arranca sin ficha: si no se puede leer ni crear, es un error.
-    let ficha = if escucha.ip().is_loopback() {
+    let ficha = if escucha.ip().is_loopback() || args.sin_ficha {
         None
     } else {
         Some(web::ficha_leer_o_crear(&ruta_ficha).context("sin ficha no se escucha fuera de este equipo")?)
@@ -96,12 +101,16 @@ fn main() -> Result<()> {
         capturas,
         escucha,
         ficha: ficha.clone(),
+        abierta: args.sin_ficha,
         config,
         catalogo,
         socket: dogma::control::ruta(),
         max_conexiones: args.max_conexiones,
     })?;
     match ficha {
+        None if args.sin_ficha && !escucha.ip().is_loopback() => {
+            eprintln!("dogma-web: escuchando en http://{} SIN FICHA y sin TLS: lo ve cualquiera que alcance el puerto. Que el cortafuegos lo limite a la red de casa", servidor.direccion())
+        }
         None => eprintln!("dogma-web: escuchando en http://{} (solo este equipo, sin ficha)", servidor.direccion()),
         Some(_) => eprintln!(
             "dogma-web: escuchando en http://{} con ficha obligatoria y sin TLS (solo para la red local). La ficha: dogma-web --ficha --base {}",

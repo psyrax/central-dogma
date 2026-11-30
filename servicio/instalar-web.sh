@@ -17,11 +17,15 @@ BASE="$HOME/dogma/dogma.db"
 ENSAYO=no
 MODO=
 PUERTO=8737
+EXTRA=
+CAMBIA_EXTRA=no
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) ENSAYO=si ;;
         --red) MODO=red ;;
         --local) MODO=local ;;
+        --sin-ficha) EXTRA=--sin-ficha ;;
+        --con-ficha) EXTRA= ; CAMBIA_EXTRA=si ;;
         --puerto) shift; PUERTO="$1" ;;
         *) echo "no conozco «$1». Uso: sh servicio/instalar-web.sh [--dry-run] [--red | --local] [--puerto N]" >&2; exit 2 ;;
     esac
@@ -63,6 +67,9 @@ fi
 if [ -n "$ESCUCHA" ]; then
     mkdir -p "$(dirname "$AJUSTE")"
     NUEVO="DOGMA_WEB_ESCUCHA=$ESCUCHA"
+    # --sin-ficha solo tiene efecto junto con --red o --local: la dirección y la ficha se escriben juntas.
+    [ -n "$EXTRA" ] && NUEVO="$NUEVO
+DOGMA_WEB_EXTRA=$EXTRA"
     if [ -f "$AJUSTE" ] && [ "$(cat "$AJUSTE")" = "$NUEVO" ]; then
         echo "la dirección ya era $ESCUCHA"
     else
@@ -80,7 +87,11 @@ if ! systemctl --user is-active dogma-web; then
 fi
 if [ -f "$AJUSTE" ] && grep -q '^DOGMA_WEB_ESCUCHA=0\.0\.0\.0' "$AJUSTE"; then
     echo "Escucha en toda la red, sin TLS: solo para la red de casa. Falta abrir el puerto en el cortafuegos SOLO a esa red."
-    echo "Se entra con http://<ip del deck>:<puerto>/?f=<ficha>. La ficha: $BIN --ficha --base $BASE"
+    if grep -q '^DOGMA_WEB_EXTRA=--sin-ficha' "$AJUSTE"; then
+        echo "SIN FICHA: entra cualquiera que alcance el puerto, con http://<ip del deck>:<puerto>. Para volver a pedirla: sh servicio/instalar-web.sh --red"
+    else
+        echo "Se entra con http://<ip del deck>:<puerto>/?f=<ficha>. La ficha: $BIN --ficha --base $BASE"
+    fi
 else
     echo "Escucha solo en este equipo. Para la red: sh servicio/instalar-web.sh --red"
 fi

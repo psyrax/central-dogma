@@ -1,6 +1,8 @@
 //! central-dogma: escáner automático de radio. Solo recepción.
 
+pub mod adsb;
 pub mod ajustes;
+pub mod alerta;
 pub mod bandas;
 pub mod atribuciones;
 pub mod audio;
@@ -14,15 +16,18 @@ pub mod directorio;
 pub mod dsp;
 pub mod fija;
 pub mod fuente;
+pub mod ganancia;
 pub mod memoria;
 pub mod rds;
 pub mod recuperar;
 pub mod registro;
+pub mod same;
 pub mod seguimiento;
 pub mod seguir;
 pub mod sistema;
 pub mod sondas;
 pub mod tablero;
+pub mod transcribir;
 pub mod turnos;
 pub mod tv;
 pub mod web;

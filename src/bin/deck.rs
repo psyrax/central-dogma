@@ -18,7 +18,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Orden {
-    /// Manda una orden al muro: estado | pantalla <nombre> | rotar | fijar <MHz> | barrer | audio si|no | aviso <texto>
+    /// Manda una orden al muro: estado | pantalla <nombre> | rotar | fijar <MHz> | barrer | audio si|no | aviso <texto> | boletin [id]
     Muro {
         #[arg(required = true, trailing_var_arg = true)]
         orden: Vec<String>,

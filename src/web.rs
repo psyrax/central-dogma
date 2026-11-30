@@ -60,8 +60,11 @@ pub struct Opciones {
     /// Carpeta de capturas: las rutas de la tabla `grabaciones` son relativas a ella.
     pub capturas: PathBuf,
     pub escucha: SocketAddr,
-    /// `None` = sin ficha; solo se acepta si `escucha` es loopback.
+    /// `None` = sin ficha; fuera de loopback solo se acepta con `abierta`.
     pub ficha: Option<String>,
+    /// Sin ficha también fuera de este equipo (`--sin-ficha`): cualquiera que alcance el puerto
+    /// lee todo. Es decisión expresa de quien lo arranca; el cortafuegos es entonces la única puerta.
+    pub abierta: bool,
     /// Planes de `bandas.toml` (para saber cómo se oye cada uno). Sin esto se deduce por el ancho.
     pub config: Option<Config>,
     pub catalogo: Catalogo,
@@ -449,6 +452,27 @@ fn senal_json(s: &Senal) -> Value {
     json!({ "mhz": s.mhz, "nombre": s.nombre, "indicativo": s.indicativo, "modulacion": s.modulacion, "ancho_khz": s.ancho_khz, "nota": s.nota, "confirmada": s.confirmada })
 }
 
+/// Deja una fila de `aeronaves` lista para salir. Lo único que ahí escribió alguien de fuera es
+/// el indicativo: si no cumple el alfabeto de Modo S (A–Z, 0–9 y espacio; ocho caracteres) no
+/// sale. El país y el nombre de la categoría se sacan aquí de las tablas del programa, y el
+/// código de transpondedor solo sale si son cuatro dígitos del 0 al 7. `false` = la dirección
+/// no es una dirección ICAO y la fila entera se descarta.
+fn sanear_avion(f: &mut Value) -> bool {
+    use crate::adsb;
+    let icao = f["icao"].as_str().unwrap_or("").to_string();
+    if !adsb::icao_valido(&icao) {
+        return false;
+    }
+    let texto = |f: &Value, campo: &str| f[campo].as_str().map(String::from);
+    f["indicativo"] = json!(texto(f, "indicativo").filter(|i| adsb::indicativo_valido(i)));
+    f["codigo"] = json!(texto(f, "codigo").filter(|c| adsb::codigo_valido(c)));
+    let categoria = texto(f, "categoria").filter(|c| adsb::categoria_nombre(c).is_some());
+    f["categoria_nombre"] = json!(categoria.as_deref().and_then(adsb::categoria_nombre));
+    f["categoria"] = json!(categoria);
+    f["pais"] = json!(adsb::pais_de_texto(&icao));
+    true
+}
+
 fn clave_modo(m: Modo) -> &'static str {
     match m {
         Modo::Wfm => "wfm",
@@ -544,6 +568,9 @@ impl Nucleo {
             "grabaciones": uno(&db, "SELECT COUNT(*) FROM grabaciones", &[])?,
             "grabaciones_bytes": uno(&db, "SELECT SUM(bytes) FROM grabaciones", &[])?,
             "anomalias": uno(&db, "SELECT COUNT(*) FROM anomalias", &[])?,
+            // Una base que dogma todavía no ha abierto con esta versión no trae la tabla: sin dato.
+            "boletines": uno(&db, "SELECT COUNT(*) FROM boletines", &[]).ok(),
+            "aeronaves": uno(&db, "SELECT COUNT(*) FROM aeronaves", &[]).ok(),
             "emisores": emisores,
             "barridos": filas(&db, "SELECT plan, vueltas FROM barridos ORDER BY plan", &[])?,
             "ultima_actividad": uno(&db, "SELECT MAX(ultima_vez) FROM contactos", &[])?,
@@ -699,6 +726,122 @@ impl Nucleo {
         }))
     }
 
+    // --------------------------------------------------------------- aviones (ADS-B)
+
+    /// Aviones oídos por ADS-B. El indicativo lo escribió quien vuela: ya se validó al decodificar
+    /// y al guardar, y aquí se comprueba otra vez (ver `sanear_avion`).
+    fn aviones(&self, p: &Peticion) -> std::result::Result<Value, Fallo> {
+        // El orden viene de una lista fija: el nombre de la columna nunca sale de la petición.
+        let columna = match p.parametro("orden").unwrap_or("ultima") {
+            "icao" => "icao",
+            "indicativo" => "indicativo IS NULL, indicativo",
+            "pais" => "pais IS NULL, pais",
+            "altitud" => "altitud_ft",
+            "velocidad" => "velocidad_kt",
+            "distancia" => "distancia_km IS NULL, distancia_km",
+            "veces" => "veces_visto",
+            "primera" => "primera_vez",
+            _ => "ultima_vez",
+        };
+        let sentido = if p.parametro("dir") == Some("asc") { "ASC" } else { "DESC" };
+        let (limite, desde) = p.pagina();
+        // 0 = todos, 1 = con indicativo, 2 = con posición.
+        let solo: i64 = match p.parametro("solo") {
+            Some("indicativo") => 1,
+            Some("posicion") => 2,
+            _ => 0,
+        };
+        const FILTRO: &str = "(?1 = 0 OR (?1 = 1 AND indicativo IS NOT NULL) OR (?1 = 2 AND lat IS NOT NULL))";
+        let db = self.base()?;
+        let mut lista = filas(&db, &format!("SELECT * FROM aeronaves WHERE {FILTRO} ORDER BY {columna} {sentido}, icao LIMIT ?2 OFFSET ?3"), &[&solo, &limite, &desde])?;
+        lista.retain_mut(sanear_avion);
+        Ok(json!({
+            "total": uno(&db, &format!("SELECT COUNT(*) FROM aeronaves WHERE {FILTRO}"), &[&solo])?,
+            "todos": uno(&db, "SELECT COUNT(*) FROM aeronaves", &[])?,
+            "con_indicativo": uno(&db, "SELECT COUNT(indicativo) FROM aeronaves", &[])?,
+            "con_posicion": uno(&db, "SELECT COUNT(lat) FROM aeronaves", &[])?,
+            "puntos": uno(&db, "SELECT COUNT(*) FROM aeronaves_puntos", &[])?,
+            "desde": desde,
+            "limite": limite,
+            "filas": lista,
+        }))
+    }
+
+    /// Un avión con su traza (los puntos más recientes, en orden de tiempo para dibujarla).
+    fn avion(&self, icao: &str) -> std::result::Result<Value, Fallo> {
+        let db = self.base()?;
+        let Some(mut avion) = filas(&db, "SELECT * FROM aeronaves WHERE icao = ?1", &[&icao])?.into_iter().next() else {
+            return Err(Fallo::no_hay("ese avión"));
+        };
+        if !sanear_avion(&mut avion) {
+            return Err(Fallo::no_hay("ese avión"));
+        }
+        let mut puntos = filas(&db, "SELECT ts, lat, lon, altitud_ft, velocidad_kt, rumbo FROM aeronaves_puntos WHERE icao = ?1 ORDER BY ts DESC, id DESC LIMIT ?2", &[&icao, &MAX_FILAS])?;
+        puntos.reverse();
+        Ok(json!({
+            "avion": avion,
+            "puntos_total": uno(&db, "SELECT COUNT(*) FROM aeronaves_puntos WHERE icao = ?1", &[&icao])?,
+            "puntos": puntos,
+        }))
+    }
+
+    // --------------------------------------------------------------- alerta temprana
+
+    /// Boletines de los canales de alerta. La ruta del audio no sale: se pide por número de fila.
+    /// El encabezado SAME y el texto transcrito son datos captados del aire; aquí solo viajan
+    /// como cadenas JSON y la página los pone con `textContent`.
+    fn boletines(&self, p: &Peticion) -> std::result::Result<Value, Fallo> {
+        let (limite, desde) = p.pagina();
+        // 1 = solo los que traen SAME o tono de atención.
+        let solo = i64::from(p.parametro("solo") == Some("alertas"));
+        let db = self.base()?;
+        let mut lista = filas(
+            &db,
+            "SELECT id, ts, frecuencia_hz, nivel_db, segundos, same, origen, evento, zonas, vigencia_min, emision, emisora, fin_same, decodificador, tono, tono_s,                     wav IS NOT NULL AS con_audio, bytes, estado, texto, nota, transcrito_s, modelo              FROM boletines WHERE (?1 = 0 OR same IS NOT NULL OR tono IS NOT NULL) ORDER BY ts DESC, id DESC LIMIT ?2 OFFSET ?3",
+            &[&solo, &limite, &desde],
+        )?;
+        for f in &mut lista {
+            let codigo = f["evento"].as_str().unwrap_or("").to_string();
+            f["evento_nombre"] = json!(crate::same::evento(&codigo));
+            f["es_prueba"] = json!(crate::same::es_prueba(&codigo));
+            f["origen_nombre"] = json!(crate::same::origen(f["origen"].as_str().unwrap_or("")));
+            f["nombre"] = self.nombre(f["frecuencia_hz"].as_f64().unwrap_or(0.0));
+        }
+        Ok(json!({
+            "total": uno(&db, "SELECT COUNT(*) FROM boletines WHERE (?1 = 0 OR same IS NOT NULL OR tono IS NOT NULL)", &[&solo])?,
+            "alertas": uno(&db, "SELECT COUNT(*) FROM boletines WHERE same IS NOT NULL OR tono IS NOT NULL", &[])?,
+            "todos": uno(&db, "SELECT COUNT(*) FROM boletines", &[])?,
+            "desde": desde,
+            "limite": limite,
+            "filas": lista,
+        }))
+    }
+
+    /// El WAV de un boletín, por su número de fila. La ruta sale de la base, pero ni así se le
+    /// cree: relativa, sin `..`, dentro de `alerta/`, terminada en `.wav` y, ya resuelta (enlaces
+    /// incluidos), dentro de la carpeta de capturas.
+    fn audio_boletin(&self, id: i64) -> std::result::Result<Respuesta, Fallo> {
+        let db = self.base()?;
+        let relativa: Option<String> = match db.query_row("SELECT wav FROM boletines WHERE id = ?1", [id], |f| f.get(0)) {
+            Ok(r) => r,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Err(Fallo::no_hay(&format!("el boletín {id}"))),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(relativa) = relativa else {
+            return Err(Fallo::nuevo(404, "ese boletín no tiene audio guardado (no cupo en el tope de disco o se borró para hacer sitio)"));
+        };
+        let fuera = || Fallo::nuevo(404, "ese boletín no apunta a un audio dentro de la carpeta de alerta");
+        let ruta = crate::alerta::ruta_wav(&self.op.capturas, &relativa).ok_or_else(fuera)?;
+        let raiz = self.op.capturas.canonicalize().map_err(|_| Fallo::nuevo(404, format!("no existe la carpeta de capturas {}. Pásala con --capturas <carpeta>", self.op.capturas.display())))?;
+        let real = ruta.canonicalize().map_err(|_| Fallo::nuevo(404, "el audio de ese boletín ya no está en el disco"))?;
+        if !real.starts_with(raiz.join(crate::alerta::CARPETA)) || !real.is_file() {
+            return Err(fuera());
+        }
+        let archivo = std::fs::File::open(&real).map_err(|_| Fallo::nuevo(404, "el audio de ese boletín ya no está en el disco"))?;
+        let largo = archivo.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Respuesta { codigo: 200, tipo: "audio/wav", cuerpo: Cuerpo::Archivo(archivo, largo), extra: vec![("Content-Disposition", format!("inline; filename=\"dogma-boletin-{id}.wav\""))], por_pedazos: true })
+    }
+
     // --------------------------------------------------------------- grabaciones en disco
 
     /// Datos de una grabación: (ruta relativa, plan, frecuencia, ancho, tasa según la base).
@@ -847,7 +990,13 @@ impl Nucleo {
                     Some(resto) => resto.split(']').next().unwrap_or(""),
                     None => anfitrion.rsplit_once(':').map_or(anfitrion, |(n, _)| n),
                 };
-                if !matches!(nombre, "localhost" | "127.0.0.1" | "::1") {
+                if self.op.abierta {
+                    // Abierta a la red: basta con que el navegador venga por una dirección IP o por
+                    // el nombre de este equipo. Un nombre ajeno apuntado a esta IP se rechaza igual.
+                    if !(nombre == "localhost" || nombre.parse::<std::net::IpAddr>().is_ok() || es_este_equipo(nombre)) {
+                        return Respuesta::texto(403, "403: entra por la dirección IP del equipo o por su nombre (p. ej. http://<ip>:8737)");
+                    }
+                } else if !matches!(nombre, "localhost" | "127.0.0.1" | "::1") {
                     return Respuesta::texto(403, "403: sin ficha solo se atiende a este mismo equipo (http://127.0.0.1)");
                 }
             }
@@ -870,6 +1019,11 @@ impl Nucleo {
             ["api", "grabacion", id, "espectrograma"] => numero(id).ok_or_else(|| Fallo::no_hay("esa grabación")).and_then(|id| self.espectrograma(id)).map(|v| Respuesta::json(&v)),
             ["api", "anomalias"] => self.anomalias(p).map(|v| Respuesta::json(&v)),
             ["api", "emisores"] => self.emisores(p).map(|v| Respuesta::json(&v)),
+            ["api", "boletines"] => self.boletines(p).map(|v| Respuesta::json(&v)),
+            ["api", "aviones"] => self.aviones(p).map(|v| Respuesta::json(&v)),
+            // La dirección se comprueba antes de tocar la base: seis dígitos hex en mayúsculas.
+            ["api", "avion", icao] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay("ese avión")).and_then(|i| self.avion(i)).map(|v| Respuesta::json(&v)),
+            ["boletin", id, "audio.wav"] => numero(id).ok_or_else(|| Fallo::no_hay("ese boletín")).and_then(|id| self.audio_boletin(id)),
             ["grabacion", id, que @ ("audio.wav" | "datos" | "meta")] => numero(id).ok_or_else(|| Fallo::no_hay("esa grabación")).and_then(|id| match *que {
                 "audio.wav" => self.audio(id, p),
                 "datos" => self.descarga(id, false),
@@ -992,15 +1146,29 @@ fn atender(nucleo: &Nucleo, mut c: TcpStream) {
     };
     // Bitácora: solo lo que salió mal y las descargas. La consulta (donde viaja la ficha al
     // entrar) nunca se escribe; la ruta va sin caracteres raros.
-    if codigo >= 400 || ruta.starts_with("/grabacion/") {
+    if codigo >= 400 || ruta.starts_with("/grabacion/") || ruta.starts_with("/boletin/") {
         let ruta: String = ruta.chars().take(120).map(|ch| if ch.is_ascii_graphic() { ch } else { '?' }).collect();
         eprintln!("dogma-web: {de} {metodo} {ruta} → {codigo}");
     }
 }
 
-/// Empieza a atender. No arranca fuera de loopback sin ficha.
+/// ¿`nombre` es el de este equipo (`equipo` o `equipo.local`)? Sin distinguir mayúsculas.
+fn es_este_equipo(nombre: &str) -> bool {
+    let mut b = [0u8; 256];
+    // SAFETY: el búfer es nuestro y se pasa su tamaño; gethostname escribe a lo sumo eso.
+    if unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len() - 1) } != 0 {
+        return false;
+    }
+    let fin = b.iter().position(|c| *c == 0).unwrap_or(0);
+    let propio = String::from_utf8_lossy(&b[..fin]).to_lowercase();
+    let propio = propio.split('.').next().unwrap_or("");
+    let n = nombre.to_lowercase();
+    !propio.is_empty() && (n == propio || n == format!("{propio}.local"))
+}
+
+/// Empieza a atender. No arranca fuera de loopback sin ficha, salvo que se pida abierta.
 pub fn servir(op: Opciones) -> Result<Servidor> {
-    if !op.escucha.ip().is_loopback() && op.ficha.is_none() {
+    if !op.escucha.ip().is_loopback() && op.ficha.is_none() && !op.abierta {
         bail!("fuera de loopback no se escucha sin ficha ({}). Es un error de quien llama: la ficha se lee con ficha_leer_o_crear", op.escucha);
     }
     if let Some(f) = &op.ficha {

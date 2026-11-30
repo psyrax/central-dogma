@@ -176,6 +176,146 @@ pub struct Equipo {
     pub disco_libre_gb: Option<f64>,
 }
 
+/// Un canal de alerta temprana y lo último que se midió en él.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanalAlerta {
+    pub mhz: f64,
+    /// Potencia del canal sobre el piso, en dB. `None` = todavía no se ha medido en esta sesión.
+    pub sobre_piso_db: Option<f32>,
+    /// Rebasaba el umbral en la última medición.
+    pub presente: bool,
+    /// Última vez que se le vio portadora (segundos Unix).
+    pub ultima_portadora: Option<i64>,
+}
+
+/// El último encabezado SAME que se oyó.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SameVisto {
+    pub ts: i64,
+    pub mhz: f64,
+    pub same: crate::same::Same,
+}
+
+/// El último boletín registrado. Su texto es dato captado del aire: se muestra, no se obedece.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoletinVisto {
+    /// Fila en la tabla `boletines`. `None` = se corre sin registro.
+    pub id: Option<i64>,
+    pub ts: i64,
+    pub mhz: f64,
+    pub segundos: f64,
+    pub nivel_db: f64,
+    /// Encabezado SAME crudo, si lo hubo.
+    pub same: Option<String>,
+    /// `1050` o `853+960` si sonó el tono de atención.
+    pub tono: Option<String>,
+    /// pendiente | transcribiendo | listo | sin-voz | sin-whisper | tope | error | silencio | corto | sin-audio | omitido
+    pub estado: String,
+    /// Transcripción automática; puede equivocarse.
+    pub texto: Option<String>,
+    /// Por qué no hay texto o audio, y qué hacer.
+    pub nota: Option<String>,
+    pub con_audio: bool,
+}
+
+/// Todo lo que la pantalla ALERTAS necesita: lo publica la escucha de los canales de alerta
+/// temprana (`alerta.rs`) y la cola de transcripción.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EstadoAlerta {
+    /// `[alerta] activo` de bandas.toml.
+    pub activo: bool,
+    /// Los siete canales, de menor a mayor frecuencia.
+    pub canales: Vec<CanalAlerta>,
+    /// dB sobre el piso para dar un canal por portadora.
+    pub umbral_db: f32,
+    /// El receptor está en los canales de alerta ahora mismo.
+    pub escuchando: bool,
+    /// Modo `--alerta`: escucha continua, sin barrido. Fuera de él solo se escucha unos segundos
+    /// cada tantas vueltas y una alerta real casi seguro se pierde.
+    pub continuo: bool,
+    /// Canal que se está demodulando (MHz). `None` = ninguno trae portadora.
+    pub canal_abierto: Option<f64>,
+    /// Segundos de cada escucha y cada cuántas vueltas toca (fuera del modo continuo).
+    pub segundos: f64,
+    pub cada: u64,
+    /// Última vez que el receptor estuvo en estos canales.
+    pub ultima_escucha: Option<i64>,
+    /// Última vez que alguno trajo portadora.
+    pub ultima_portadora: Option<i64>,
+    pub ultimo_same: Option<SameVisto>,
+    pub ultimo_boletin: Option<BoletinVisto>,
+    /// Boletines registrados en esta sesión.
+    pub boletines: u64,
+    /// Boletines en la base (todas las sesiones).
+    pub boletines_en_base: Option<i64>,
+    /// Boletines que esperan transcripción, y el que se está transcribiendo.
+    pub cola: usize,
+    pub transcribiendo: Option<i64>,
+    /// Algo que el usuario debe saber (falta whisper, falta multimon-ng, tope de disco).
+    pub aviso: Option<String>,
+}
+
+/// Aviones que se muestran a la vez (los oídos más recientemente).
+pub const MAX_AVIONES: usize = 40;
+
+/// Un avión oído por ADS-B en esta sesión. Todo sale de lo que el avión difunde; el indicativo ya
+/// viene validado (A–Z, 0–9 y espacio) y el país sale de la tabla de bloques de la OACI.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AvionVisto {
+    /// Dirección ICAO: seis dígitos hex en mayúsculas.
+    pub icao: String,
+    pub indicativo: Option<String>,
+    /// País que asignó la dirección. `None` = no está en la tabla.
+    pub pais: Option<String>,
+    /// Código de categoría de emisor (`A3`); su nombre: `adsb::categoria_nombre`.
+    pub categoria: Option<String>,
+    pub altitud_ft: Option<i32>,
+    pub velocidad_kt: Option<f64>,
+    /// Hacia dónde va, en grados desde el norte.
+    pub rumbo: Option<f64>,
+    /// Régimen de ascenso (positivo) o descenso, en pies por minuto.
+    pub vertical_fpm: Option<i32>,
+    /// Código de transpondedor: cuatro dígitos del 0 al 7.
+    pub codigo: Option<String>,
+    /// Última posición confirmada (lat, lon) y cuándo.
+    pub posicion: Option<(f64, f64)>,
+    pub ts_posicion: Option<i64>,
+    /// Distancia desde el deck y hacia dónde queda (grados desde el norte), medidas cuando se
+    /// oyó esa posición. `None` = no había GPS.
+    pub distancia_km: Option<f64>,
+    pub marcacion: Option<f64>,
+    pub primera_vez: i64,
+    pub ultima_vez: i64,
+    /// Tramas válidas en esta sesión.
+    pub mensajes: u64,
+}
+
+/// Lo que el muro necesita de los aviones: lo publica el turno `adsb` (o el modo `--adsb`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EstadoAviones {
+    /// Hay un turno de formato `adsb` activo en bandas.toml (o se corre `--adsb`).
+    pub activo: bool,
+    /// El receptor está en 1090 MHz ahora mismo.
+    pub escuchando: bool,
+    /// Modo `--adsb`: escucha continua, sin barrido.
+    pub continuo: bool,
+    /// Programa que decodifica (`dump1090-mutability`, `rtl_adsb`).
+    pub decodificador: String,
+    /// Segundos de cada escucha y cada cuántas vueltas toca (fuera del modo continuo).
+    pub segundos: f64,
+    pub cada: u64,
+    pub ultima_escucha: Option<i64>,
+    /// Los oídos más recientemente, primero el último; como mucho `MAX_AVIONES`.
+    pub recientes: Vec<AvionVisto>,
+    /// Aviones que el rastreador recuerda en esta sesión (se olvidan tras una hora callados).
+    pub en_sesion: usize,
+    /// Qué pasó con las tramas en esta sesión.
+    pub cuentas: crate::adsb::Cuentas,
+    /// Aviones en la base (todas las sesiones) y cuántos de ellos con alguna posición.
+    pub en_base: Option<i64>,
+    pub con_posicion_en_base: Option<i64>,
+}
+
 pub struct Estado {
     pub inicio: Instant,
     pub fuente: String,
@@ -227,6 +367,10 @@ pub struct Estado {
     pub aviso_agente: Option<(i64, String)>,
     /// Cómo está el receptor: caído o no, en qué peldaño de la recuperación va y cuántas caídas lleva.
     pub radio: crate::recuperar::EstadoRadio,
+    /// Canales de alerta temprana: niveles, último SAME, último boletín y cola de transcripción.
+    pub alerta: EstadoAlerta,
+    /// Aviones oídos por ADS-B: los recientes y las cuentas de la sesión.
+    pub aviones: EstadoAviones,
 }
 
 /// Lo que el control le pide a la pantalla.
@@ -245,6 +389,46 @@ pub struct Muro {
     pub vista: String,
     pub rotando: bool,
     pub agente_abierto: bool,
+}
+
+/// La ganancia de un plan, para el muro y para `--ctl estado`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GananciaPlan {
+    pub plan: String,
+    /// `fija` (número de bandas.toml), `auto` (calibrada y vigilada) o `chip` (control del chip).
+    pub modo: String,
+    /// La ganancia en uso, en dB. `None` = la decide el chip o todavía no se calibra.
+    pub db: Option<f64>,
+    /// Del último barrido: piso del plan (dB respecto al tope), fracción de muestras en el tope
+    /// (0–1) y pico (dB respecto al tope; 0 = tocó el tope).
+    pub piso_db: Option<f64>,
+    pub recorte: Option<f64>,
+    pub pico_db: Option<f64>,
+    /// El último cambio: cuándo (segundos Unix), por qué y desde qué ganancia.
+    pub cambio: Option<(i64, String, Option<f64>)>,
+    /// Algo que el usuario debe saber (recorta aun con la mínima: falta un filtro).
+    pub aviso: Option<String>,
+}
+
+/// La ganancia de todos los planes. Va aparte de `Estado` (se lee con `Tablero::ganancia`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EstadoGanancia {
+    /// Hay ganancia por plan en juego. `false` = una sola ganancia fija para todo, o la fuente
+    /// no es el receptor: no hay nada que mostrar aparte de `planes[..].db`.
+    pub activo: bool,
+    /// Piso propio del receptor y el piso que no conviene rebasar (propio + objetivo), en dB.
+    pub piso_propio_db: Option<f64>,
+    pub objetivo_db: Option<f64>,
+    /// Fracción de recorte a partir de la cual se baja la ganancia.
+    pub recorte_max: f64,
+    /// Un renglón por plan de la configuración, en su orden.
+    pub planes: Vec<GananciaPlan>,
+}
+
+impl EstadoGanancia {
+    pub fn de(&self, plan: &str) -> Option<&GananciaPlan> {
+        self.planes.iter().find(|p| p.plan == plan)
+    }
 }
 
 /// Sonido de la señal fija.
@@ -269,6 +453,8 @@ type Despertador = Box<dyn Fn(Duration) + Send>;
 pub struct Tablero {
     estado: Arc<Mutex<Estado>>,
     despertar: Arc<Mutex<Option<Despertador>>>,
+    /// La ganancia por plan. Aparte de `Estado` para no cambiarle la forma a quien lo arma entero.
+    ganancia: Arc<Mutex<EstadoGanancia>>,
 }
 
 fn candado<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -306,6 +492,8 @@ impl Tablero {
                     activo: t.activo,
                     ..Default::default()
                 })
+                // La escucha de alerta temprana es un turno más, aunque no lo corra un programa externo.
+                .chain(cfg.alerta.activo.then(|| EstadoTurno { nombre: "alerta".into(), titulo: "Alerta temprana 162.400–162.550".into(), protocolo: "same".into(), activo: true, ..Default::default() }))
                 .collect(),
             emisores: Vec::new(),
             conteo_emisores: Vec::new(),
@@ -328,8 +516,22 @@ impl Tablero {
             muro: None,
             aviso_agente: None,
             radio: Default::default(),
+            alerta: EstadoAlerta {
+                activo: cfg.alerta.activo,
+                canales: crate::bandas::CANALES_ALERTA_MHZ.iter().map(|m| CanalAlerta { mhz: *m, sobre_piso_db: None, presente: false, ultima_portadora: None }).collect(),
+                umbral_db: cfg.alerta.umbral_db,
+                segundos: cfg.alerta.segundos,
+                cada: cfg.alerta.cada,
+                ..Default::default()
+            },
+            aviones: cfg
+                .turnos
+                .iter()
+                .find(|t| t.formato == crate::bandas::Formato::Adsb)
+                .map(|t| EstadoAviones { activo: t.activo, decodificador: crate::adsb::decodificador_de(&t.comando), segundos: t.segundos, cada: t.cada, ..Default::default() })
+                .unwrap_or_default(),
         };
-        Tablero { estado: Arc::new(Mutex::new(estado)), despertar: Arc::new(Mutex::new(None)) }
+        Tablero { estado: Arc::new(Mutex::new(estado)), despertar: Arc::new(Mutex::new(None)), ganancia: Default::default() }
     }
 
     /// La pantalla deja aquí cómo pedir que se redibuje dentro de cierto plazo.
@@ -339,6 +541,45 @@ impl Tablero {
 
     pub fn leer<R>(&self, f: impl FnOnce(&Estado) -> R) -> R {
         f(&candado(&self.estado))
+    }
+
+    /// La ganancia de cada plan, como la dejó el motor.
+    pub fn ganancia(&self) -> EstadoGanancia {
+        candado(&self.ganancia).clone()
+    }
+
+    /// El motor publica la ganancia de los planes. `cambio`: (plan, cuándo) del que acaba de cambiar.
+    pub fn publicar_ganancia(&self, control: &crate::ganancia::Control, cambio: Option<(&str, i64)>) {
+        let previo = self.ganancia();
+        let nuevo = EstadoGanancia {
+            activo: control.activo(),
+            piso_propio_db: control.piso_propio_db(),
+            objetivo_db: control.activo().then(|| control.objetivo_db()),
+            recorte_max: control.recorte_max(),
+            planes: control
+                .planes()
+                .iter()
+                .map(|p| GananciaPlan {
+                    plan: p.nombre.clone(),
+                    modo: p.modo.clave().to_string(),
+                    db: if control.inerte() { None } else { p.db },
+                    piso_db: p.piso_db,
+                    recorte: p.recorte,
+                    pico_db: p.pico_db,
+                    cambio: match (cambio, &p.ultimo) {
+                        (Some((plan, ts)), Some((motivo, anterior))) if plan == p.nombre => Some((ts, motivo.clave().to_string(), *anterior)),
+                        _ => previo.de(&p.nombre).and_then(|v| v.cambio.clone()),
+                    },
+                    aviso: p.aviso.clone(),
+                })
+                .collect(),
+        };
+        if nuevo != previo {
+            *candado(&self.ganancia) = nuevo;
+            if let Some(d) = candado(&self.despertar).as_ref() {
+                d(PRONTO);
+            }
+        }
     }
 
     fn cambiar(&self, plazo: Duration, f: impl FnOnce(&mut Estado)) {
@@ -724,6 +965,108 @@ impl Tablero {
         });
     }
 
+    // ------------------------------------------------------------ alerta temprana
+
+    /// Empieza o termina una escucha de los canales de alerta.
+    pub fn alerta_escucha(&self, escuchando: bool, continuo: bool, ts: i64) {
+        self.cambiar(PRONTO, |e| {
+            e.alerta.escuchando = escuchando;
+            e.alerta.continuo = continuo && escuchando;
+            e.alerta.ultima_escucha = Some(ts);
+            if !escuchando {
+                e.alerta.canal_abierto = None;
+            }
+        });
+    }
+
+    /// Niveles de los siete canales (dB sobre el piso) y cuál se está demodulando.
+    pub fn alerta_niveles(&self, ts: i64, niveles: &[f32], abierto: Option<f64>) {
+        self.cambiar(LUEGO, |e| {
+            let umbral = e.alerta.umbral_db;
+            let mut alguna = false;
+            for (c, db) in e.alerta.canales.iter_mut().zip(niveles) {
+                c.sobre_piso_db = Some(*db);
+                c.presente = *db >= umbral;
+                if c.presente {
+                    c.ultima_portadora = Some(ts);
+                    alguna = true;
+                }
+            }
+            if alguna {
+                e.alerta.ultima_portadora = Some(ts);
+            }
+            e.alerta.canal_abierto = abierto;
+            e.alerta.ultima_escucha = Some(ts);
+        });
+    }
+
+    /// Llegó un encabezado SAME: queda como el último y sale en los avisos.
+    pub fn alerta_same(&self, ts: i64, mhz: f64, same: &crate::same::Same) {
+        self.cambiar(PRONTO, |e| {
+            e.alerta.ultimo_same = Some(SameVisto { ts, mhz, same: same.clone() });
+            e.avisos.push_front((ts, format!("ALERTA {mhz:.3} MHz · {}", same.linea())));
+            e.avisos.truncate(MAX_AVISOS);
+        });
+    }
+
+    pub fn alerta_boletin(&self, boletin: BoletinVisto, en_base: Option<i64>) {
+        self.cambiar(PRONTO, |e| {
+            e.alerta.boletines += 1;
+            e.alerta.boletines_en_base = en_base.or(e.alerta.boletines_en_base);
+            e.alerta.ultimo_boletin = Some(boletin);
+        });
+    }
+
+    /// Cómo va la transcripción: actualiza el último boletín si es ese, y quién se transcribe.
+    pub fn alerta_transcripcion(&self, id: i64, estado: &str, texto: Option<&str>, nota: Option<&str>) {
+        self.cambiar(PRONTO, |e| {
+            if estado == "transcribiendo" {
+                e.alerta.transcribiendo = Some(id);
+            } else if e.alerta.transcribiendo == Some(id) {
+                e.alerta.transcribiendo = None;
+            }
+            if let Some(b) = e.alerta.ultimo_boletin.as_mut().filter(|b| b.id == Some(id)) {
+                b.estado = estado.to_string();
+                if texto.is_some() {
+                    b.texto = texto.map(str::to_string);
+                }
+                b.nota = nota.map(str::to_string);
+            }
+        });
+    }
+
+    pub fn alerta_cola(&self, pendientes: usize) {
+        self.cambiar(LUEGO, |e| e.alerta.cola = pendientes);
+    }
+
+    pub fn alerta_aviso(&self, aviso: Option<String>) {
+        self.cambiar(PRONTO, |e| e.alerta.aviso = aviso);
+    }
+
+    // ------------------------------------------------------------ aviones (ADS-B)
+
+    /// Empieza o termina una escucha de 1090 MHz.
+    pub fn aviones_escucha(&self, escuchando: bool, continuo: bool, ts: i64) {
+        self.cambiar(PRONTO, |e| {
+            e.aviones.activo = true;
+            e.aviones.escuchando = escuchando;
+            e.aviones.continuo = continuo && escuchando;
+            e.aviones.ultima_escucha = Some(ts);
+        });
+    }
+
+    /// Lo que el rastreador sabe ahora: los aviones recientes (primero el último oído; se
+    /// recortan a `MAX_AVIONES`), cuántos recuerda y las cuentas de la sesión.
+    pub fn aviones(&self, mut recientes: Vec<AvionVisto>, en_sesion: usize, cuentas: crate::adsb::Cuentas, ts: i64) {
+        recientes.truncate(MAX_AVIONES);
+        self.cambiar(LUEGO, |e| {
+            e.aviones.recientes = recientes;
+            e.aviones.en_sesion = en_sesion;
+            e.aviones.cuentas = cuentas;
+            e.aviones.ultima_escucha = Some(ts);
+        });
+    }
+
     /// Estado del receptor, tal como lo deja el vigía.
     pub fn radio(&self, radio: crate::recuperar::EstadoRadio) {
         self.cambiar(PRONTO, |e| e.radio = radio);
@@ -781,6 +1124,7 @@ impl Tablero {
         let conteo = reg.conteo_emisores();
         let recorrido = reg.recorrido(MAX_RECORRIDO as i64);
         let (posiciones, grabaciones, bytes) = (reg.total_posiciones(), reg.total_grabaciones(), reg.bytes_grabados());
+        let aeronaves = reg.total_aeronaves();
         self.cambiar(LUEGO, |e| {
             if let Ok(x) = emisores {
                 e.emisores = x;
@@ -790,6 +1134,10 @@ impl Tablero {
             }
             if let Ok(x) = recorrido {
                 e.recorrido = x;
+            }
+            if let Ok((total, con_posicion)) = aeronaves {
+                e.aviones.en_base = Some(total);
+                e.aviones.con_posicion_en_base = Some(con_posicion);
             }
             e.posiciones = posiciones.unwrap_or(e.posiciones);
             e.grabaciones = grabaciones.unwrap_or(e.grabaciones);

@@ -1118,3 +1118,68 @@ modulacion = "digital"
 ancho_khz = 50
 nota = "Piloto ATSC (calculado). Canal de 590 a 596 MHz; el receptor solo ve una parte. Digital 8VSB."
 confirmada = true
+
+# ---------------------------------------------------------------------------------------------
+# Alerta temprana: espectro protegido para la difusión de alertas (IFT, «Documento de Referencia»,
+# noviembre de 2023; acuerdo publicado en el DOF el 4 de enero de 2021). El documento da las siete
+# frecuencias y su ancho; NO dice qué emisora transmite en cada una ni desde dónde.
+
+[[grupo]]
+nombre = "alerta"
+titulo = "Alerta temprana 162.400–162.550"
+
+[[grupo.senal]]
+mhz = 162.400
+nombre = "Alerta temprana canal 1"
+modulacion = "nfm"
+ancho_khz = 25
+nota = "Espectro protegido para alertas tempranas. Emisora y ubicación sin fuente: hay que medirlo."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 162.425
+nombre = "Alerta temprana canal 2"
+modulacion = "nfm"
+ancho_khz = 25
+nota = "Espectro protegido para alertas tempranas. Emisora y ubicación sin fuente: hay que medirlo."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 162.450
+nombre = "Alerta temprana canal 3"
+modulacion = "nfm"
+ancho_khz = 25
+nota = "Espectro protegido para alertas tempranas. Emisora y ubicación sin fuente: hay que medirlo."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 162.475
+nombre = "Alerta temprana canal 4"
+modulacion = "nfm"
+ancho_khz = 25
+nota = "Espectro protegido para alertas tempranas. Emisora y ubicación sin fuente: hay que medirlo."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 162.500
+nombre = "Alerta temprana canal 5"
+modulacion = "nfm"
+ancho_khz = 25
+nota = "Espectro protegido para alertas tempranas. Emisora y ubicación sin fuente: hay que medirlo."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 162.525
+nombre = "Alerta temprana canal 6"
+modulacion = "nfm"
+ancho_khz = 25
+nota = "Espectro protegido para alertas tempranas. Emisora y ubicación sin fuente: hay que medirlo."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 162.550
+nombre = "Alerta temprana canal 7"
+modulacion = "nfm"
+ancho_khz = 25
+nota = "Espectro protegido para alertas tempranas. Emisora y ubicación sin fuente: hay que medirlo."
+confirmada = true

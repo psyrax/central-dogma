@@ -29,6 +29,183 @@ pub struct Config {
     pub seguir: Seguir,
     #[serde(default)]
     pub agente: Agente,
+    #[serde(default)]
+    pub alerta: Alerta,
+    /// Calibración y vigilancia de la ganancia por plan (SPEC-ganancia.md). Opcional entera.
+    #[serde(default)]
+    pub ganancia: AjusteGanancia,
+}
+
+/// Ganancia pedida en `bandas.toml`: un número de dB o `"auto"` (se calibra sola por plan).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ganancia {
+    Fija(f64),
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for Ganancia {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Cruda {
+            Db(f64),
+            Texto(String),
+        }
+        match Cruda::deserialize(d).map_err(|_| serde::de::Error::custom("ganancia_db debe ser un número de dB o \"auto\""))? {
+            Cruda::Db(db) => Ok(Ganancia::Fija(db)),
+            Cruda::Texto(t) if t.trim().eq_ignore_ascii_case("auto") => Ok(Ganancia::Auto),
+            Cruda::Texto(t) => Err(serde::de::Error::custom(format!("ganancia_db = \"{t}\": debe ser un número de dB o \"auto\""))),
+        }
+    }
+}
+
+impl std::fmt::Display for Ganancia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ganancia::Fija(db) => write!(f, "{db:.1} dB"),
+            Ganancia::Auto => write!(f, "auto"),
+        }
+    }
+}
+
+/// Cómo se calibra y se vigila la ganancia de los planes en `"auto"`. Todo tiene valor de fábrica:
+/// un `bandas.toml` sin la sección `[ganancia]` funciona igual, y sin ningún `"auto"` nada de
+/// esto se usa.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AjusteGanancia {
+    /// dB que el piso de ruido de un plan puede quedar sobre el piso propio del receptor. Con el
+    /// ruido de la antena 10 dB arriba del receptor, más ganancia ya no da sensibilidad: solo
+    /// quita margen antes del recorte.
+    pub objetivo_db: f64,
+    /// Banda muerta alrededor del objetivo: se sube solo con el piso por debajo de
+    /// `objetivo − histéresis` y se baja solo con el piso por encima de `objetivo + histéresis`.
+    pub histeresis_db: f64,
+    /// Barridos seguidos que debe durar la condición para subir o bajar por piso, y mínimo de
+    /// barridos de un plan entre dos cambios suyos. El recorte no espera: baja en el acto.
+    pub barridos: u32,
+    /// Fracción de muestras en el tope del convertidor a partir de la cual se da por recortado.
+    pub recorte_max: f64,
+    /// Tras bajar un escalón, barridos del plan durante los que no se vuelve a la ganancia que
+    /// se dejó: es lo que impide subir y bajar sin fin.
+    pub veda_barridos: u32,
+    /// `false` = se calibra al arrancar y ya no se toca.
+    pub vigilar: bool,
+    /// Piso propio del receptor, en dB respecto al tope. Sin la clave se mide al arrancar (el
+    /// piso más bajo entre los planes con la ganancia mínima).
+    pub piso_propio_db: Option<f64>,
+    /// Horas que vale la ganancia guardada en la base: dentro de ese plazo se arranca con ella
+    /// en vez de buscar otra vez. 0 = calibrar siempre.
+    pub caduca_h: f64,
+}
+
+impl Default for AjusteGanancia {
+    fn default() -> Self {
+        AjusteGanancia { objetivo_db: 10.0, histeresis_db: 3.0, barridos: 3, recorte_max: 0.001, veda_barridos: 30, vigilar: true, piso_propio_db: None, caduca_h: 12.0 }
+    }
+}
+
+/// Los siete canales protegidos para alertas tempranas (IFT, «Documento de Referencia», noviembre
+/// de 2023; DOF del 4 de enero de 2021), 25 kHz cada uno.
+pub const CANALES_ALERTA_MHZ: [f64; 7] = [162.400, 162.425, 162.450, 162.475, 162.500, 162.525, 162.550];
+
+/// Escucha de los canales de alerta temprana (SPEC-alerta.md): cada tantas vueltas el receptor se
+/// queda unos segundos en ellos, decodifica el encabezado SAME, detecta el tono de atención y
+/// guarda la voz para pasarla a texto. Todo tiene valor de fábrica: un `bandas.toml` sin la
+/// sección `[alerta]` funciona igual.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Alerta {
+    pub activo: bool,
+    /// Canal que se escucha, en MHz. Sin la clave: el más fuerte de los siete en ese momento.
+    pub canal_mhz: Option<f64>,
+    /// Lo que dura el turno de escucha dentro de la rotación.
+    pub segundos: f64,
+    /// El turno corre cada tantas vueltas de barrido.
+    pub cada: u64,
+    /// dB que la potencia de un canal debe rebasar al piso para darlo por portadora. Sin
+    /// portadora no se demodula ni se guarda nada.
+    pub umbral_db: f32,
+    /// Lo más que dura un boletín (un WAV). Una emisora continua se parte en tramos así.
+    pub max_boletin_s: f64,
+    /// Un audio más corto que esto no se manda a transcribir.
+    pub min_voz_s: f64,
+    /// Tope de todos los WAV (van en `alerta/` dentro de la carpeta de capturas). Al llegar se borran los más viejos que no traen SAME ni tono; si
+    /// aun así no cabe, se deja de guardar audio y se avisa.
+    pub max_mb: f64,
+    /// Programa de whisper.cpp. `~` es la carpeta del usuario.
+    pub whisper: String,
+    pub modelo: String,
+    pub idioma: String,
+    pub hilos: u32,
+    /// Segundos que se le dan a una transcripción antes de matarla.
+    pub tope_s: f64,
+    /// Boletines que pueden esperar transcripción; los que traen SAME o tono pasan primero.
+    pub cola_max: usize,
+    /// Segundo decodificador SAME: recibe el sonido (16 bits, mono, 22050 Hz) por su entrada
+    /// estándar. Vacío = solo el decodificador propio.
+    pub multimon: String,
+}
+
+impl Default for Alerta {
+    fn default() -> Self {
+        Alerta {
+            activo: true,
+            canal_mhz: None,
+            segundos: 20.0,
+            cada: 6,
+            umbral_db: 6.0,
+            max_boletin_s: 120.0,
+            min_voz_s: 2.0,
+            max_mb: 200.0,
+            whisper: "~/opt/whisper.cpp/build/bin/whisper-cli".into(),
+            modelo: "~/opt/whisper.cpp/models/ggml-small.bin".into(),
+            idioma: "es".into(),
+            hilos: 3,
+            tope_s: 300.0,
+            cola_max: 4,
+            multimon: "multimon-ng -q -t raw -a EAS -".into(),
+        }
+    }
+}
+
+impl Alerta {
+    /// El plan de barrido de los siete canales, para cuando `bandas.toml` no lo trae.
+    pub fn plan() -> Plan {
+        Plan {
+            nombre: "alerta".into(),
+            titulo: "Alerta temprana 162.400–162.550".into(),
+            inicio_mhz: 162.3875,
+            fin_mhz: 162.5625,
+            paso_khz: 25.0,
+            resolucion_khz: 6.25,
+            modulacion: "nfm".into(),
+            prioridad: 6,
+            fondo: false,
+            grabar: true,
+            // El escáner no se detiene aquí por «seguir»: de estos canales se ocupa el turno de alerta.
+            seguir: false,
+            ganancia_db: None,
+        }
+    }
+
+    /// ¿Es uno de los siete canales (±1 kHz)?
+    pub fn canal(mhz: f64) -> Option<f64> {
+        CANALES_ALERTA_MHZ.iter().copied().find(|c| (c - mhz).abs() < 0.001)
+    }
+
+    /// ¿Toca escuchar en esta vuelta de barrido (la primera es la 1)?
+    pub fn toca(&self, vuelta: u64) -> bool {
+        self.activo && self.cada > 0 && vuelta % self.cada == 0
+    }
+}
+
+/// Cambia un `~/` inicial por la carpeta del usuario.
+pub fn expandir(ruta: &str) -> std::path::PathBuf {
+    match (ruta.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(resto), Some(casa)) => Path::new(&casa).join(resto),
+        _ => ruta.into(),
+    }
 }
 
 /// El agente del deck: la tecla T de la pantalla abre una terminal con Claude Code encima del
@@ -224,7 +401,10 @@ fn activo_defecto() -> bool {
 pub struct Radio {
     pub args: String,
     pub tasa_hz: f64,
-    pub ganancia_db: Option<f64>,
+    /// Ganancia de todos los planes que no traen la suya: un número de dB (fija) o `"auto"`
+    /// (cada plan se calibra solo). Sin la clave: el control automático del chip, que mueve el
+    /// piso entre saltos y por eso no se recomienda.
+    pub ganancia_db: Option<Ganancia>,
     pub asentamiento_ms: f64,
     /// Cristal del receptor. Una portadora fija en un múltiplo de la mitad de esta frecuencia
     /// casi siempre es una espuria del propio receptor, no algo del aire.
@@ -239,7 +419,7 @@ impl Default for Radio {
         Radio {
             args: "driver=rtlsdr".into(),
             tasa_hz: 2_048_000.0,
-            ganancia_db: Some(32.8),
+            ganancia_db: Some(Ganancia::Fija(32.8)),
             asentamiento_ms: 20.0,
             cristal_mhz: Some(28.8),
             usb_id: crate::recuperar::ID_POR_OMISION.into(),
@@ -301,6 +481,9 @@ pub struct Plan {
     /// Con «seguir» encendido, el escáner se detiene en los contactos de este plan.
     #[serde(default)]
     pub seguir: bool,
+    /// Ganancia de este plan: un número de dB o `"auto"`. Sin la clave vale la de `[radio]`.
+    #[serde(default)]
+    pub ganancia_db: Option<Ganancia>,
 }
 
 fn modulacion_defecto() -> String {
@@ -327,6 +510,15 @@ impl Plan {
 }
 
 impl Radio {
+    /// Ganancia con la que se abre el receptor: la global si es un número; con `"auto"`, una
+    /// intermedia mientras cada plan recibe la suya; `None` = control automático del chip.
+    pub fn ganancia_al_abrir(&self) -> Option<f64> {
+        self.ganancia_db.map(|g| match g {
+            Ganancia::Fija(db) => db,
+            Ganancia::Auto => crate::ganancia::ARRANQUE_DB,
+        })
+    }
+
     /// El id USB ya leído; `None` si `usb_id` está vacío.
     pub fn id_usb(&self) -> Result<Option<crate::recuperar::IdUsb>> {
         if self.usb_id.trim().is_empty() {
@@ -351,7 +543,12 @@ impl Config {
     }
 
     pub fn de_texto(texto: &str) -> Result<Config> {
-        let cfg: Config = toml::from_str(texto)?;
+        let mut cfg: Config = toml::from_str(texto)?;
+        // Un bandas.toml anterior a la escucha de alertas no trae su plan: se agrega aquí para
+        // que los siete canales salgan en el barrido sin tocar ese archivo.
+        if cfg.alerta.activo && !cfg.planes.is_empty() && !cfg.planes.iter().any(|p| p.nombre == "alerta") {
+            cfg.planes.push(Alerta::plan());
+        }
         cfg.validar()?;
         Ok(cfg)
     }
@@ -381,6 +578,26 @@ impl Config {
             if !(p.paso_khz > 0.0) || !(p.resolucion_khz > 0.0) {
                 bail!("plan «{}»: paso_khz y resolucion_khz deben ser mayores que 0", p.nombre);
             }
+            if let Some(Ganancia::Fija(db)) = p.ganancia_db {
+                if !(-20.0..=120.0).contains(&db) {
+                    bail!("plan «{}»: ganancia_db debe ser un número de dB razonable (vale {db}) o \"auto\"", p.nombre);
+                }
+            }
+        }
+        if let Some(Ganancia::Fija(db)) = self.radio.ganancia_db {
+            if !(-20.0..=120.0).contains(&db) {
+                bail!("[radio] ganancia_db debe ser un número de dB razonable (vale {db}) o \"auto\"");
+            }
+        }
+        let g = &self.ganancia;
+        if !(g.objetivo_db >= 0.0 && g.objetivo_db <= 40.0) || !(g.histeresis_db >= 0.0 && g.histeresis_db <= 20.0) {
+            bail!("[ganancia] objetivo_db debe estar entre 0 y 40, e histeresis_db entre 0 y 20");
+        }
+        if g.barridos == 0 || !(g.recorte_max > 0.0 && g.recorte_max < 1.0) || !(g.caduca_h >= 0.0) {
+            bail!("[ganancia] barridos debe ser al menos 1; recorte_max, una fracción entre 0 y 1; caduca_h, 0 o más");
+        }
+        if g.piso_propio_db.is_some_and(|p| !(-120.0..=0.0).contains(&p)) {
+            bail!("[ganancia] piso_propio_db va en dB respecto al tope del convertidor: entre -120 y 0");
         }
         if !(self.grabacion.segundos > 0.0 && self.grabacion.segundos <= 30.0) {
             bail!("grabacion.segundos debe estar entre 0 y 30");
@@ -397,6 +614,19 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&s.constante) {
             bail!("seguir.constante debe estar entre 0 y 1");
+        }
+        let a = &self.alerta;
+        if !(a.segundos > 0.0 && a.segundos <= 3600.0) || a.cada == 0 {
+            bail!("[alerta] segundos debe estar entre 0 y 3600, y cada ser al menos 1");
+        }
+        if a.canal_mhz.is_some_and(|m| Alerta::canal(m).is_none()) {
+            bail!("[alerta] canal_mhz debe ser uno de los siete canales: {}", CANALES_ALERTA_MHZ.map(|c| format!("{c:.3}")).join(", "));
+        }
+        if !(a.max_boletin_s >= 5.0 && a.min_voz_s >= 0.0 && a.max_mb >= 0.0 && a.tope_s > 0.0) || a.hilos == 0 {
+            bail!("[alerta] max_boletin_s debe ser al menos 5; min_voz_s y max_mb, 0 o más; tope_s mayor que 0 e hilos al menos 1");
+        }
+        if !(a.umbral_db > 0.0) {
+            bail!("[alerta] umbral_db debe ser mayor que 0");
         }
         let mut turnos = std::collections::HashSet::new();
         for t in &self.turnos {

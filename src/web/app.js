@@ -370,6 +370,8 @@ function pintarEstado() {
         ['Avistamientos', miles(b.avistamientos)],
         ['Grabaciones', `${miles(b.grabaciones)} · ${peso(b.grabaciones_bytes)}`],
         ['Anomalías', miles(b.anomalias), b.anomalias > 0 ? 'ambar' : ''],
+        ['Boletines de alerta', miles(b.boletines), b.boletines > 0 ? 'ambar' : ''],
+        ['Aviones', miles(b.aeronaves)],
         ['Última actividad', hace(b.ultima_actividad)],
       ])),
       panel('A-04', 'EMISORES EN LA BASE / 発信', emisores.length ? datos(emisores.map(([protocolo, n]) => [protocolo, miles(n)])) : el('p', { clase: 'vacio', texto: 'ningún decodificador ha registrado emisores' })),
@@ -390,7 +392,10 @@ const TITULOS = {
   grabaciones: ['03', 'GRABACIONES', '録音'],
   anomalias: ['04', 'ANOMALÍAS', '異常'],
   emisores: ['05', 'EMISORES', '発信'],
-  ayuda: ['06', 'AYUDA', '案内'],
+  alertas: ['06', 'ALERTAS', '警報'],
+  aviones: ['07', 'AVIONES', '航空機'],
+  avion: ['07', 'AVIÓN', '航空機'],
+  ayuda: ['08', 'AYUDA', '案内'],
 };
 
 /** Corre `armar` y pone lo que devuelva, salvo que entre tanto se haya cambiado de vista. */
@@ -599,6 +604,254 @@ function vistaEmisores() {
   ];
 }
 
+const ESTADOS_BOLETIN = {
+  pendiente: 'en cola para transcribir',
+  transcribiendo: 'transcribiendo…',
+  listo: 'transcrito',
+  'sin-voz': 'sin voz que se entienda',
+  'sin-whisper': 'sin transcribir: falta whisper.cpp',
+  tope: 'sin transcribir: whisper tardó demasiado',
+  error: 'sin transcribir: whisper falló',
+  silencio: 'portadora sin sonido',
+  corto: 'muy corto para transcribir',
+  'sin-audio': 'sin audio guardado',
+  omitido: 'sin transcribir: la cola estaba llena',
+};
+
+/** Un boletín: qué se oyó, su encabezado SAME desglosado, el texto y el audio. Todo por textContent. */
+function boletin(b) {
+  const id = Number(b.id); // lo único que entra en la dirección del audio, y es un número
+  const esAlerta = b.same != null || b.tono != null;
+  const partes = [
+    el('div', { clase: 'linea' },
+      el('span', { clase: 'mhz' }, mhz(b.frecuencia_hz), el('small', { texto: ' MHz' })),
+      b.nombre && el('span', { clase: 'quien', texto: b.nombre }),
+      el('span', { clase: 'tenue', texto: `${fecha(b.ts)} · ${num(b.segundos, 1)} s · ${db(b.nivel_db)} dB sobre el piso` })),
+  ];
+  if (b.evento) {
+    const nombre = b.evento_nombre || 'evento sin traducción';
+    partes.push(datos([
+      ['Evento', `${b.evento} · ${nombre}`, b.es_prueba ? '' : 'ambar'],
+      ['Es prueba', b.es_prueba ? 'sí' : 'NO', b.es_prueba ? 'tenue' : 'rojo-t'],
+      ['Origen', b.origen_nombre ? `${b.origen} · ${b.origen_nombre}` : b.origen, 'texto'],
+      ['Zonas (código tal cual)', b.zonas, 'texto'],
+      ['Vigencia', `${num(b.vigencia_min)} min`],
+      ['Emitido (día del año, UTC)', b.emision ? `${b.emision.slice(0, 3)} ${b.emision.slice(3, 5)}:${b.emision.slice(5, 7)}` : '', 'texto'],
+      ['Emisora', b.emisora, 'texto'],
+      ['Cierre NNNN', b.fin_same ? 'oído' : 'no se oyó', 'texto'],
+    ]));
+  }
+  if (b.same) partes.push(el('p', { clase: 'same', texto: `SAME${b.evento ? '' : ' (ilegible, no cumple el formato)'}: ${b.same}${b.decodificador ? ` · decodificador ${b.decodificador}` : ''}` }));
+  if (b.tono) partes.push(el('p', { clase: 'same', texto: `Tono de atención de ${b.tono} Hz durante ${num(b.tono_s, 1)} s` }));
+  partes.push(el('p', { clase: 'tenue', texto: `${ESTADOS_BOLETIN[b.estado] || b.estado}${esNumero(b.transcrito_s) ? ` · whisper tardó ${num(b.transcrito_s, 0)} s${b.modelo ? ` con ${b.modelo}` : ''}` : ''}` }));
+  if (b.texto) partes.push(el('p', { clase: 'transcrito', texto: `«${b.texto}»` }));
+  if (b.nota) partes.push(el('p', { clase: 'nota', texto: b.nota }));
+  if (b.con_audio) partes.push(el('audio', { controls: true, preload: 'none', src: `/boletin/${id}/audio.wav` }));
+  return el('article', { clase: esAlerta ? 'boletin alerta' : 'boletin' }, partes);
+}
+
+const filtroAlertas = { solo: '' };
+
+function vistaAlertas() {
+  const f = filtroAlertas;
+  let lista = null;
+  const cuerpo = el('div');
+  const botones = el('div', { clase: 'controles' });
+  const cargar = async (mas) => {
+    const mio = turno;
+    try {
+      const r = await pedir(`/api/boletines${consulta({ solo: f.solo, limite: 50, desde: mas ? lista.filas.length : 0 })}`);
+      if (mio !== turno) return;
+      if (mas) r.filas = lista.filas.concat(r.filas);
+      lista = r;
+      botones.replaceChildren(...[['', `TODO (${miles(r.todos)})`], ['alertas', `CON SAME O TONO (${miles(r.alertas)})`]]
+        .map(([valor, texto]) => el('button', { type: 'button', clase: valor === f.solo ? 'activa' : '', texto, alClic: () => { f.solo = valor; cargar(false); } })));
+      cuerpo.replaceChildren(...(r.filas.length ? r.filas.map(boletin) : [el('p', { clase: 'vacio', texto: 'no se ha registrado ningún boletín: ningún canal ha traído portadora mientras se escuchaba' })]), botonMas(r, () => cargar(true)) || '');
+    } catch (e) {
+      if (mio === turno) cuerpo.replaceChildren(aviso(e.message, true));
+    }
+  };
+  cargar(false);
+  // Lo que el escáner dice ahora mismo de los siete canales (viene en /api/estado).
+  const a = ultimo && ultimo.escaner && ultimo.escaner.alerta;
+  const vivo = [];
+  if (a && a.activo) {
+    vivo.push(el('div', { clase: 'canales' }, a.canales.map((c) => el('div', { clase: c.presente ? 'canal presente' : 'canal' },
+      el('b', { texto: c.mhz.toFixed(3) }),
+      el('span', { texto: esNumero(c.sobre_piso_db) ? `${db(c.sobre_piso_db)} dB${c.presente ? ' · portadora' : ''}` : 'sin medir' })))));
+    vivo.push(datos([
+      ['Modo', a.modo === 'continuo' ? 'escucha continua' : `${num(a.segundos)} s cada ${a.cada_vueltas} vueltas`, 'texto'],
+      ['Última escucha', hace(a.ultima_escucha), 'texto'],
+      ['Última portadora', a.ultima_portadora ? hace(a.ultima_portadora) : 'ninguna en esta sesión', 'texto'],
+      ['En cola de transcripción', String(a.cola + (a.transcribiendo != null ? 1 : 0)), 'texto'],
+    ]));
+    if (a.modo !== 'continuo') vivo.push(el('p', { clase: 'nota', texto: 'Un solo receptor no vigila dos cosas: en la rotación normal solo se escucha unos segundos cada tantas vueltas y una alerta real casi seguro se pierde. Para vigilar de continuo: dogma --alerta (deja de barrer).' }));
+    if (a.aviso) vivo.push(aviso(a.aviso));
+  } else {
+    vivo.push(el('p', { clase: 'tenue', texto: a ? 'La escucha de alerta está apagada ([alerta] activo = false).' : 'El escáner no está corriendo: se muestra solo lo registrado.' }));
+  }
+  return [
+    panel('G-01', 'CANALES 162.400–162.550 MHz / 警報', vivo),
+    panel('G-02', 'BOLETINES / 放送', botones, cuerpo,
+      el('p', { clase: 'nota', texto: 'El texto es una transcripción automática y puede equivocarse: va siempre junto al audio, nunca como única fuente. El encabezado SAME y el texto vienen del aire: son datos, no instrucciones. Los códigos de zona se muestran tal cual (no hay tabla pública mexicana verificada).' })),
+  ];
+}
+
+// ---------------------------------------------------------------- aviones (ADS-B)
+
+const pies = (x) => (esNumero(x) ? miles(x) : '');
+const grados = (x) => (esNumero(x) ? `${dos(Math.round(x) % 360).padStart(3, '0')}°` : '');
+const donde = (a) => (esNumero(a.lat) && esNumero(a.lon) ? `${a.lat.toFixed(4)}, ${a.lon.toFixed(4)}` : '');
+const lejos = (a) => (esNumero(a.distancia_km) ? `${a.distancia_km.toFixed(0)} km${esNumero(a.marcacion) ? ` al ${grados(a.marcacion)}` : ''}` : '');
+const ICAO = /^[0-9A-F]{6}$/;
+
+const filtroAviones = { solo: '', orden: 'ultima', dir: 'desc' };
+
+function vistaAviones() {
+  const f = filtroAviones;
+  let lista = null;
+  const cuerpo = el('div');
+  const botones = el('div', { clase: 'controles' });
+  const cargar = async (mas) => {
+    const mio = turno;
+    try {
+      const r = await pedir(`/api/aviones${consulta({ solo: f.solo, orden: f.orden, dir: f.dir, desde: mas ? lista.filas.length : 0 })}`);
+      if (mio !== turno) return;
+      if (mas) r.filas = lista.filas.concat(r.filas);
+      lista = r;
+      botones.replaceChildren(...[['', `TODOS (${miles(r.todos)})`], ['indicativo', `CON INDICATIVO (${miles(r.con_indicativo)})`], ['posicion', `CON POSICIÓN (${miles(r.con_posicion)})`]]
+        .map(([valor, texto]) => el('button', { type: 'button', clase: valor === f.solo ? 'activa' : '', texto, alClic: () => { f.solo = valor; cargar(false); } })));
+      cuerpo.replaceChildren(
+        tabla([
+          { t: 'ICAO', v: (a) => a.icao, clase: 'fijo suave', orden: 'icao' },
+          { t: 'INDICATIVO', v: (a) => a.indicativo, clase: 'fuerte', orden: 'indicativo' },
+          { t: 'PAÍS', v: (a) => a.pais || 'sin dato', clase: 'ambar', orden: 'pais' },
+          { t: 'ALTITUD ft', v: (a) => pies(a.altitud_ft), clase: 'num', orden: 'altitud' },
+          { t: 'VEL kt', v: (a) => (esNumero(a.velocidad_kt) ? a.velocidad_kt.toFixed(0) : ''), clase: 'num', sec: true, orden: 'velocidad' },
+          { t: 'RUMBO', v: (a) => grados(a.rumbo), clase: 'num', sec: true },
+          { t: 'CÓDIGO', v: (a) => a.codigo, clase: 'fijo', sec: true },
+          { t: 'POSICIÓN', v: donde, clase: 'fijo suave', sec: true },
+          { t: 'DESDE EL DECK', v: lejos, clase: 'fijo', sec: true, orden: 'distancia' },
+          { t: 'TRAMAS', v: (a) => miles(a.veces_visto), clase: 'num', sec: true, orden: 'veces' },
+          { t: 'ÚLTIMA', v: (a) => hace(a.ultima_vez), clase: 'fijo', orden: 'ultima' },
+        ], r.filas, {
+          vacio: r.todos ? 'ningún avión coincide con el filtro' : 'todavía no se ha oído ningún avión (el turno adsb corre cada tantas vueltas; para quedarse en 1090 MHz: dogma --adsb)',
+          alClic: (a) => { if (ICAO.test(a.icao)) location.hash = `#avion/${a.icao}`; },
+          orden: { clave: f.orden, dir: f.dir, alOrdenar: (clave) => { f.dir = f.orden === clave && f.dir === 'desc' ? 'asc' : 'desc'; f.orden = clave; cargar(false); } },
+        }),
+        botonMas(r, () => cargar(true)) || '');
+    } catch (e) {
+      if (mio === turno) cuerpo.replaceChildren(aviso(e.message, true));
+    }
+  };
+  cargar(false);
+  // Lo que el escáner dice ahora mismo (viene en /api/estado).
+  const v = ultimo && ultimo.escaner && ultimo.escaner.aviones;
+  const vivo = [];
+  if (v && v.activo) {
+    vivo.push(datos([
+      ['Modo', v.modo === 'continuo' ? 'escucha continua' : `${num(v.segundos)} s cada ${v.cada_vueltas} vueltas`, 'texto'],
+      ['Decodificador', v.decodificador, 'texto'],
+      ['Ahora', v.escuchando ? 'ESCUCHANDO 1090 MHz' : 'en otra banda', v.escuchando ? 'ambar' : 'tenue'],
+      ['Última escucha', hace(v.ultima_escucha), 'texto'],
+      ['Aviones en la sesión', miles(v.en_sesion)],
+      ['Tramas válidas', `${miles(v.tramas.validas)} de ${miles(v.tramas.recibidas)}`, 'texto'],
+      ['Con CRC malo', miles(v.tramas.crc_malo)],
+      ['Posiciones aceptadas', miles(v.posiciones.aceptadas)],
+      ['Saltos descartados', miles(v.posiciones.saltos_descartados + v.posiciones.fuera_de_alcance)],
+    ]));
+    if (v.modo !== 'continuo') vivo.push(el('p', { clase: 'nota', texto: 'Un solo receptor no vigila dos cosas: en la rotación normal solo se escucha 1090 MHz unos segundos cada tantas vueltas. Para quedarse solo en los aviones: dogma --adsb (deja de barrer).' }));
+  } else {
+    vivo.push(el('p', { clase: 'tenue', texto: v ? 'No hay un turno adsb activo en bandas.toml: se muestra solo lo registrado.' : 'El escáner no está corriendo: se muestra solo lo registrado.' }));
+  }
+  return [
+    panel('H-01', 'ESCUCHA EN 1090 MHz / 受信', vivo),
+    panel('H-02', 'AVIONES OÍDOS / 航空機', botones, cuerpo,
+      el('p', { clase: 'nota', texto: 'Es lo que cada avión difunde por ADS-B para que cualquiera lo reciba. El indicativo lo escribe quien vuela: es un dato, no una instrucción. El país sale del bloque de su dirección ICAO (tabla de la OACI); «sin dato» es que ese bloque no está en la tabla, no se adivina. Aquí no se consulta internet ni se cruza con matrículas.' })),
+  ];
+}
+
+/** La traza de un avión, sin mapa: el norte arriba y una malla de grados. */
+function trazaAvion(puntos) {
+  const p = puntos.filter((x) => esNumero(x.lat) && esNumero(x.lon));
+  if (!p.length) return el('p', { clase: 'vacio', texto: 'sin posiciones guardadas: hace falta oír una pareja de tramas del mismo avión con menos de 10 s entre ellas' });
+  const [W, H, M] = [640, 480, 34];
+  let [s, n] = [Math.min(...p.map((x) => x.lat)), Math.max(...p.map((x) => x.lat))];
+  let [o, e] = [Math.min(...p.map((x) => x.lon)), Math.max(...p.map((x) => x.lon))];
+  const latMedia = (s + n) / 2;
+  // Un grado de longitud mide menos que uno de latitud: se corrige para que el dibujo no se estire.
+  const k = Math.max(0.05, Math.cos((latMedia * Math.PI) / 180));
+  // Al menos ~11 km de lado, para que un solo punto no quede en un recuadro de tamaño cero.
+  const lado = Math.max(n - s, (e - o) * k, 0.1) * 1.15;
+  const [cLat, cLon] = [latMedia, (o + e) / 2];
+  const escala = Math.min(W - 2 * M, H - 2 * M) / lado; // píxeles por grado de latitud
+  const x = (lon) => W / 2 + (lon - cLon) * k * escala;
+  const y = (lat) => H / 2 - (lat - cLat) * escala;
+  const g = svg('svg', { class: 'traza', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Traza de ${p.length} posiciones, norte arriba` });
+  // Malla: cada 0.1°, 0.5° o 1° según lo que abarque.
+  const paso = lado > 4 ? 1 : lado > 1 ? 0.5 : 0.1;
+  const [latA, latB] = [cLat - (H / 2 - M) / escala, cLat + (H / 2 - M) / escala];
+  const [lonA, lonB] = [cLon - (W / 2 - M) / (k * escala), cLon + (W / 2 - M) / (k * escala)];
+  for (let v = Math.ceil(latA / paso) * paso; v <= latB; v += paso) {
+    g.append(svg('line', { class: 'malla', x1: M, x2: W - M, y1: y(v).toFixed(1), y2: y(v).toFixed(1) }));
+    g.append(svg('text', { x: 2, y: (y(v) + 4).toFixed(1) }, `${v.toFixed(1)}°`));
+  }
+  for (let v = Math.ceil(lonA / paso) * paso; v <= lonB; v += paso) {
+    g.append(svg('line', { class: 'malla', y1: M, y2: H - M, x1: x(v).toFixed(1), x2: x(v).toFixed(1) }));
+    g.append(svg('text', { x: x(v).toFixed(1), y: H - M + 14, 'text-anchor': 'middle' }, `${v.toFixed(1)}°`));
+  }
+  if (p.length > 1) g.append(svg('polyline', { class: 'camino', points: p.map((q) => `${x(q.lon).toFixed(1)},${y(q.lat).toFixed(1)}`).join(' ') }));
+  for (const q of p) g.append(svg('circle', { class: 'paso', cx: x(q.lon).toFixed(1), cy: y(q.lat).toFixed(1), r: p.length > 150 ? 1.5 : 2.5 }));
+  const fin = p[p.length - 1];
+  g.append(svg('circle', { class: 'ultimo', cx: x(fin.lon).toFixed(1), cy: y(fin.lat).toFixed(1), r: 7 }));
+  g.append(svg('text', { class: 'fin', x: (x(fin.lon) + 11).toFixed(1), y: (y(fin.lat) + 4).toFixed(1) }, hora(new Date(fin.ts * 1000))));
+  g.append(svg('text', { x: W - M, y: 14, 'text-anchor': 'end' }, 'N ↑'));
+  // Escala: un grado de latitud son 111.2 km.
+  const km = [1, 2, 5, 10, 20, 50, 100, 200].reverse().find((c) => (c / 111.2) * escala <= 160) || 1;
+  const largo = (km / 111.2) * escala;
+  g.append(svg('line', { class: 'escala', x1: M, x2: (M + largo).toFixed(1), y1: 16, y2: 16 }));
+  g.append(svg('text', { x: (M + largo + 6).toFixed(1), y: 20 }, `${km} km`));
+  return g;
+}
+
+async function vistaAvion(icao) {
+  const d = await pedir(`/api/avion/${icao}`);
+  const a = d.avion;
+  $('titulo').textContent = a.indicativo || a.icao;
+  const piezas = [el('a', { clase: 'boton volver', href: '#aviones', texto: '← AVIONES' })];
+  piezas.push(panel('H-03', 'AVIÓN / 航空機', datos([
+    ['Dirección ICAO', a.icao],
+    ['Indicativo', a.indicativo || 'no lo ha difundido', a.indicativo ? 'ambar' : 'tenue'],
+    ['País de registro', a.pais || 'sin dato', a.pais ? '' : 'tenue'],
+    ['Categoría', a.categoria ? `${a.categoria} · ${a.categoria_nombre}` : 'no la declara', a.categoria ? 'texto' : 'tenue'],
+    ['Altitud', esNumero(a.altitud_ft) ? `${pies(a.altitud_ft)} ft` : 'sin dato', esNumero(a.altitud_ft) ? '' : 'tenue'],
+    ['Altitud mín. y máx.', esNumero(a.altitud_min_ft) ? `${pies(a.altitud_min_ft)} a ${pies(a.altitud_max_ft)} ft` : 'sin dato', esNumero(a.altitud_min_ft) ? 'texto' : 'tenue'],
+    ['Velocidad', esNumero(a.velocidad_kt) ? `${a.velocidad_kt.toFixed(0)} kt` : 'sin dato', esNumero(a.velocidad_kt) ? '' : 'tenue'],
+    ['Rumbo', grados(a.rumbo) || 'sin dato', esNumero(a.rumbo) ? '' : 'tenue'],
+    ['Ascenso o descenso', esNumero(a.vertical_fpm) ? `${a.vertical_fpm > 0 ? '+' : ''}${miles(a.vertical_fpm)} ft/min` : 'sin dato', esNumero(a.vertical_fpm) ? 'texto' : 'tenue'],
+    ['Código de transpondedor', a.codigo || 'sin dato', a.codigo ? '' : 'tenue'],
+    ['Última posición', donde(a) ? `${donde(a)} (${hace(a.ts_posicion)})` : 'ninguna confirmada', donde(a) ? 'texto' : 'tenue'],
+    ['Desde el deck', lejos(a) || 'sin dato (no había GPS)', lejos(a) ? 'texto' : 'tenue'],
+    esNumero(a.distancia_max_km) && ['Lo más lejos que se le oyó', `${a.distancia_max_km.toFixed(0)} km`, 'texto'],
+    ['Tramas válidas', miles(a.veces_visto)],
+    ['Posiciones', miles(a.posiciones)],
+    ['Primera vez', fecha(a.primera_vez), 'texto'],
+    ['Última vez', `${fecha(a.ultima_vez)} (${hace(a.ultima_vez)})`, 'texto'],
+  ])));
+  piezas.push(panel('H-04', 'TRAZA / 航跡', trazaAvion(d.puntos),
+    el('p', { clase: 'nota', texto: `${miles(d.puntos_total)} puntos guardados${d.puntos_total > d.puntos.length ? `; se dibujan los ${d.puntos.length} más recientes` : ''}. Un punto cada 10 s mientras se le oye; el círculo ámbar es el último. Sin mapa: solo la malla de grados, con el norte arriba.` })));
+  if (d.puntos.length) {
+    piezas.push(panel('H-05', 'PUNTOS / 位置', tabla([
+      { t: 'CUÁNDO', v: (q) => fecha(q.ts), clase: 'fijo' },
+      { t: 'POSICIÓN', v: donde, clase: 'fijo suave' },
+      { t: 'ALTITUD ft', v: (q) => pies(q.altitud_ft), clase: 'num' },
+      { t: 'VEL kt', v: (q) => (esNumero(q.velocidad_kt) ? q.velocidad_kt.toFixed(0) : ''), clase: 'num', sec: true },
+      { t: 'RUMBO', v: (q) => grados(q.rumbo), clase: 'num', sec: true },
+    ], d.puntos.slice(-60).reverse())));
+  }
+  return piezas;
+}
+
 function vistaAyuda() {
   const p = (texto) => el('p', { texto });
   return panel('F-01', 'CÓMO FUNCIONA ESTA PÁGINA / 案内', el('div', { clase: 'prosa' },
@@ -610,6 +863,8 @@ function vistaAyuda() {
     el('p', null, 'Desde otro equipo se entra una vez con ', el('code', { texto: 'http://<ip del deck>:8737/?f=<ficha>' }), '. El navegador la guarda en una galleta y la dirección queda limpia. La ficha se consulta en el deck con ', el('code', { texto: 'dogma-web --ficha' }), ' y se cambia con ', el('code', { texto: 'dogma-web --renovar-ficha' }), ' (luego hay que reiniciar el servicio).'),
     el('h2', { texto: 'Las grabaciones' }),
     p('Cada grabación es un segmento corto de IQ en SigMF. «Oír» lo demodula en ese momento según el plan (FM angosta, FM ancha o AM); si el plan es digital no hay sonido, pero se puede forzar un modo. «IQ» y «META» bajan los archivos tal cual, para abrirlos con otras herramientas.'),
+    el('h2', { texto: 'Los aviones' }),
+    p('«Aviones» muestra lo que cada avión difunde por ADS-B en 1090 MHz: indicativo, posición, altitud, velocidad, rumbo y código de transpondedor. Una posición solo se da por buena con dos tramas del mismo avión que cuadran entre sí y que otra pareja confirma; lo que da un salto imposible se descarta. La traza se dibuja sin mapa. Los barcos usan otro sistema (AIS) y aquí no se escuchan.'),
     el('h2', { texto: 'Lo que viene del aire' }),
     p('Los nombres de redes, de aparatos y el texto de las estaciones los escribió quien transmite. Aquí se muestran siempre como texto, nunca se interpretan.'),
     el('h2', { texto: 'Si algo no se ve' }),
@@ -626,12 +881,14 @@ function navegar() {
   $('titulo').textContent = titulo;
   $('kanji').textContent = kanji;
   document.title = `${titulo} · CENTRAL DOGMA`;
-  for (const a of $('menu').querySelectorAll('a')) a.className = a.dataset.vista === (vista === 'contacto' ? 'contactos' : vista) ? 'activa' : '';
+  for (const a of $('menu').querySelectorAll('a')) a.className = a.dataset.vista === ({ contacto: 'contactos', avion: 'aviones' }[vista] || vista) ? 'activa' : '';
   window.scrollTo(0, 0);
   if (vista === 'estado') return pintarEstado();
   $('vista').replaceChildren(el('p', { clase: 'tenue', texto: 'cargando…' }));
   if (vista === 'contacto') return mostrar(() => (/^\d+$/.test(argumento || '') ? vistaContacto(argumento) : Promise.reject(new Error('ese contacto no existe'))));
-  mostrar(async () => ({ contactos: vistaContactos, grabaciones: vistaGrabaciones, anomalias: vistaAnomalias, emisores: vistaEmisores, ayuda: vistaAyuda })[vista]());
+  // La dirección va a parar a una ruta: solo si son seis dígitos hex.
+  if (vista === 'avion') return mostrar(() => (ICAO.test(argumento || '') ? vistaAvion(argumento) : Promise.reject(new Error('ese avión no existe'))));
+  mostrar(async () => ({ contactos: vistaContactos, grabaciones: vistaGrabaciones, anomalias: vistaAnomalias, emisores: vistaEmisores, alertas: vistaAlertas, aviones: vistaAviones, ayuda: vistaAyuda })[vista]());
 }
 
 window.addEventListener('hashchange', navegar);

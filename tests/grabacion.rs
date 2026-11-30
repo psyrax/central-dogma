@@ -240,7 +240,7 @@ impl Banco {
                 (c, clase)
             })
             .collect();
-        let ctx = Contexto { cfg: &self.cfg, atribuciones: &self.atr, capturas: &self.dir, equipo: "prueba" };
+        let ctx = Contexto { cfg: &self.cfg, atribuciones: &self.atr, capturas: &self.dir, equipo: "prueba", ganancia_db: None };
         let mut otra = captura;
         let grabadora: Option<&mut dyn FuenteIq> = match otra.as_mut() {
             Some(o) => Some(o),
@@ -359,7 +359,7 @@ fn cuando_no_se_debe_o_no_se_puede_grabar() {
     let g = geometria(&b.plan, TASA);
     let espectro = barrer(&mut f, &b.plan, &b.cfg.deteccion, b.cfg.bloques(g.n)).unwrap();
     let contactos: Vec<_> = detectar(&espectro, &b.cfg.deteccion).into_iter().map(|c| (c, "AM")).collect();
-    let ctx = Contexto { cfg: &b.cfg, atribuciones: &b.atr, capturas: &b.dir, equipo: "prueba" };
+    let ctx = Contexto { cfg: &b.cfg, atribuciones: &b.atr, capturas: &b.dir, equipo: "prueba", ganancia_db: None };
     let i = tras_barrido(&b.reg, None, &b.plan, &g, &espectro, &contactos, &ctx, None, &mut 3, 1, &b.parar).unwrap();
     assert_eq!((i.resumen.nuevos, i.grabadas), (1, 0));
 }

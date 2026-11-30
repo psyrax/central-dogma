@@ -20,6 +20,8 @@ pub struct Contexto<'a> {
     pub capturas: &'a Path,
     /// Nombre del receptor, para los metadatos.
     pub equipo: &'a str,
+    /// Ganancia con la que se barrió el plan, si se conoce: las potencias se guardan referidas a ella.
+    pub ganancia_db: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -55,7 +57,7 @@ pub fn tras_barrido(
     parar: &AtomicBool,
 ) -> Result<Informe> {
     let reg = || registro.lock().unwrap_or_else(|e| e.into_inner());
-    let (resumen, altas, vuelta) = reg().guardar_detallado(&plan.nombre, plan.paso_hz(), ts, contactos, posicion)?;
+    let (resumen, altas, vuelta) = reg().guardar_con_ganancia(&plan.nombre, plan.paso_hz(), ts, contactos, posicion, ctx.ganancia_db)?;
     let mut informe = Informe { novedades: resumen.nuevos > 0, resumen, avisos: vec![], grabadas: 0, anomalias: 0 };
     let an = &ctx.cfg.anomalias;
     let anomalia = |informe: &mut Informe, tipo: &str, hz: f64, detalle: String| -> Result<()> {

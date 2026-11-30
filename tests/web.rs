@@ -91,6 +91,7 @@ fn opciones(dir: &Path, base: &Path, capturas: &Path, ficha: Option<&str>) -> Op
         base: base.to_path_buf(),
         capturas: capturas.to_path_buf(),
         escuchas: dir.join("escucha"),
+        deck: dir.join("deck"),
         escucha: "127.0.0.1:0".parse().unwrap(),
         ficha: ficha.map(String::from),
         abierta: false,
@@ -812,10 +813,10 @@ fn la_pagina_trae_la_vista_de_aviones_y_la_pinta_sin_html() {
     let (s, ..) = servidor("aviones-pagina", None);
     let a = s.direccion();
     let html = get(a, "/").texto();
-    assert!(html.contains("data-vista=\"aviones\">07 AVIONES") && html.contains("data-vista=\"ayuda\">08 AYUDA"), "la ayuda queda al final");
+    assert!(html.contains("data-vista=\"aviones\">07 AVIONES") && html.contains("data-vista=\"ayuda\">09 AYUDA"), "la ayuda queda al final");
     let js = get(a, "/app.js").texto();
     assert!(js.contains("/api/aviones") && js.contains("vistaAviones") && js.contains("/api/avion/${icao}") && js.contains("trazaAvion"));
-    assert!(js.contains("ayuda: ['08', 'AYUDA'"));
+    assert!(js.contains("ayuda: ['09', 'AYUDA'"));
     // La dirección solo se usa en una ruta si son seis dígitos hex.
     assert!(js.contains("const ICAO = /^[0-9A-F]{6}$/;") && js.contains("ICAO.test(argumento || '')"));
     for prohibido in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] {
@@ -1249,7 +1250,9 @@ fn la_pagina_trae_los_enlaces_de_rastreo_y_explica_lo_que_sale_a_internet() {
     assert!(js.contains("const INDICATIVO_LIMPIO = /^[A-Z0-9]{2,8}$/;") && js.contains("ICAO.test(a.icao || '') ? a.icao.toLowerCase() : null"));
     assert!(js.contains("target: '_blank', rel: 'noopener noreferrer'"));
     assert_eq!(js.matches("href: e.url(valor)").count(), 1);
-    assert_eq!(js.matches("href:").count(), 8, "si agregas un href, revisa de dónde sale su valor: hacia fuera solo van los de ENLACES y la atribución del mapa");
+    assert_eq!(js.matches("href:").count(), 9, "si agregas un href, revisa de dónde sale su valor: hacia fuera solo van los de ENLACES y la atribución del mapa");
+    // El noveno es del propio deck: el informe de una exploración, con el <id> validado.
+    assert_eq!(js.matches("href: `/exploracion/${elegida}/informe.md`").count(), 1);
     assert!(js.contains("/api/avion/${icao}/ficha") && js.contains("dogma-web --datos-de-vuelos") && js.contains("ve la dirección IP pública"));
     for prohibido in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] {
         assert!(!js.contains(prohibido), "app.js no debe usar {prohibido}");
@@ -1934,4 +1937,116 @@ fn para_capturas() {
     let s = web::servir(op).unwrap();
     println!("CAPTURAS http://{}/", s.direccion());
     std::thread::sleep(Duration::from_secs(segundos));
+}
+
+// ------------------------------------------------------------------- exploraciones
+
+/// Una exploración en la carpeta del deck: su marcha, el flujo de Claude y (si se pide) su informe.
+fn con_exploracion(dir: &Path, id: &str, flujo: &str, con_informe: bool) {
+    let estado = dir.join("deck/informes/.exploraciones");
+    std::fs::create_dir_all(&estado).unwrap();
+    let ahora = dogma::registro::ahora();
+    let marcha = dogma::explorar::Marcha { id: id.into(), tema: "banda aérea <b>de ejemplo</b>".into(), inicio: ahora - 60, fin: ahora + 1140, minutos: 20.0, max_turnos: 150 };
+    marcha.guardar(&dir.join("deck")).unwrap();
+    std::fs::write(estado.join(format!("{id}.claude.jsonl")), flujo).unwrap();
+    if con_informe {
+        std::fs::write(dir.join(format!("deck/informes/2026-11-30-1220-{id}.md")), format!("# Exploración: ejemplo\n\n- exploracion: {id}\n- estado: completo\n\n## Resumen\nTodo bien.\n")).unwrap();
+    }
+}
+
+#[test]
+fn la_exploracion_trae_sus_pasos_completos_y_el_id_se_valida_contra_la_carpeta() {
+    let (dir, base, capturas) = base_de_ejemplo("exploracion");
+    let id = "20261130-120000";
+    // Una respuesta larga, con varios renglones, texto «del aire» con etiquetas y un escape de terminal.
+    let respuesta: String = (1..=40).map(|i| format!("renglón {i} de la respuesta: RDS «<script>alert(1)</script>» \u{1b}[2J")).collect::<Vec<_>>().join("\n");
+    let flujo = [
+        serde_json::json!({"type":"system","subtype":"init"}),
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"x"}]}}),
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"Escucho la 98.5 para leer su RDS."},{"type":"tool_use","name":"Bash","input":{"command":"deck escuchar 98.5 --ancha"}}]}}),
+        serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text": respuesta}]}]}}),
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/etc/passwd"}}]}}),
+        serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content": format!("deck guardia: NEGADO. Mira {}/deck/informes", std::env::var("HOME").unwrap())}]}}),
+        serde_json::json!({"type":"result","subtype":"success","num_turns":3,"is_error":false}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    con_exploracion(&dir, id, &flujo, true);
+    con_exploracion(&dir, "20261129-080000", "", false);
+    // Un flujo que es un enlace hacia afuera no cuenta, aunque su nombre sea válido.
+    std::os::unix::fs::symlink("/etc/hosts", dir.join("deck/informes/.exploraciones/20261130-130000.claude.jsonl")).unwrap();
+    let s = web::servir(opciones(&dir, &base, &capturas, None)).unwrap();
+    let a = s.direccion();
+
+    let l = get(a, "/api/exploraciones").json();
+    let ids: Vec<&str> = l["filas"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [id, "20261129-080000"], "la más reciente primero, sin el enlace");
+    assert_eq!((l["filas"][0]["informe"].as_bool(), l["filas"][0]["en_curso"].as_bool()), (Some(true), Some(false)));
+    assert_eq!((l["filas"][1]["informe"].as_bool(), l["filas"][1]["en_curso"].as_bool()), (Some(false), Some(true)));
+
+    let r = get(a, &format!("/api/exploracion/{id}"));
+    assert_eq!(r.codigo, 200);
+    let cuerpo = r.texto();
+    assert!(!cuerpo.contains(dir.to_str().unwrap()) && !cuerpo.contains(".claude.jsonl"), "nada de rutas del disco: {cuerpo}");
+    assert!(!cuerpo.contains('<'), "las etiquetas viajan escapadas");
+    let d = r.json();
+    let pasos = d["pasos"].as_array().unwrap();
+    let tipos: Vec<&str> = pasos.iter().map(|p| p["tipo"].as_str().unwrap()).collect();
+    assert_eq!(tipos, ["agente", "orden", "respuesta", "orden", "respuesta", "cierre"], "{d}");
+    assert_eq!(pasos[1]["texto"], "deck escuchar 98.5 --ancha");
+    let completa = pasos[2]["texto"].as_str().unwrap();
+    assert_eq!(completa.lines().count(), 40, "la respuesta llega completa, no el resumen del muro");
+    assert!(completa.contains("<script>") && !completa.contains('\u{1b}'), "texto tal cual, sin caracteres de control");
+    assert_eq!((pasos[4]["error"].as_bool(), pasos[5]["turnos"].as_u64()), (Some(true), Some(3)));
+    assert_eq!(pasos[4]["texto"], "deck guardia: NEGADO. Mira ~/deck/informes", "la casa de la cuenta sale como ~");
+    assert!(d["advertencia"].as_str().unwrap().contains("dato"));
+
+    let informe = get(a, &format!("/exploracion/{id}/informe.md"));
+    assert_eq!((informe.codigo, informe.cabecera("content-type").as_deref()), (200, Some("text/plain; charset=utf-8")));
+    assert!(informe.texto().contains("- exploracion: 20261130-120000"));
+    assert_eq!(get(a, "/exploracion/20261129-080000/informe.md").codigo, 404, "sin informe todavía");
+
+    // Un <id> inventado, con puntos, con barras o con el nombre del archivo: 404.
+    for malo in ["20261130-999999", "..", "..%2F..%2Fetc%2Fpasswd", "%2E%2E", "20261130-120000.claude.jsonl", "20261130-130000", "x", "-"] {
+        assert_eq!(get(a, &format!("/api/exploracion/{malo}")).codigo, 404, "{malo}");
+        assert_eq!(get(a, &format!("/exploracion/{malo}/informe.md")).codigo, 404, "{malo}");
+    }
+    assert_eq!(get(a, "/api/exploracion/../../etc/passwd").codigo, 404);
+    // Un byte nulo ni siquiera llega a la ruta: la petición se rechaza antes.
+    assert_eq!(get(a, "/api/exploracion/20261130-120000%00").codigo, 400);
+    // Y la página trae la vista, pintada sin HTML.
+    assert!(get(a, "/").texto().contains("data-vista=\"exploracion\""));
+    let js = get(a, "/app.js").texto();
+    assert!(js.contains("function vistaExploracion") && js.contains("ID_EXPLORACION"));
+}
+
+#[test]
+fn sin_carpeta_del_deck_no_hay_exploraciones_y_no_se_cae() {
+    let (s, ..) = servidor("sin-deck", None);
+    let a = s.direccion();
+    assert_eq!(get(a, "/api/exploraciones").json()["filas"].as_array().unwrap().len(), 0);
+    assert_eq!(get(a, "/api/exploracion/20261130-120000").codigo, 404);
+}
+
+#[test]
+fn el_estado_trae_la_bitacora_en_vivo_de_dogma() {
+    let (dir, base, capturas) = base_de_ejemplo("bitacora-vivo");
+    let mut op = opciones(&dir, &base, &capturas, None);
+    op.socket = dir.join("dogma.sock");
+    let escucha = std::os::unix::net::UnixListener::bind(&op.socket).unwrap();
+    let hilo = std::thread::spawn(move || {
+        let (c, _) = escucha.accept().unwrap();
+        let mut linea = String::new();
+        BufReader::new(&c).read_line(&mut linea).unwrap();
+        writeln!(&c, r#"{{"ok":true,"fase":"barriendo","bitacora":[{{"ts":1,"tipo":"orden","texto":"deck reloj"}},{{"ts":2,"tipo":"respuesta","texto":"<b>quedan</b> 19 min"}}]}}"#).unwrap();
+    });
+    let s = web::servir(op).unwrap();
+    let r = get(s.direccion(), "/api/estado");
+    assert!(!r.texto().contains("<b>"));
+    let e = r.json();
+    assert_eq!(e["escaner"]["bitacora"][0]["texto"], "deck reloj");
+    assert_eq!(e["escaner"]["bitacora"][1]["texto"], "<b>quedan</b> 19 min");
+    hilo.join().unwrap();
 }

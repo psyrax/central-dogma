@@ -188,7 +188,17 @@ fn correr() -> Result<()> {
     let carpeta = carpeta_efectiva(args.carpeta, std::env::var_os("DECK_EXPLORACION").is_some())?;
     match args.orden {
         Orden::Muro { orden } => {
-            let respuesta = dogma::control::pedir(&dogma::control::ruta(), &orden.join(" "))?;
+            let mut respuesta = dogma::control::pedir(&dogma::control::ruta(), &orden.join(" "))?;
+            // La bitácora en vivo es el eco de lo que el propio agente hizo: en su `muro estado`
+            // solo le gastaría turnos. La ven el muro, la web y `dogma --ctl estado`.
+            if orden.len() == 1 && orden[0] == "estado" {
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&respuesta) {
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("bitacora");
+                    }
+                    respuesta = v.to_string();
+                }
+            }
             println!("{respuesta}");
             let bien = serde_json::from_str::<serde_json::Value>(&respuesta).ok().and_then(|v| v.get("ok").and_then(|o| o.as_bool())).unwrap_or(false);
             if !bien {

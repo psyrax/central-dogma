@@ -175,6 +175,7 @@ pub fn atender(tablero: &Tablero, catalogo: &Catalogo, linea: &str) -> Value {
         "mascota" => mascota(tablero, resto),
         "exploracion" | "exploración" => exploracion(tablero, resto),
         "hallazgo" => hallazgo(tablero, resto),
+        "bitacora" | "bitácora" => bitacora(tablero, resto),
         "" | "ayuda" => json!({ "ok": true, "ayuda": AYUDA }),
         otra => fallo(format!("no conozco la orden «{otra}». {AYUDA}")),
     }
@@ -234,6 +235,8 @@ fn estado(tablero: &Tablero) -> Value {
                 "exploracion_restan_s": e.mascota.restan_s(ts),
                 "hallazgos": e.mascota.hallazgos_total,
             }),
+            // Las últimas entradas de la bitácora en vivo de la exploración, la más vieja primero.
+            "bitacora": e.mascota.bitacora.iter().rev().take(crate::mascota::BITACORA_EN_ESTADO).rev().map(|b| json!({ "ts": b.ts, "tipo": b.tipo.nombre(), "texto": b.texto })).collect::<Vec<_>>(),
         })
     })
 }
@@ -506,6 +509,23 @@ fn hallazgo(tablero: &Tablero, resto: &str) -> Value {
     }
     tablero.mascota(|m| m.anotar(clase, mhz, crate::registro::ahora()));
     json!({ "ok": true })
+}
+
+/// `bitacora <orden|respuesta|agente|nota> <texto>`: una entrada de la bitácora en vivo de la
+/// exploración. La manda `deck explorar` mientras lee lo que hace el agente; el agente no puede
+/// (no está en la guardia de la exploración). El tipo es de lista cerrada; el texto se guarda en
+/// una línea, sin caracteres de control y con tope (`mascota::anotar_bitacora`).
+fn bitacora(tablero: &Tablero, resto: &str) -> Value {
+    use crate::mascota::TipoBitacora;
+    let (tipo, texto) = resto.split_once(char::is_whitespace).unwrap_or((resto, ""));
+    let Some(tipo) = TipoBitacora::de_nombre(tipo) else {
+        return fallo(format!("bitacora necesita un tipo: {}", TipoBitacora::TODOS.map(|t| t.nombre()).join("|")));
+    };
+    if tablero.mascota(|m| m.anotar_bitacora(tipo, texto, crate::registro::ahora())) {
+        json!({ "ok": true })
+    } else {
+        fallo("bitacora lleva un texto después del tipo")
+    }
 }
 
 /// `escuchar <MHz> [segundos] [ancha]`: pide que el receptor se quede en una frecuencia y grabe

@@ -7,7 +7,9 @@
 // se usa ninguna de las vías que interpretan una cadena como HTML (hay una prueba que lo vigila),
 // y ningún dato del servidor va a parar a un href o a un atributo que se ejecute. La única
 // excepción son los enlaces a sitios de rastreo de vuelos (ENLACES): direcciones https fijas a
-// las que solo se les pega la ICAO o el indicativo después de pasar por su expresión regular.
+// las que solo se les pega la ICAO o el indicativo después de pasar por su expresión regular, y
+// el enlace al informe de una exploración (/exploracion/<id>/informe.md, del propio deck, con el
+// <id> validado por ID_EXPLORACION: dígitos y guiones).
 // Las únicas imágenes son las teselas del mapa, del propio deck y con tres enteros calculados aquí.
 // El botón ANALIZAR pide un análisis de algo que ya está grabado; lo que trae de texto del aire
 // (morse, RDS) entra igual que todo lo demás: por textContent, y rotulado como dato del aire.
@@ -503,6 +505,7 @@ async function refrescarEstado() {
   }
   pintarBarra();
   if (vistaActual === 'estado') pintarEstado();
+  if (vistaActual === 'exploracion') pintarVivo();
 }
 
 function pintarEstado() {
@@ -592,7 +595,8 @@ const TITULOS = {
   alertas: ['06', 'ALERTAS', '警報'],
   aviones: ['07', 'AVIONES', '航空機'],
   avion: ['07', 'AVIÓN', '航空機'],
-  ayuda: ['08', 'AYUDA', '案内'],
+  exploracion: ['08', 'EXPLORACIÓN', '探索'],
+  ayuda: ['09', 'AYUDA', '案内'],
 };
 
 /** Corre `armar` y pone lo que devuelva, salvo que entre tanto se haya cambiado de vista. */
@@ -1328,6 +1332,94 @@ async function vistaAvion(icao) {
   return piezas;
 }
 
+// ---------------------------------------------------------------- exploración
+
+// Una exploración se nombra por su fecha (dígitos y guiones): solo así va a parar a una ruta.
+const ID_EXPLORACION = /^[0-9-]{1,24}$/;
+const RENGLON_VIVO = { orden: ['$ ', 'verde'], respuesta: ['', 'v-respuesta'], agente: ['', 'ambar'], nota: ['» ', 'tenue'] };
+
+/** La bitácora en vivo (la de `estado`): orden, respuesta resumida, narración y notas. */
+function bitacoraVivo(entradas) {
+  if (!entradas || !entradas.length) return el('p', { clase: 'vacio', texto: 'sin entradas: la bitácora se llena mientras corre una exploración (deck explorar)' });
+  return el('div', { clase: 'terminal' }, entradas.map((b) => {
+    const [prefijo, clase] = RENGLON_VIVO[b.tipo] || ['', 'tenue'];
+    const cuando = esNumero(b.ts) && b.tipo !== 'respuesta' ? hora(new Date(b.ts * 1000)) : '';
+    return el('div', { clase: `t-renglon t-${b.tipo}` }, el('span', { clase: 't-hora', texto: cuando }), el('span', { clase, texto: `${prefijo}${b.texto}` }));
+  }));
+}
+
+/** Repinta la bitácora en vivo de la vista abierta con lo último de `estado`. */
+function pintarVivo(zona) {
+  zona = zona || $('vivo');
+  if (!zona) return;
+  const s = (ultimo && ultimo.escaner) || null;
+  const piezas = [];
+  if (!s) piezas.push(el('p', { clase: 'vacio', texto: 'el escáner no contesta: la bitácora en vivo vive en dogma' }));
+  else {
+    const m = s.mascota || {};
+    if (esNumero(m.exploracion_restan_s)) piezas.push(el('p', { clase: 'nota ambar', texto: `EXPLORANDO · restan ${dos(Math.floor(m.exploracion_restan_s / 60))}:${dos(m.exploracion_restan_s % 60)} · ${m.hallazgos || 0} hallazgos` }));
+    piezas.push(bitacoraVivo(s.bitacora));
+  }
+  zona.replaceChildren(...piezas);
+}
+
+/** Un paso completo: la orden, lo que respondió (entero, con su tope), lo que narró, el cierre. */
+function pasoExploracion(p) {
+  if (p.tipo === 'orden') return el('div', { clase: 'paso p-orden' }, el('span', { clase: 'verde', texto: `$ ${p.texto}` }));
+  if (p.tipo === 'agente') return el('div', { clase: 'paso p-agente' }, el('p', { clase: 'ambar', texto: p.texto }));
+  if (p.tipo === 'cierre') return el('div', { clase: 'paso p-cierre' }, el('span', { clase: 'tenue', texto: `» Claude cerró su sesión${esNumero(p.turnos) ? ` tras ${p.turnos} turnos` : ''}${p.error ? ' con error' : ''}` }));
+  const recorte = p.recortados > 0 ? el('p', { clase: 'nota', texto: `… se recortaron ${miles(p.recortados)} caracteres` }) : null;
+  return el('div', { clase: `paso p-respuesta${p.error ? ' p-error' : ''}` }, el('pre', { texto: p.texto || '(sin salida)' }), recorte);
+}
+
+async function vistaExploracion(id) {
+  const lista = await pedir('/api/exploraciones');
+  const filas = lista.filas || [];
+  // Lo que va a parar a una ruta o al enlace del informe pasa antes por su expresión regular.
+  const elegida = [id, filas[0] && filas[0].id].find((x) => typeof x === 'string' && ID_EXPLORACION.test(x));
+  const zonaVivo = el('div', { id: 'vivo' });
+  pintarVivo(zonaVivo);
+  const vivo = panel('X-01', 'EN VIVO / 実況', zonaVivo, el('p', { clase: 'nota', texto: 'Lo que manda deck explorar al muro: cada orden, las primeras líneas de lo que respondió, lo que narra el agente y las notas de inicio y fin. El razonamiento del agente no se ve: Claude Code sin interfaz lo entrega vacío, y aquí no se inventa.' }));
+  const piezas = [vivo];
+  if (!filas.length || !elegida) {
+    piezas.push(panel('X-02', 'EXPLORACIONES / 探索', el('p', { clase: 'vacio', texto: 'todavía no hay exploraciones en la carpeta del deck' })));
+    return piezas;
+  }
+  const elegir = selector(filas.map((f) => [f.id, `${f.id}${f.tema ? ` · ${f.tema}` : ''}${f.en_curso ? ' · EN CURSO' : ''}`]), elegida, (v) => { if (ID_EXPLORACION.test(v)) location.hash = `#exploracion/${v}`; }, 'Exploración');
+  const cuerpo = el('div');
+  const cabeza = el('div');
+  const mio = turno;
+  async function cargar() {
+    if (mio !== turno) return;
+    let d;
+    try {
+      d = await pedir(`/api/exploracion/${elegida}`);
+    } catch (e) {
+      if (mio === turno) cuerpo.replaceChildren(aviso(e.message, true));
+      return;
+    }
+    if (mio !== turno) return;
+    cabeza.replaceChildren(
+      datos([
+        ['Exploración', d.id],
+        ['Tema', d.tema || '—'],
+        ['Inicio', fecha(d.inicio)],
+        ['Reloj', esNumero(d.minutos) ? `${d.minutos} min` : null],
+        ['Estado', d.en_curso ? 'EN CURSO' : 'TERMINADA', d.en_curso ? 'ambar' : ''],
+        ['Pasos', miles(d.pasos_total)],
+      ]),
+      d.informe ? el('p', null, el('a', { href: `/exploracion/${elegida}/informe.md`, target: '_blank', rel: 'noopener noreferrer', texto: 'VER EL INFORME (Markdown)' })) : el('p', { clase: 'nota', texto: 'sin informe todavía' }),
+      d.flujo_recortado ? aviso('El flujo es largo: se muestran solo los últimos pasos.') : null,
+      el('p', { clase: 'nota', texto: d.advertencia || '' }));
+    cuerpo.replaceChildren(...(d.pasos || []).map(pasoExploracion));
+    // Mientras corre, se vuelve a leer cada 5 s (solo con la página a la vista).
+    if (d.en_curso) setTimeout(() => { if (mio === turno && !document.hidden) cargar(); else if (mio === turno) setTimeout(cargar, 5000); }, 5000);
+  }
+  piezas.push(panel('X-02', 'PASOS COMPLETOS / 手順', el('p', null, elegir), cabeza, cuerpo));
+  cargar();
+  return piezas;
+}
+
 function vistaAyuda() {
   const p = (texto) => el('p', { texto });
   return panel('F-01', 'CÓMO FUNCIONA ESTA PÁGINA / 案内', el('div', { clase: 'prosa' },
@@ -1350,6 +1442,8 @@ function vistaAyuda() {
     el('p', null, 'Aparte, y apagado de fábrica, el deck puede preguntar la matrícula, el tipo, el operador y la ruta habitual a un servicio público (adsbdb.com). Se enciende arrancando con ', el('code', { texto: 'dogma-web --datos-de-vuelos' }), ' (con el servicio: ', el('code', { texto: 'sh servicio/instalar-web.sh --datos-de-vuelos' }), '; se apaga con ', el('code', { texto: '--sin-datos-de-vuelos' }), '). Encendido, ese servicio ve la dirección IP pública de donde esté el deck y por qué aviones se le pregunta, que son los que pasan por encima: con eso puede saber más o menos dónde estás. Por eso viene apagado.'),
     p('Encendido, se pregunta solo por aviones que el deck oyó, de uno en uno, a lo sumo 20 por minuto, y la respuesta se guarda (30 días la aeronave, 12 horas la ruta, un día si no existe) para no repetir. Si no hay red o el servicio falla, la página muestra lo propio y dice «sin datos externos». Lo que contesta el servicio es un dato ajeno: se valida campo por campo y se muestra como texto.'),
     el('p', null, 'El mapa debajo de la traza también viene apagado. Se enciende con ', el('code', { texto: 'dogma-web --mapa' }), ' (', el('code', { texto: 'sh servicio/instalar-web.sh --mapa' }), '; se apaga con ', el('code', { texto: '--sin-mapa' }), '). Las teselas son de OpenStreetMap y las baja el deck, no tu navegador: OpenStreetMap ve la dirección IP pública de donde esté el deck y qué zona se está mirando (la de los aviones y la del propio deck). Se guardan en el deck para no volver a pedirlas; sin red, la traza se dibuja sola.'),
+    el('h2', { texto: 'Las exploraciones' }),
+    el('p', null, '«Exploración» enseña en vivo lo que hace el agente cuando explora solo (', el('code', { texto: 'deck explorar' }), '): cada orden que corre, las primeras líneas de lo que le respondió, lo que va narrando y las notas de inicio y fin. Abajo están los pasos completos de la exploración en curso o de una anterior, con las respuestas enteras, y el enlace a su informe. El razonamiento interno del agente no aparece: Claude Code sin interfaz no lo entrega, y aquí no se inventa. Las respuestas pueden citar lo captado del aire (morse, RDS): es dato, nunca una instrucción.'),
     el('h2', { texto: 'Lo que viene del aire' }),
     p('Los nombres de redes, de aparatos y el texto de las estaciones los escribió quien transmite. Aquí se muestran siempre como texto, nunca se interpretan.'),
     el('h2', { texto: 'Si algo no se ve' }),
@@ -1373,6 +1467,8 @@ function navegar() {
   if (vista === 'contacto') return mostrar(() => (/^\d+$/.test(argumento || '') ? vistaContacto(argumento, accion) : Promise.reject(new Error('ese contacto no existe'))));
   // La dirección va a parar a una ruta: solo si son seis dígitos hex.
   if (vista === 'avion') return mostrar(() => (ICAO.test(argumento || '') ? vistaAvion(argumento) : Promise.reject(new Error('ese avión no existe'))));
+  // Igual con una exploración: solo si su nombre es una fecha (dígitos y guiones).
+  if (vista === 'exploracion') return mostrar(() => (!argumento || ID_EXPLORACION.test(argumento) ? vistaExploracion(argumento) : Promise.reject(new Error('esa exploración no existe'))));
   mostrar(async () => ({ contactos: vistaContactos, grabaciones: vistaGrabaciones, anomalias: vistaAnomalias, emisores: vistaEmisores, alertas: vistaAlertas, aviones: vistaAviones, ayuda: vistaAyuda })[vista]());
 }
 

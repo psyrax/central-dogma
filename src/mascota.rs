@@ -24,6 +24,62 @@ pub const DORMIDA_S: i64 = 600;
 pub const MAX_HALLAZGOS: usize = 6;
 /// Lo más lejos que puede quedar el fin de una exploración (el tope de `deck explorar` son 120 min).
 const MAX_EXPLORACION_S: i64 = 3 * 3600;
+/// Entradas de la bitácora en vivo que se guardan (las más viejas se van).
+pub const MAX_BITACORA: usize = 200;
+/// Tope de cada entrada de la bitácora, en caracteres.
+pub const LARGO_BITACORA: usize = 400;
+/// Las últimas entradas que viajan en `estado`.
+pub const BITACORA_EN_ESTADO: usize = 30;
+
+/// De qué es una entrada de la bitácora en vivo de la exploración (lista cerrada).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TipoBitacora {
+    /// La orden que corrió el agente (`deck escuchar 119.750 …`).
+    Orden,
+    /// Un renglón del resumen de lo que le respondió.
+    Respuesta,
+    /// Lo que narra el agente.
+    Agente,
+    /// Inicio, fin, corte por reloj o por turnos: lo escribe el guion.
+    Nota,
+}
+
+impl TipoBitacora {
+    pub const TODOS: [TipoBitacora; 4] = [TipoBitacora::Orden, TipoBitacora::Respuesta, TipoBitacora::Agente, TipoBitacora::Nota];
+
+    pub fn nombre(self) -> &'static str {
+        match self {
+            TipoBitacora::Orden => "orden",
+            TipoBitacora::Respuesta => "respuesta",
+            TipoBitacora::Agente => "agente",
+            TipoBitacora::Nota => "nota",
+        }
+    }
+
+    pub fn de_nombre(nombre: &str) -> Option<TipoBitacora> {
+        Self::TODOS.into_iter().find(|t| t.nombre() == nombre)
+    }
+}
+
+/// Una entrada de la bitácora en vivo: cuándo llegó, de qué es y su texto (una línea, sin
+/// caracteres de control y con tope). El texto puede citar lo que se captó del aire: es dato.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntradaBitacora {
+    pub ts: i64,
+    pub tipo: TipoBitacora,
+    pub texto: String,
+}
+
+/// Deja un texto en una sola línea: los caracteres de control (saltos incluidos) se vuelven
+/// espacio, se quitan los espacios de las orillas y se corta en `tope` caracteres (con «…»).
+pub fn una_linea(texto: &str, tope: usize) -> String {
+    let limpio: String = texto.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let limpio = limpio.trim();
+    if limpio.chars().count() <= tope {
+        return limpio.to_string();
+    }
+    limpio.chars().take(tope.saturating_sub(1)).chain(std::iter::once('…')).collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesto {
@@ -133,6 +189,9 @@ pub struct EstadoMascota {
     pub hallazgos: VecDeque<HallazgoVisto>,
     /// Cuántos van en esta exploración (la lista solo guarda los últimos).
     pub hallazgos_total: u32,
+    /// La bitácora en vivo de la exploración (órdenes, respuestas, narración y notas), la más
+    /// vieja primero. La manda `deck explorar`, no el agente; se vacía al empezar otra.
+    pub bitacora: VecDeque<EntradaBitacora>,
 }
 
 impl EstadoMascota {
@@ -150,6 +209,7 @@ impl EstadoMascota {
         if self.fin_exploracion != Some(fin) {
             self.hallazgos.clear();
             self.hallazgos_total = 0;
+            self.bitacora.clear();
         }
         self.fin_exploracion = Some(fin);
         true
@@ -165,6 +225,20 @@ impl EstadoMascota {
         }
         self.hallazgos.push_back(HallazgoVisto { ts, clase, mhz });
         self.hallazgos_total = self.hallazgos_total.saturating_add(1);
+    }
+
+    /// Suma una entrada a la bitácora en vivo. Devuelve `false` (y no guarda nada) si el texto
+    /// queda vacío después de limpiarlo.
+    pub fn anotar_bitacora(&mut self, tipo: TipoBitacora, texto: &str, ts: i64) -> bool {
+        let texto = una_linea(texto, LARGO_BITACORA);
+        if texto.is_empty() {
+            return false;
+        }
+        while self.bitacora.len() >= MAX_BITACORA {
+            self.bitacora.pop_front();
+        }
+        self.bitacora.push_back(EntradaBitacora { ts, tipo, texto });
+        true
     }
 
     /// Segundos que le quedan a la exploración (0 = se le acabó y no ha cerrado).

@@ -27,6 +27,11 @@ struct Args {
     #[arg(long, value_name = "CARPETA")]
     escuchas: Option<PathBuf>,
 
+    /// Carpeta del agente del deck, de donde se leen las exploraciones (sus pasos en
+    /// informes/.exploraciones y sus informes). Sin esto: $DOGMA_DECK o ~/deck.
+    #[arg(long, value_name = "CARPETA")]
+    deck: Option<PathBuf>,
+
     /// Dirección y puerto donde escucha. Para entrar desde otro equipo: 0.0.0.0:8737 (pide ficha).
     #[arg(long, default_value = web::ESCUCHA_DEFECTO, value_name = "IP:PUERTO")]
     escucha: String,
@@ -144,6 +149,7 @@ fn main() -> Result<()> {
         base: args.base.clone(),
         capturas,
         escuchas,
+        deck: args.deck.clone().unwrap_or_else(dogma::explorar::carpeta_deck),
         escucha,
         ficha: ficha.clone(),
         abierta: args.sin_ficha,

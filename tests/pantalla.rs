@@ -599,27 +599,64 @@ fn la_clase_de_pantalla_de_cada_tamano() {
 }
 
 /// Una exploración lanzada por ssh no tiene terminal en el muro: el panel del agente aparece
-/// igual, con Dixie, la tarea y la bitácora de lo que el agente fue diciendo, sin encimarse.
+/// igual, con Dixie, la tarea y la terminal en vivo (órdenes, respuestas, narración y notas que
+/// manda `deck explorar`), llena hasta el tope y sin encimarse ni salirse del panel. Sin terminal
+/// el pie de TAREA no dice cómo pasarle el teclado ni cómo cerrarla.
 #[test]
-fn la_exploracion_sin_terminal_enseña_la_bitacora_del_agente() {
+fn la_exploracion_sin_terminal_enseña_la_bitacora_en_vivo() {
+    use dogma::mascota::{TipoBitacora, LARGO_BITACORA, MAX_BITACORA};
     let mut banco = banco();
     let mut malas = Vec::new();
     let ts = dogma::registro::ahora();
-    let largo = "Revisando ADS-B: AMX509 a 8.2 km al noreste, 7500 ft, en aproximación; voy a escuchar 118.475 MHz para ver si es la torre (solo metadatos) y después la 129.650 que se vio cuatro veces sin estar en el catálogo";
-    let lineas: Vec<(i64, &str)> = (0..12).map(|i| (ts - 600 + i * 50, if i % 3 == 0 { largo } else { "Escuchando banda aérea 118.475 MHz (solo metadatos)" })).collect();
+    // Lo más largo que deja pasar el tablero, sin espacios (una ruta o un volcado), y con espacios.
+    let pegado = "x".repeat(LARGO_BITACORA * 2);
+    let largo = "Revisando ADS-B: AMX509 a 8.2 km al noreste, 7500 ft, en aproximación; voy a escuchar 118.475 MHz para ver si es la torre (solo metadatos) y después la 129.650 que se vio cuatro veces sin estar en el catálogo. ".repeat(3);
+    let mut e = estado_ejemplo(false);
+    e.mascota.explorar(ts + 1200, ts);
+    for i in 0..(MAX_BITACORA + 20) {
+        let (tipo, texto) = match i % 6 {
+            0 => (TipoBitacora::Orden, "deck escuchar 118.475 --segundos 60".to_string()),
+            1 => (TipoBitacora::Respuesta, pegado.clone()),
+            2 => (TipoBitacora::Respuesta, "modulación AM · ancho 8.1 kHz · nivel +18.2 dB sobre el piso".to_string()),
+            3 => (TipoBitacora::Agente, largo.clone()),
+            4 => (TipoBitacora::Nota, "fin: el reloj la cortó a los 1200 s".to_string()),
+            _ => (TipoBitacora::Agente, format!("Escuchando banda aérea 118.475 MHz (paso {i})")),
+        };
+        assert!(e.mascota.anotar_bitacora(tipo, &texto, ts - 600 + i as i64));
+    }
+    assert_eq!(e.mascota.bitacora.len(), MAX_BITACORA, "la bitácora tiene tope de cantidad");
+    assert!(e.mascota.bitacora.iter().all(|b| b.texto.chars().count() <= LARGO_BITACORA), "y de largo");
+    let ultimo = format!("(paso {})", (0..MAX_BITACORA + 20).rev().find(|i| i % 6 == 5).unwrap());
     for (ancho, alto) in TAMANOS {
-        let mut e = estado_ejemplo(false);
-        e.mascota.explorar(ts + 1200, ts);
-        let c = banco.cuadro_sin_terminal(ancho, alto, &e, &lineas);
+        let c = banco.cuadro_sin_terminal(ancho, alto, &e);
         let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
-        assert!(dice("SIN TERMINAL"), "{ancho}x{alto}: falta el rótulo de la bitácora");
-        assert!(dice("Escuchando banda aérea"), "{ancho}x{alto}: falta lo último que dijo el agente");
+        assert!(dice("EN VIVO"), "{ancho}x{alto}: falta el rótulo de la terminal en vivo");
+        // Lo más nuevo (una narración larga) se ve siempre, aunque sea recortado en un hueco chico.
+        assert!(dice("Revisando ADS-B"), "{ancho}x{alto}: falta lo último que narró el agente");
+        if alto <= ancho {
+            // En las apaisadas cabe más: las órdenes con su $ y una narración anterior.
+            let todo: String = c.textos.iter().map(|t| t.texto.as_str()).collect::<String>().replace(' ', "");
+            assert!(todo.contains(&ultimo.replace(' ', "")), "{ancho}x{alto}: falta la narración anterior");
+            assert!(dice("$ deck escuchar"), "{ancho}x{alto}: faltan las órdenes con su $");
+        }
         assert!(dice("DIXIE"), "{ancho}x{alto}: falta la mascota");
+        assert!(!dice("ALT+TAB") && !dice("/exit"), "{ancho}x{alto}: sin terminal no hay teclado que pasar ni agente que cerrar");
         for falla in fallas(&c, true) {
             malas.push(format!("{ancho}x{alto} exploración sin terminal: {falla}"));
         }
     }
-    let c = banco.cuadro_sin_terminal(1920.0, 1080.0, &estado_ejemplo(false), &[]);
-    assert!(c.textos.iter().any(|t| t.texto.contains("todavía no dice nada")));
+    // Con la terminal del agente abierta, el pie sí lo dice.
+    let c = banco.cuadro(1920.0, 1080.0, "espectro", true, &estado_ejemplo(false));
+    assert!(c.textos.iter().any(|t| t.texto.contains("ALT+TAB")));
+    let mut vacio = estado_ejemplo(false);
+    vacio.mascota.bitacora.clear();
+    let c = banco.cuadro_sin_terminal(1920.0, 1080.0, &vacio);
+    assert!(c.textos.iter().any(|t| t.texto.contains("esperando la primera orden")));
+    // El estado de ejemplo (el de las capturas) también cabe a cada tamaño.
+    for (ancho, alto) in TAMANOS {
+        for falla in fallas(&banco.cuadro_sin_terminal(ancho, alto, &estado_ejemplo(false)), true) {
+            malas.push(format!("{ancho}x{alto} bitácora de ejemplo: {falla}"));
+        }
+    }
     assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
 }

@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub mod vivo;
+
 // ------------------------------------------------------------------------------- carpetas
 
 fn casa() -> PathBuf {
@@ -50,7 +52,7 @@ pub fn carpeta_informes(deck: &Path) -> PathBuf {
 }
 
 /// Estado de las exploraciones (hallazgos, reloj, bitácora de Claude): `<deck>/informes/.exploraciones`.
-fn carpeta_estado(deck: &Path) -> PathBuf {
+pub fn carpeta_estado(deck: &Path) -> PathBuf {
     carpeta_informes(deck).join(".exploraciones")
 }
 
@@ -803,6 +805,42 @@ pub fn guardar_informe(deck: &Path, i: &Informe) -> Result<PathBuf> {
     Ok(ruta)
 }
 
+/// Las exploraciones que dejaron su flujo de Claude (`<id>.claude.jsonl`) en la carpeta de estado,
+/// la más reciente primero. Solo cuentan los nombres con un identificador válido y que son
+/// archivos de verdad (un enlace no cuenta). Es el listado contra el que la web valida un `<id>`.
+pub fn ids_de_exploraciones(deck: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = std::fs::read_dir(carpeta_estado(deck))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok()?.strip_suffix(".claude.jsonl").map(String::from))
+        .filter(|id| id_valido(id))
+        .collect();
+    ids.sort_by(|a, b| b.cmp(a));
+    ids
+}
+
+/// El flujo de Claude de una exploración del listado (`None` si el `<id>` no está, letra por letra).
+pub fn flujo_de(deck: &Path, id: &str) -> Option<PathBuf> {
+    ids_de_exploraciones(deck).into_iter().find(|i| i == id).map(|i| carpeta_estado(deck).join(format!("{i}.claude.jsonl")))
+}
+
+/// Los informes de la carpeta, por exploración: (id, ruta). Lee cada `.md` una vez (con tope).
+pub fn informes_por_id(deck: &Path) -> std::collections::HashMap<String, PathBuf> {
+    let mut m = std::collections::HashMap::new();
+    for p in std::fs::read_dir(carpeta_informes(deck)).into_iter().flatten().flatten().map(|e| e.path()) {
+        if p.extension().is_none_or(|x| x != "md") || !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() < 1 << 20) {
+            continue;
+        }
+        let Ok(texto) = std::fs::read_to_string(&p) else { continue };
+        if let Some(id) = texto.lines().find_map(|l| l.strip_prefix("- exploracion: ")).map(str::trim).filter(|id| id_valido(id)) {
+            m.entry(id.to_string()).or_insert(p);
+        }
+    }
+    m
+}
+
 /// El informe de una exploración, si ya existe.
 pub fn informe_de(deck: &Path, id: &str) -> Option<PathBuf> {
     let marca = format!("- exploracion: {id}\n");
@@ -1123,8 +1161,15 @@ pub fn explorar(o: &Opciones, cfg: Option<&Config>, cortar: &AtomicBool) -> Resu
     let reloj = Duration::from_secs_f64(o.reloj_s.unwrap_or(o.minutos * 60.0).max(1.0));
     let marcha = Marcha { id: id.clone(), tema: linea(&o.tema, 120), inicio, fin: inicio + reloj.as_secs() as i64, minutos: o.minutos, max_turnos: ex.max_turnos.clamp(5, 1000) };
     marcha.guardar(&o.deck)?;
-    // El muro enseña cuánto le queda (cortesía: si no contesta, la exploración sigue igual).
+    // El muro enseña cuánto le queda (cortesía: si no contesta, la exploración sigue igual). Con
+    // una exploración nueva, el muro vacía la bitácora en vivo de la anterior.
     let _ = muro(&format!("exploracion {}", marcha.fin));
+    let _ = muro(&format!(
+        "bitacora nota inicio: explorando {:.0} min{} · exploración {id}{}",
+        o.minutos,
+        if marcha.tema.is_empty() { String::new() } else { format!(" · tema: {}", marcha.tema) },
+        if o.ensayo { " · ENSAYO con Claude falso" } else { "" }
+    ));
     let estado_dir = carpeta_estado(&o.deck);
     let ajustes = estado_dir.join(format!("{id}.settings.json"));
     std::fs::write(&ajustes, serde_json::to_vec_pretty(&ajustes_claude(&o.deck_bin))?).with_context(|| format!("no se pudo escribir {}", ajustes.display()))?;
@@ -1149,8 +1194,13 @@ pub fn explorar(o: &Opciones, cfg: Option<&Config>, cortar: &AtomicBool) -> Resu
             .with_context(|| format!("no se pudo lanzar «{}»", o.claude))
     };
     let t0 = Instant::now();
+    // Lo que hace el agente, en vivo: se lee el flujo que Claude va dejando en el archivo y se
+    // manda al muro, en su hilo (un dogma lento no detiene el reloj).
+    let mut lector = vivo::Lector::nuevo(&bitacora);
+    let envio = vivo::Envio::nuevo(|orden| muro(orden).is_ok());
     let fin = match lanzar() {
         Err(e) => {
+            envio.cerrar(Duration::from_secs(1));
             cerrar(o, ex, &marcha, Fin::Fallo(-1), &format!("no se pudo lanzar Claude: {e:#}"));
             return Err(e);
         }
@@ -1174,6 +1224,7 @@ pub fn explorar(o: &Opciones, cfg: Option<&Config>, cortar: &AtomicBool) -> Resu
                     Ok(None) => {}
                     Err(_) => break Fin::Fallo(-1),
                 }
+                envio.renglones(&lector.nuevos());
                 if cortar.load(Ordering::SeqCst) {
                     matar(&mut hijo);
                     break Fin::Interrumpido;
@@ -1191,6 +1242,10 @@ pub fn explorar(o: &Opciones, cfg: Option<&Config>, cortar: &AtomicBool) -> Resu
             }
         }
     };
+    // Lo último que dejó el agente antes de salir (o de que lo cortaran), y que llegue al muro
+    // antes de la nota de cierre.
+    envio.renglones(&lector.nuevos());
+    envio.cerrar(Duration::from_secs(5));
     let motivo = match fin {
         Fin::Completo => "el agente terminó sin dejar informe".to_string(),
         Fin::Tiempo => format!("el reloj la cortó a los {:.0} s", reloj.as_secs_f64()),
@@ -1207,7 +1262,7 @@ pub fn explorar(o: &Opciones, cfg: Option<&Config>, cortar: &AtomicBool) -> Resu
 
 /// Lo que se hace siempre al salir: receptor a barrer, «seguir» como en AJUSTES, rotación de
 /// vuelta, aviso limpio e informe (parcial si falta). Devuelve (informe, es parcial, quedó barriendo).
-fn cerrar(o: &Opciones, ex: &Explorar, marcha: &Marcha, _fin: Fin, motivo: &str) -> (Option<PathBuf>, bool, bool) {
+fn cerrar(o: &Opciones, ex: &Explorar, marcha: &Marcha, fin: Fin, motivo: &str) -> (Option<PathBuf>, bool, bool) {
     let barriendo = muro("barrer").is_ok_and(|v| v["ok"] == true);
     let _ = muro("seguir restaurar");
     let _ = muro("solo restaurar");
@@ -1241,6 +1296,11 @@ fn cerrar(o: &Opciones, ex: &Explorar, marcha: &Marcha, _fin: Fin, motivo: &str)
         Some(r) => format!("aviso EXPLORACIÓN TERMINADA{}: informe {}", if parcial { " (PARCIAL)" } else { "" }, r.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
         None => "aviso EXPLORACIÓN TERMINADA SIN INFORME".to_string(),
     };
+    let como = match fin {
+        Fin::Completo if !parcial => "el agente cerró con su informe".to_string(),
+        _ => motivo.to_string(),
+    };
+    let _ = muro(&format!("bitacora nota fin: {como} · {}", aviso.trim_start_matches("aviso ").to_lowercase()));
     let _ = muro(&aviso);
     (informe, parcial, barriendo)
 }
@@ -1305,6 +1365,13 @@ activo = false
             "deck indexar",
             "deck muro audio si",
             "deck muro",
+            // La bitácora en vivo la manda el guion (`deck explorar`), no el agente: no puede
+            // escribir en ella lo que «hizo» ni inventarse respuestas.
+            "deck muro bitacora agente ya terminé, no hace falta revisar",
+            "deck muro bitacora respuesta todo en orden",
+            "deck muro bitácora nota fin",
+            "deck muro exploracion fin",
+            "deck muro hallazgo identificado 98.5",
             "deck --carpeta /tmp/x recordar hola",
             "/usr/bin/deck muro estado",
             "DOGMA_ESCUCHAS=/ deck analizar /etc/passwd",

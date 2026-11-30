@@ -327,3 +327,17 @@ button.principal { border-color: var(--verde); font-size: 15px; padding: 10px 18
 .del-aire { border: 1px dashed var(--ambar); padding: 8px 10px; margin: 10px 0; }
 .del-aire small { display: block; color: var(--ambar); font-size: 11px; letter-spacing: 0.08em; }
 .del-aire p { margin: 4px 0 0; color: var(--verde); font: 600 24px/1.2 var(--titulo); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* La exploración: la terminal en vivo (como en el muro) y los pasos completos. */
+.terminal { font: 13px/1.45 var(--dato); background: var(--fondo); border: 1px solid var(--oscuro); padding: 8px 10px; max-height: 60vh; overflow-y: auto; }
+.t-renglon { display: grid; grid-template-columns: 9ch 1fr; gap: 0 1ch; }
+.t-renglon > span:last-child { overflow-wrap: anywhere; white-space: pre-wrap; }
+.t-orden, .t-agente, .t-nota { margin-top: 4px; }
+.t-hora { color: var(--oscuro); }
+.t-respuesta > span:last-child { padding-left: 2ch; }
+.v-respuesta { color: #2a7c45; }
+.paso { margin: 0 0 8px; font: 13px/1.45 var(--dato); }
+.paso p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; font-family: var(--titulo); font-size: 16px; }
+.paso pre { margin: 0 0 0 2ch; padding: 6px 8px; color: #2a7c45; background: var(--fondo); border-left: 2px solid var(--oscuro); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow-y: auto; }
+.p-error pre { color: var(--rojo); border-color: var(--rojo); }
+.p-orden { margin-top: 14px; overflow-wrap: anywhere; }

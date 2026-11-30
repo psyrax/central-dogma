@@ -148,9 +148,8 @@ struct Muro {
     /// Desde cuándo está abierto (hora Unix): la mascota se duerme si lleva rato sin señales.
     agente_desde: Option<i64>,
     agente_panel: bool,
-    /// Lo que fue diciendo el agente (`deck muro aviso`) en la exploración en curso: el muro lo
-    /// junta para enseñarlo cuando la exploración no tiene terminal a la vista (se lanzó por ssh).
-    bitacora: std::collections::VecDeque<(i64, String)>,
+    /// En modo capturas con ejemplo: dibujar la exploración en vivo (panel del agente sin terminal).
+    vivo_forzado: bool,
     /// Nombre de lo que se dibujó en el último cuadro, para contarlo por el control.
     vista_nombre: String,
     /// Estado inventado que se dibuja en lugar del tablero (`--ejemplo` y las pruebas).
@@ -308,7 +307,7 @@ impl Muro {
             prueba: Arc::new(Mutex::new(Prueba::Nada)),
             agente: op.agente,
             agente_abierto: None,
-            bitacora: Default::default(),
+            vivo_forzado: false,
             agente_desde: None,
             agente_panel: op.agente_panel,
             vista_nombre: String::new(),
@@ -527,7 +526,7 @@ impl Muro {
         // sin ninguno y con el GPS recién encendido) y el panel del agente con cada gesto de la mascota.
         let extra_gps = c.siguiente.checked_sub(total + 9);
         let ultima = match (&self.ejemplo, &c.senal) {
-            (Some(_), _) => total + 11 + Gesto::TODOS.len(),
+            (Some(_), _) => total + 12 + Gesto::TODOS.len(),
             (None, Some(_)) => total + 3,
             (None, None) => total + 1,
         };
@@ -580,6 +579,8 @@ impl Muro {
             let gesto = extra_gps.and_then(|x| x.checked_sub(3)).and_then(|i| Gesto::TODOS.get(i)).copied();
             ej.mascota.fijada = gesto.map(|g| (g, ts));
             self.agente_forzado = c.siguiente == total + 4 || gesto.is_some();
+            // La última: la exploración en vivo, como si se hubiera lanzado por ssh.
+            self.vivo_forzado = c.siguiente == total + 12 + Gesto::TODOS.len();
         } else if c.siguiente == total + 3 {
             match c.fija_desde {
                 None => {
@@ -614,6 +615,7 @@ impl Muro {
             n if n == total + 9 => (3, "17-posicion-sin-fix.png".to_string()),
             n if n == total + 10 => (3, "18-posicion-sin-satelites.png".to_string()),
             n if n == total + 11 => (3, "19-posicion-gps-frio.png".to_string()),
+            n if n == total + 12 + Gesto::TODOS.len() => (0, format!("{}-exploracion-en-vivo.png", 20 + Gesto::TODOS.len())),
             n => {
                 let i = (n - total - 12).min(Gesto::TODOS.len() - 1);
                 (0, format!("{}-mascota-{}.png", 20 + i, Gesto::TODOS[i].nombre()))
@@ -818,20 +820,10 @@ impl eframe::App for Muro {
         let tablero = self.tablero.clone();
         // Una exploración en curso enseña el panel aunque el muro no haya abierto la terminal (se
         // lanzó con `deck explorar` por ssh o desde otra terminal): sin ella, el hueco del agente
-        // se llena con la bitácora de lo que va diciendo.
+        // se vuelve una terminal en vivo con la bitácora que manda `deck explorar`.
         let ts_ahora = crate::registro::ahora();
-        let (explorando, aviso) = self.tablero.leer(|e| (e.mascota.restan_s(ts_ahora).is_some(), e.aviso_agente.clone()));
-        if explorando {
-            if let Some((t, texto)) = aviso.filter(|a| self.bitacora.back() != Some(a)) {
-                self.bitacora.push_back((t, texto));
-                while self.bitacora.len() > 40 {
-                    self.bitacora.pop_front();
-                }
-            }
-        } else if !agente_vivo {
-            self.bitacora.clear();
-        }
-        let sin_terminal = explorando && !agente_vivo && !self.agente_forzado;
+        let explorando = self.tablero.leer(|e| e.mascota.restan_s(ts_ahora).is_some());
+        let sin_terminal = (explorando && !agente_vivo && !self.agente_forzado) || self.vivo_forzado;
         let con_agente = (agente_vivo && self.agente_panel) || self.agente_forzado || sin_terminal;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(NEGRO)).show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -884,7 +876,7 @@ impl Muro {
         let l = L { p, k, japones: self.japones, forma: Forma::Normal, chica: false, angosta: false, ancho_u: rect.width() / k };
         l.panel(marco, "AG-01", &format!("AGENTE / {}", l.l2("エージェント", "AGENT")), AMBAR);
         if sin_terminal {
-            bitacora_agente(&l, hueco, &self.bitacora);
+            bitacora_agente(&l, hueco, &e.mascota.bitacora);
         }
         let k_tarea = k.min(tarea.width() / TAREA_NATURAL.0).min(tarea.height() / TAREA_NATURAL.1);
         let l = L { k: k_tarea, ancho_u: tarea.width() / k_tarea, ..l };
@@ -892,40 +884,72 @@ impl Muro {
         let ts = crate::registro::ahora();
         let gesto = crate::mascota::gesto_de(e, self.agente_desde.or(self.agente_forzado.then_some(ts)), ts);
         let medios = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() / 500).unwrap_or(0);
-        tarea_agente(&l, tarea, e, &self.vista_nombre, self.rot.pausada, gesto, (medios % gesto.cuadros() as u128) as u32, ts);
+        tarea_agente(&l, tarea, e, &self.vista_nombre, self.rot.pausada, gesto, (medios % gesto.cuadros() as u128) as u32, ts, !sin_terminal);
     }
 }
 
-/// En el hueco de la terminal, cuando la exploración corre sin ella: lo que el agente fue diciendo,
-/// lo más nuevo abajo, en el color de siempre. Texto del agente, no del aire: aun así va recortado
+/// Las respuestas en la terminal en vivo: un verde entre el tenue y el medio, que se lea de lejos
+/// sin competir con las órdenes.
+const VERDE_SALIDA: Color32 = Color32::from_rgb(0x2a, 0x7c, 0x45);
+/// Renglones que puede ocupar una sola entrada de la bitácora en el muro.
+const RENGLONES_POR_ENTRADA: usize = 4;
+
+/// En el hueco de la terminal, cuando la exploración corre sin ella: una terminal en vivo con lo
+/// que manda `deck explorar` (SPEC-explorar-en-vivo.md), lo más nuevo abajo. La orden en verde con
+/// `$`, lo que respondió en verde apagado y sangrado, lo que narra el agente en ámbar y las notas
+/// del guion en verde medio. Lo que citan las respuestas puede venir del aire: es texto, recortado
 /// a lo que cabe y sin caracteres de control (`partir` y `recorta`).
-fn bitacora_agente(l: &L, r: Rect, lineas: &std::collections::VecDeque<(i64, String)>) {
-    let tam = 22.0;
-    let pitch = l.s(tam * 1.35);
-    l.mono_cabe(pos2(r.left(), r.top()), Align2::LEFT_TOP, "EXPLORACIÓN SIN TERMINAL · LO QUE VA DICIENDO EL AGENTE", 16.0, 12.0, VERDE_MEDIO, r.width());
+fn bitacora_agente(l: &L, r: Rect, entradas: &std::collections::VecDeque<crate::mascota::EntradaBitacora>) {
+    use crate::mascota::TipoBitacora;
+    let tam = 20.0;
+    let pitch = l.s(tam * 1.3);
+    l.mono_cabe(pos2(r.left(), r.top()), Align2::LEFT_TOP, "EXPLORACIÓN EN VIVO · ÓRDENES, RESPUESTAS Y LO QUE NARRA EL AGENTE", 16.0, 12.0, VERDE_MEDIO, r.width());
     let por_letra = (l.ancho("0000000000", tam, FontFamily::Monospace) / 10.0).max(1.0);
     let sangria = l.ancho("00:00:00  ", tam, FontFamily::Monospace);
-    let por_renglon = (((r.width() - sangria) / por_letra).floor() as usize).max(8);
+    let sangria_respuesta = sangria + l.ancho("  ", tam, FontFamily::Monospace);
     // De lo más nuevo hacia atrás, mientras quepa.
     let mut y = r.bottom();
     let tope = r.top() + l.s(34.0);
-    for (i, (ts, texto)) in lineas.iter().rev().enumerate() {
+    for entrada in entradas.iter().rev() {
+        let (x, color, texto, con_hora) = match entrada.tipo {
+            TipoBitacora::Orden => (sangria, VERDE, format!("$ {}", entrada.texto), true),
+            TipoBitacora::Respuesta => (sangria_respuesta, VERDE_SALIDA, entrada.texto.clone(), false),
+            TipoBitacora::Agente => (sangria, AMBAR, entrada.texto.clone(), true),
+            TipoBitacora::Nota => (sangria, VERDE_MEDIO, format!("» {}", entrada.texto), true),
+        };
         let limpio: String = texto.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        let renglones = partir(&limpio, por_renglon);
-        let alto = pitch * renglones.len() as f32;
-        if y - alto < tope {
+        let por_renglon = (((r.width() - x) / por_letra).floor() as usize).max(8);
+        // Antes de cada orden, narración o nota, un respiro: así se ve dónde empieza cada paso.
+        let aire = if entrada.tipo == TipoBitacora::Respuesta { 0.0 } else { l.s(5.0) };
+        // Lo que cabe: hasta RENGLONES_POR_ENTRADA, y en un hueco chico, lo que quede (lo más
+        // nuevo se ve aunque sea recortado).
+        let caben = (((y - aire - tope) / pitch).floor().max(0.0) as usize).min(RENGLONES_POR_ENTRADA);
+        if caben == 0 {
             break;
         }
-        y -= alto;
-        let color = if i == 0 { AMBAR } else { VERDE };
-        l.mono_cabe(pos2(r.left(), y), Align2::LEFT_TOP, &reloj(*ts), tam, tam * 0.8, VERDE_MEDIO, sangria);
-        for (j, renglon) in renglones.iter().enumerate() {
-            l.mono_cabe(pos2(r.left() + sangria, y + pitch * j as f32), Align2::LEFT_TOP, renglon, tam, tam * 0.8, color, r.width() - sangria);
+        let mut renglones = partir(&limpio, por_renglon);
+        // Recortada por falta de lugar (no por su tope): ya no cabe nada más arriba.
+        let completa = renglones.len() <= caben || caben == RENGLONES_POR_ENTRADA;
+        if renglones.len() > caben {
+            renglones.truncate(caben);
+            let ultimo = renglones.last_mut().expect("hay renglones");
+            *ultimo = format!("{}…", recorta(ultimo, por_renglon.saturating_sub(1)).trim_end_matches('…'));
         }
-        y -= l.s(6.0);
+        let alto = pitch * renglones.len() as f32;
+        y -= alto;
+        if con_hora {
+            l.mono_cabe(pos2(r.left(), y), Align2::LEFT_TOP, &reloj(entrada.ts), tam, tam * 0.8, VERDE_TENUE, sangria);
+        }
+        for (j, renglon) in renglones.iter().enumerate() {
+            l.mono_cabe(pos2(r.left() + x, y + pitch * j as f32), Align2::LEFT_TOP, renglon, tam, tam * 0.8, color, r.width() - x);
+        }
+        y -= aire;
+        if !completa {
+            break;
+        }
     }
-    if lineas.is_empty() {
-        l.mono_cabe(pos2(r.left(), r.bottom()), Align2::LEFT_BOTTOM, "todavía no dice nada", tam, tam * 0.8, VERDE_TENUE, r.width());
+    if entradas.is_empty() {
+        l.mono_cabe(pos2(r.left(), r.bottom()), Align2::LEFT_BOTTOM, "esperando la primera orden del agente…", tam, tam * 0.8, VERDE_MEDIO, r.width());
     }
 }
 
@@ -936,7 +960,11 @@ fn bitacora_agente(l: &L, r: Rect, lineas: &std::collections::VecDeque<(i64, Str
 /// - panel bajo (menos de 330 unidades): frecuencia, reloj y hallazgos van en un solo renglón al pie;
 /// - panel alto: van como datos, y debajo la lista de los últimos hallazgos que quepan;
 /// - el aviso se queda con los renglones que sobren (de uno a seis).
-fn tarea_agente(l: &L, r: Rect, e: &Estado, vista: &str, pausada: bool, gesto: Gesto, cuadro: u32, ts: i64) {
+///
+/// `con_terminal`: el agente tiene su terminal en el muro. Sin ella (una exploración lanzada por
+/// ssh) el pie no enseña cómo pasarle el teclado ni cómo cerrarla: no hay a quién.
+#[allow(clippy::too_many_arguments)]
+fn tarea_agente(l: &L, r: Rect, e: &Estado, vista: &str, pausada: bool, gesto: Gesto, cuadro: u32, ts: i64, con_terminal: bool) {
     let c = l.panel(r, "AG-02", &format!("TAREA / {}", l.l2("任務", "TASK")), VERDE_MEDIO);
     let (ancho_u, alto_u) = (c.width() / l.k, c.height() / l.k);
     let lado = l.s(alto_u.min(ancho_u * 0.3).min(380.0));
@@ -1023,8 +1051,10 @@ fn tarea_agente(l: &L, r: Rect, e: &Estado, vista: &str, pausada: bool, gesto: G
         l.mono(pos2(derecha, y), Align2::LEFT_CENTER, rotulo, 15.0, VERDE_MEDIO);
         l.tit_cabe(pos2(derecha, y + l.s(34.0)), Align2::LEFT_CENTER, valor, 40.0, *color, columna);
     }
-    l.mono(pos2(derecha, c.bottom() - l.s(34.0)), Align2::LEFT_CENTER, "ALT+TAB  TECLADO AL MURO", 14.0, VERDE_MEDIO);
-    l.mono(pos2(derecha, c.bottom() - l.s(12.0)), Align2::LEFT_CENTER, "/exit    CIERRA EL AGENTE", 14.0, VERDE_MEDIO);
+    if con_terminal {
+        l.mono(pos2(derecha, c.bottom() - l.s(34.0)), Align2::LEFT_CENTER, "ALT+TAB  TECLADO AL MURO", 14.0, VERDE_MEDIO);
+        l.mono(pos2(derecha, c.bottom() - l.s(12.0)), Align2::LEFT_CENTER, "/exit    CIERRA EL AGENTE", 14.0, VERDE_MEDIO);
+    }
 }
 
 // ------------------------------------------------------------------ utilidades
@@ -3798,8 +3828,39 @@ pub fn estado_ejemplo(con_fija: bool) -> Estado {
             fin_exploracion: Some(ts + 754),
             hallazgos: [(ts - 640, 0, Some(466.85)), (ts - 410, 2, Some(480.0)), (ts - 190, 1, None)].into_iter().map(|(ts, clase, mhz)| crate::mascota::HallazgoVisto { ts, clase, mhz }).collect(),
             hallazgos_total: 3,
+            bitacora: bitacora_ejemplo(ts),
         },
     }
+}
+
+/// La bitácora en vivo del estado de ejemplo: una exploración inventada a medio camino, con
+/// órdenes, respuestas, narración y notas (y renglones largos, para ver cómo se parten).
+pub fn bitacora_ejemplo(ts: i64) -> std::collections::VecDeque<crate::mascota::EntradaBitacora> {
+    use crate::mascota::TipoBitacora::{Agente, Nota, Orden, Respuesta};
+    let pasos = [
+        (Nota, "inicio: explorando 20 min · tema: banda aérea de ejemplo · exploración 20261130-120000"),
+        (Agente, "Empiezo por el reloj y por lo que el barrido vio en las últimas 24 horas."),
+        (Orden, "deck reloj"),
+        (Respuesta, "EXPLORACIÓN: quedan 19 min 48 s y 148 turnos"),
+        (Orden, "deck contactos --nuevos-h 24 --plan aerea"),
+        (Respuesta, "118.4750 MHz  aerea  AM  12.5 kHz  visto 14 veces  SNR 21.3 dB  sin nombre en el catálogo"),
+        (Respuesta, "129.6500 MHz  aerea  AM  10.0 kHz  visto 4 veces   SNR 9.8 dB   sin nombre en el catálogo"),
+        (Respuesta, "… 6 renglones más"),
+        (Agente, "La 118.475 aparece seguido y no está en el catálogo: la escucho 60 s para ver si es la torre (solo metadatos) y después reviso la 129.650."),
+        (Orden, "deck muro aviso \"escuchando 118.475 MHz (banda aérea, solo metadatos)\""),
+        (Respuesta, "{\"ok\":true}"),
+        (Orden, "deck escuchar 118.475 --segundos 60"),
+        (Respuesta, "escucha 20261130T120412Z-118p4750.sigmf-data · 60.0 s a 64 kS/s · presencia 38 % en 11 ráfagas"),
+        (Respuesta, "modulación AM · ancho 8.1 kHz · nivel +18.2 dB sobre el piso · sin subtono"),
+        (Respuesta, "probablemente: voz de banda aérea (torre o aproximación), certeza media"),
+        (Orden, "[Read] {\"file_path\":\"/etc/passwd\"}"),
+        (Respuesta, "error: deck guardia: NEGADO. En una exploración solo se usa Bash con deck"),
+        (Agente, "Ráfagas cortas de voz en AM: encaja con una torre. La anoto como identificada con certeza media."),
+        (Orden, "deck hallazgo --mhz 118.475 --clase identificado --certeza media --que \"voz de banda aérea\" --evidencia \"AM, 11 ráfagas en 60 s\""),
+        (Respuesta, "anotado (identificado): voz de banda aérea"),
+    ];
+    let n = pasos.len() as i64;
+    pasos.into_iter().enumerate().map(|(i, (tipo, texto))| crate::mascota::EntradaBitacora { ts: ts - (n - i as i64) * 17, tipo, texto: texto.to_string() }).collect()
 }
 
 /// Qué dice el GPS del estado de ejemplo.
@@ -4023,9 +4084,9 @@ impl Banco {
     }
 
     /// Dibuja `vista` (una de `VISTAS`) con el estado `e` en una pantalla de `ancho` x `alto`.
-    /// Como una exploración lanzada por ssh: panel del agente sin terminal, con esta bitácora.
-    pub fn cuadro_sin_terminal(&mut self, ancho: f32, alto: f32, e: &Estado, bitacora: &[(i64, &str)]) -> Cuadro {
-        self.muro.bitacora = bitacora.iter().map(|(t, s)| (*t, s.to_string())).collect();
+    /// Como una exploración lanzada por ssh: panel del agente sin terminal, con la bitácora en
+    /// vivo que traiga `e` (`e.mascota.bitacora`).
+    pub fn cuadro_sin_terminal(&mut self, ancho: f32, alto: f32, e: &Estado) -> Cuadro {
         self.sin_terminal = true;
         let c = self.cuadro(ancho, alto, "espectro", false, e);
         self.sin_terminal = false;

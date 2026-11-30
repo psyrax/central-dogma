@@ -6,6 +6,10 @@
 //! 16 kHz que una cola aparte pasa a texto con whisper.cpp. Sin portadora no se demodula ni se
 //! guarda nada.
 //!
+//! Si al vencer el turno la portadora sigue, la escucha se alarga hasta que calle o hasta
+//! `max_boletin_s`. La voz que se guarda pasa antes por los filtros de `voz.rs`; el SAME y el
+//! tono se leen del sonido sin filtrar.
+//!
 //! Solo recepción. Lo que se guarda es una emisión pública para la población; aun así, el texto
 //! y los campos SAME son datos del aire: se registran y se muestran, nunca se obedecen.
 
@@ -13,7 +17,7 @@ use crate::audio::{wav_a, Demodulador, Diezmador, Modo, TASA_AUDIO, VOLUMEN_MAX}
 use crate::bandas::{Alerta, CANALES_ALERTA_MHZ};
 use crate::dsp::{goertzel, potencia_media, Espectrometro};
 use crate::fuente::FuenteIq;
-use crate::registro::{ahora, Boletin, Registro};
+use crate::registro::{ahora, Boletin, Cierre, Registro};
 use crate::same::{self, Same, Trama};
 use crate::tablero::{BoletinVisto, Tablero};
 use crate::transcribir::{Cola, Novedad, Trabajo};
@@ -40,6 +44,8 @@ const GUARDA_HZ: f64 = 9_000.0;
 const HISTERESIS_DB: f32 = 2.0;
 /// Segundos sin portadora para dar el boletín por terminado.
 const COLA_SIN_PORTADORA_S: f64 = 1.0;
+/// Potencia media del sonido por debajo de la cual la portadora se da por muda.
+const POTENCIA_MUDA: f64 = 1e-4;
 /// Carpeta de los WAV dentro de la de capturas.
 pub const CARPETA: &str = "alerta";
 /// Borrados por vez al hacer sitio: nunca se vacía la carpeta de un golpe.
@@ -268,6 +274,12 @@ pub struct Cerrado {
     pub nota: Option<String>,
     /// Ruta relativa a la carpeta de capturas.
     pub wav: Option<String>,
+    /// ¿Se oyó el mensaje SAME entero? `si` | `sin-final` | `sin-inicio` | `no-aplica`.
+    pub completo: &'static str,
+    /// Por qué se dejó de grabar: `fin-portadora` | `tope` | `interrumpido`.
+    pub cierre: &'static str,
+    /// El audio guardado pasó por los filtros de voz.
+    pub limpio: bool,
 }
 
 impl Cerrado {
@@ -280,6 +292,17 @@ impl Cerrado {
         }
         if let Some(t) = &self.tono {
             partes.push(format!("tono de atención {t} Hz"));
+        }
+        match self.completo {
+            "si" => partes.push("mensaje completo (ZCZC…NNNN)".into()),
+            "sin-final" => partes.push("mensaje SIN FINAL (no se oyó el NNNN)".into()),
+            "sin-inicio" => partes.push("mensaje SIN INICIO (solo se oyó el NNNN)".into()),
+            _ => {}
+        }
+        match self.cierre {
+            "tope" => partes.push("cortado en el tope con la portadora aún presente".into()),
+            "interrumpido" => partes.push("escucha interrumpida".into()),
+            _ => {}
         }
         partes.push(match self.estado.as_str() {
             "pendiente" => "voz en cola para transcribir".to_string(),
@@ -296,11 +319,17 @@ struct Abierto {
     demod: Demodulador,
     diezmador: Diezmador<f32>,
     pcm: Vec<i16>,
-    energia: f64,
+    /// Tramos de `pcm` (de dónde a dónde) que tocan una orilla de la portadora: el bloque en que
+    /// aparece y el bloque en que se va. Ahí la FM suelta un golpe de ruido a todo volumen.
+    orillas: Vec<(usize, usize)>,
+    bloque_previo: (usize, usize),
+    presente_antes: bool,
     decodificador: same::Decodificador,
     copias: Vec<String>,
     de_propio: bool,
     de_multimon: bool,
+    /// Qué partes del mensaje SAME oyó cada decodificador: [propio, multimon].
+    mensaje: [Mensaje; 2],
     fin_same: bool,
     anunciado: Option<String>,
     tono: DetectorTono,
@@ -310,6 +339,44 @@ struct Abierto {
     segundos: f64,
     sin_portadora: f64,
     ultimo_evento: f64,
+}
+
+/// Lo que un decodificador ha oído del mensaje SAME, en orden: el encabezado `ZCZC` lo abre y el
+/// `NNNN` lo cierra. Cada decodificador lleva el suyo porque sus lecturas llegan a destiempo.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Mensaje {
+    /// Hay un encabezado al que todavía no le llega su cierre.
+    abierto: bool,
+    /// Se oyó un encabezado y, después, su cierre.
+    entero: bool,
+    /// Se oyó un cierre sin encabezado antes (el mensaje había empezado antes de la escucha).
+    huerfano: bool,
+}
+
+impl Mensaje {
+    pub fn anotar(&mut self, trama: &Trama) {
+        match trama {
+            Trama::Encabezado(_) => self.abierto = true,
+            Trama::Fin if self.abierto => (self.abierto, self.entero) = (false, true),
+            // Las repeticiones del cierre de un mensaje ya entero no son otro mensaje.
+            Trama::Fin if !self.entero => self.huerfano = true,
+            Trama::Fin => {}
+        }
+    }
+
+    /// `si` solo si algún decodificador oyó el encabezado y después el cierre dentro del mismo
+    /// boletín. El tono de atención no cuenta: dice «atención», no marca principio ni fin.
+    pub fn completo(decodificadores: &[Mensaje]) -> &'static str {
+        if decodificadores.iter().any(|m| m.entero) {
+            "si"
+        } else if decodificadores.iter().any(|m| m.abierto) {
+            "sin-final"
+        } else if decodificadores.iter().any(|m| m.huerfano) {
+            "sin-inicio"
+        } else {
+            "no-aplica"
+        }
+    }
 }
 
 /// Una medición, para quien quiera irla mostrando.
@@ -328,6 +395,8 @@ pub struct Resumen {
     /// Lo más alto que llegó cada canal, en dB sobre el piso.
     pub maximos: [f32; 7],
     pub boletines: Vec<Cerrado>,
+    /// Segundos que la escucha se alargó más allá de lo pedido para no cortar una emisión.
+    pub alargada_s: f64,
 }
 
 impl Resumen {
@@ -423,6 +492,10 @@ impl Oyente {
 
     /// Se queda en los canales de alerta `limite` segundos de señal (`None` = hasta que se
     /// encienda `parar`). `informe` recibe cada medición (diez por segundo).
+    ///
+    /// Si al vencer `limite` hay una portadora abierta, la escucha se alarga hasta que calle o
+    /// hasta que ese boletín llegue a `max_boletin_s`: ahí se corta sin más (el receptor es uno
+    /// solo y el barrido espera). En la prórroga no se abre ningún boletín nuevo.
     pub fn escuchar(
         &mut self,
         fuente: &mut dyn FuenteIq,
@@ -439,12 +512,19 @@ impl Oyente {
         fuente.sintonizar(centro_hz())?;
         self.tablero.alerta_escucha(true, continuo, ahora());
         let fijo = self.cfg.canal_mhz.and_then(|m| CANALES_ALERTA_MHZ.iter().position(|c| (c - m).abs() < 0.001));
-        let mut resumen = Resumen { segundos: 0.0, maximos: [f32::MIN; 7], boletines: Vec::new() };
+        let mut resumen = Resumen { segundos: 0.0, maximos: [f32::MIN; 7], boletines: Vec::new(), alargada_s: 0.0 };
         let mut abierto: Option<Abierto> = None;
         let resultado = (|| -> Result<()> {
-            while !parar.load(Ordering::SeqCst) && limite.is_none_or(|l| resumen.segundos < l) {
+            while !parar.load(Ordering::SeqCst) {
+                let vencido = limite.is_some_and(|l| resumen.segundos >= l);
+                if vencido && abierto.is_none() {
+                    break;
+                }
                 fuente.leer(&mut muestras)?;
                 resumen.segundos += dt;
+                if vencido {
+                    resumen.alargada_s += dt;
+                }
                 let niveles = medidor.medir(&muestras);
                 for (m, n) in resumen.maximos.iter_mut().zip(&niveles) {
                     *m = m.max(*n);
@@ -459,10 +539,13 @@ impl Oyente {
                 if let Some(a) = abierto.as_mut() {
                     let presente = niveles[a.canal] >= self.cfg.umbral_db - HISTERESIS_DB;
                     self.oir(a, &muestras, niveles[a.canal], presente, dt);
-                    // Una emisora continua se parte en tramos; nunca a media ráfaga SAME o tono.
-                    let largo = a.segundos >= self.cfg.max_boletin_s && (a.segundos - a.ultimo_evento > 5.0 || a.segundos >= 2.0 * self.cfg.max_boletin_s);
+                    // Una emisora continua se parte en tramos; nunca a media ráfaga SAME o tono,
+                    // salvo en la prórroga de un turno, donde el tope es duro.
+                    let tope = a.segundos >= self.cfg.max_boletin_s;
+                    let largo = tope && (vencido || a.segundos - a.ultimo_evento > 5.0 || a.segundos >= 2.0 * self.cfg.max_boletin_s);
                     if a.sin_portadora >= COLA_SIN_PORTADORA_S || largo {
-                        let cerrado = self.cerrar(abierto.take().expect("recién visto"), posicion());
+                        let cierre = if a.sin_portadora >= COLA_SIN_PORTADORA_S { "fin-portadora" } else { "tope" };
+                        let cerrado = self.cerrar(abierto.take().expect("recién visto"), posicion(), cierre);
                         resumen.boletines.extend(cerrado);
                     }
                 }
@@ -472,9 +555,10 @@ impl Oyente {
             }
             Ok(())
         })();
-        // Lo que se alcanzó a oír se registra aunque el receptor haya fallado a media escucha.
+        // Lo que se alcanzó a oír se registra aunque el receptor haya fallado a media escucha
+        // (o se pidió parar): la portadora seguía ahí, así que el boletín quedó trunco.
         if let Some(a) = abierto.take() {
-            resumen.boletines.extend(self.cerrar(a, posicion()));
+            resumen.boletines.extend(self.cerrar(a, posicion(), "interrumpido"));
         }
         self.tablero.alerta_escucha(false, continuo, ahora());
         resultado.map(|()| resumen)
@@ -498,11 +582,14 @@ impl Oyente {
             demod: Demodulador::nuevo(Modo::Nfm, tasa, CANALES_ALERTA_MHZ[canal] * 1e6 - centro_hz()),
             diezmador: Diezmador::nuevo(7_000.0, TASA_AUDIO as f64, (TASA_AUDIO / TASA_VOZ) as usize),
             pcm: Vec::new(),
-            energia: 0.0,
+            orillas: Vec::new(),
+            bloque_previo: (0, 0),
+            presente_antes: false,
             decodificador: same::Decodificador::nuevo(TASA_VOZ as f64),
             copias: Vec::new(),
             de_propio: false,
             de_multimon: false,
+            mensaje: [Mensaje::default(); 2],
             fin_same: false,
             anunciado: None,
             tono: DetectorTono::nuevo(TASA_VOZ as f64),
@@ -533,8 +620,12 @@ impl Oyente {
         let sonido: Vec<f32> = pcm.iter().map(|v| *v as f32 / 32768.0).collect();
         let mut voz = Vec::with_capacity(sonido.len() / 3 + 1);
         a.diezmador.procesar(&sonido, &mut voz);
-        a.energia += voz.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        let bloque = (a.pcm.len(), a.pcm.len() + voz.len());
         a.pcm.extend(voz.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16));
+        if presente != a.presente_antes {
+            a.orillas.push(if presente { bloque } else { a.bloque_previo });
+        }
+        (a.bloque_previo, a.presente_antes) = (bloque, presente);
         a.tono.procesar(&voz);
         let mut tramas: Vec<(Trama, bool)> = a.decodificador.procesar(&voz).into_iter().map(|t| (t, true)).collect();
         if let Some(m) = a.multimon.as_mut() {
@@ -558,6 +649,7 @@ impl Oyente {
             } else {
                 a.de_multimon = true;
             }
+            a.mensaje[usize::from(!propio)].anotar(&trama);
             match trama {
                 Trama::Fin => a.fin_same = true,
                 // Venga de donde venga, a las copias solo entra ASCII imprimible.
@@ -576,7 +668,7 @@ impl Oyente {
 
     /// Cierra el boletín: guarda el WAV si cabe, lo registra y lo manda a transcribir.
     /// `None` = fue un parpadeo sin nada dentro y no se registra.
-    fn cerrar(&mut self, mut a: Abierto, posicion: Option<(f64, f64)>) -> Option<Cerrado> {
+    fn cerrar(&mut self, mut a: Abierto, posicion: Option<(f64, f64)>, cierre: &'static str) -> Option<Cerrado> {
         if let Some(m) = a.multimon.take() {
             let (tramas, codigo) = m.cerrar();
             self.anotar_tramas(&mut a, tramas.into_iter().map(|t| (t, false)).collect());
@@ -600,7 +692,14 @@ impl Oyente {
             return None;
         }
         let urgente = same_crudo.is_some() || tono.is_some();
-        let potencia = if a.pcm.is_empty() { 0.0 } else { a.energia / a.pcm.len() as f64 };
+        // Las orillas de la portadora no cuentan como sonido: su golpe de ruido haría pasar por
+        // voz a una portadora muda. En el audio limpio, además, van en silencio.
+        let mut sin_orillas = a.pcm.clone();
+        for (desde, hasta) in &a.orillas {
+            let n = sin_orillas.len();
+            sin_orillas[(*desde).min(n)..(*hasta).min(n)].fill(0);
+        }
+        let potencia = if a.pcm.is_empty() { 0.0 } else { sin_orillas.iter().map(|v| (*v as f64 / 32768.0).powi(2)).sum::<f64>() / a.pcm.len() as f64 };
         let mut c = Cerrado {
             id: None,
             mhz,
@@ -613,21 +712,28 @@ impl Oyente {
             estado: "sin-audio".into(),
             nota: None,
             wav: None,
+            completo: Mensaje::completo(&a.mensaje),
+            cierre,
+            limpio: false,
         };
         let Some(reg) = self.registro.clone() else {
             c.nota = Some("se corre sin registro: no se guarda audio ni se transcribe".into());
             self.publicar(&c, a.ts, None);
             return Some(c);
         };
-        let crudo = wav_a(TASA_VOZ, &a.pcm);
+        // Lo que se guarda y se transcribe va limpio; una portadora muda no tiene voz que limpiar
+        // (y normalizarla solo subiría el soplido).
+        let limpiar = self.cfg.limpiar && potencia >= POTENCIA_MUDA;
+        let crudo = if limpiar { wav_a(TASA_VOZ, &crate::voz::limpiar(&sin_orillas, TASA_VOZ as f64, &self.cfg)) } else { wav_a(TASA_VOZ, &a.pcm) };
         let relativa = format!("{CARPETA}/{}", nombre_wav(a.ts, mhz));
         match self.guardar(&reg, &relativa, &crudo) {
             Ok(()) => {
                 c.wav = Some(relativa.clone());
+                c.limpio = limpiar;
                 // Qué se hace con la voz: lo muy corto o sin modulación no vale una transcripción.
                 (c.estado, c.nota) = if segundos < self.cfg.min_voz_s {
                     ("corto".into(), Some(format!("duró menos de {:.0} s: no se transcribe", self.cfg.min_voz_s)))
-                } else if potencia < 1e-4 {
+                } else if potencia < POTENCIA_MUDA {
                     ("silencio".into(), Some("portadora sin sonido: no hay voz que transcribir".into()))
                 } else {
                     ("pendiente".into(), None)
@@ -656,9 +762,10 @@ impl Oyente {
             estado: c.estado.clone(),
             nota: c.nota.clone(),
         };
+        let como_acabo = Cierre { completo: Some(c.completo.into()), cierre: Some(c.cierre.into()), limpio: c.wav.as_ref().map(|_| c.limpio) };
         let (alta, total) = {
             let mut reg = candado(&reg);
-            (reg.boletin_nuevo(&fila, posicion), reg.total_boletines().ok())
+            (reg.boletin_cerrado(&fila, &como_acabo, posicion), reg.total_boletines().ok())
         };
         match alta {
             Ok(id) => {
@@ -696,6 +803,7 @@ impl Oyente {
                 texto: None,
                 nota: c.nota.clone(),
                 con_audio: c.wav.is_some(),
+                completo: Some(c.completo.into()),
             },
             en_base,
         );

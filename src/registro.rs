@@ -148,7 +148,10 @@ CREATE TABLE IF NOT EXISTS boletines (
     transcrito_s  REAL,                 -- cuánto tardó whisper
     modelo        TEXT,
     lat           REAL,
-    lon           REAL
+    lon           REAL,
+    completo      TEXT,                 -- si | sin-final | sin-inicio | no-aplica (¿se oyeron ZCZC y NNNN del mensaje?); NULL = fila anterior a la columna
+    cierre        TEXT,                 -- fin-portadora | tope | interrumpido: por qué se dejó de grabar
+    limpio        INTEGER               -- 1 = el WAV pasó por los filtros de voz; 0 = crudo; NULL = sin audio o fila anterior
 );
 CREATE INDEX IF NOT EXISTS boletines_ts ON boletines(ts);
 -- Aviones oídos por ADS-B (1090 MHz). Son balizas públicas: se guarda lo que el avión difunde.
@@ -205,7 +208,7 @@ CREATE TABLE IF NOT EXISTS anomalias (
 
 /// Columnas que se agregaron a `emisores` después de la primera versión: dónde se le oyó más
 /// fuerte y cuándo. Es un dato con fecha, no «dónde está ahora».
-const COLUMNAS_NUEVAS: [(&str, &str, &str); 9] = [
+const COLUMNAS_NUEVAS: [(&str, &str, &str); 12] = [
     ("emisores", "lat", "REAL"),
     ("emisores", "lon", "REAL"),
     ("emisores", "ts_posicion", "INTEGER"),
@@ -217,6 +220,11 @@ const COLUMNAS_NUEVAS: [(&str, &str, &str); 9] = [
     // Lo que midió su grabación. NULL = todavía no se ha grabado.
     ("contactos", "huella", "TEXT"),
     ("contactos", "ancho_medido_hz", "INTEGER"),
+    // Boletines de alerta: si se oyó el mensaje entero, por qué se cerró y si el audio va limpio.
+    // NULL en las filas anteriores al cambio.
+    ("boletines", "completo", "TEXT"),
+    ("boletines", "cierre", "TEXT"),
+    ("boletines", "limpio", "INTEGER"),
 ];
 
 /// Puntos de traza que se guardan de un avión; al pasar se borran los más viejos.
@@ -352,21 +360,39 @@ pub struct Boletin {
     pub nota: Option<String>,
 }
 
+/// Cómo acabó la grabación de un boletín. Va aparte de `Boletin` porque llegó después; en las
+/// filas anteriores a estas columnas todo es `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cierre {
+    /// ¿Se oyó el mensaje SAME entero? `si` | `sin-final` | `sin-inicio` | `no-aplica`.
+    pub completo: Option<String>,
+    /// Por qué se dejó de grabar: `fin-portadora` | `tope` | `interrumpido`.
+    pub cierre: Option<String>,
+    /// El WAV pasó por los filtros de voz. `None` = sin audio.
+    pub limpio: Option<bool>,
+}
+
 /// Un boletín como quedó en la base.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoletinGuardado {
     pub id: i64,
     pub boletin: Boletin,
     pub texto: Option<String>,
+    pub cierre: Cierre,
 }
 
 impl Registro {
     pub fn boletin_nuevo(&mut self, b: &Boletin, posicion: Option<(f64, f64)>) -> Result<i64> {
+        self.boletin_cerrado(b, &Cierre::default(), posicion)
+    }
+
+    /// Registra un boletín junto con cómo acabó su grabación.
+    pub fn boletin_cerrado(&mut self, b: &Boletin, c: &Cierre, posicion: Option<(f64, f64)>) -> Result<i64> {
         let s = b.same.as_ref();
         self.db.execute(
             "INSERT INTO boletines (ts, frecuencia_hz, nivel_db, segundos, same, origen, evento, zonas, vigencia_min, emision, emisora, fin_same,
-                                    decodificador, tono, tono_s, wav, bytes, estado, nota, lat, lon)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                                    decodificador, tono, tono_s, wav, bytes, estado, nota, lat, lon, completo, cierre, limpio)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 b.ts,
                 b.frecuencia_hz.round() as i64,
@@ -389,6 +415,9 @@ impl Registro {
                 b.nota,
                 posicion.map(|p| p.0),
                 posicion.map(|p| p.1),
+                c.completo,
+                c.cierre,
+                c.limpio,
             ],
         )?;
         Ok(self.db.last_insert_rowid())
@@ -437,7 +466,7 @@ impl Registro {
     /// Los boletines más recientes, primero el último.
     pub fn boletines(&self, limite: i64) -> Result<Vec<BoletinGuardado>> {
         let mut q = self.db.prepare(
-            "SELECT id, ts, frecuencia_hz, nivel_db, segundos, same, fin_same, decodificador, tono, tono_s, wav, bytes, estado, nota, texto FROM boletines ORDER BY ts DESC, id DESC LIMIT ?1",
+            "SELECT id, ts, frecuencia_hz, nivel_db, segundos, same, fin_same, decodificador, tono, tono_s, wav, bytes, estado, nota, texto, completo, cierre, limpio FROM boletines ORDER BY ts DESC, id DESC LIMIT ?1",
         )?;
         let filas = q
             .query_map([limite], |f| {
@@ -461,6 +490,7 @@ impl Registro {
                         nota: f.get(13)?,
                     },
                     texto: f.get(14)?,
+                    cierre: Cierre { completo: f.get(15)?, cierre: f.get(16)?, limpio: f.get(17)? },
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

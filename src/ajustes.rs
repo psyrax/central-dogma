@@ -4,6 +4,7 @@
 
 use crate::audio::{Destino, Salida, TASA_AUDIO, VOLUMEN_MAX};
 use crate::bandas::Config;
+use crate::seleccion::{Oferta, Seleccion};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,12 @@ pub struct Ajustes {
     pub grabar: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seguir: Option<bool>,
+    /// Planes que se barren. Sin la clave: todos los que no son de fondo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planes: Option<Vec<String>>,
+    /// Turnos de decodificador que corren (`alerta` es la alerta temprana). Sin la clave: los activos.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turnos: Option<Vec<String>>,
 }
 
 impl Ajustes {
@@ -74,6 +81,8 @@ pub struct Vigentes {
     pub grabar: bool,
     /// El escáner se detiene solo en los contactos de los planes con `seguir = true`.
     pub seguir: bool,
+    /// Qué planes y turnos se barren (se elige en «BANDAS A BARRER»).
+    pub seleccion: Seleccion,
 }
 
 impl Vigentes {
@@ -87,6 +96,7 @@ impl Vigentes {
             umbral_db: cfg.deteccion.umbral_db,
             grabar: cfg.grabacion.activo,
             seguir: cfg.seguir.activo,
+            seleccion: Seleccion::default(),
         }
     }
 
@@ -100,6 +110,8 @@ impl Vigentes {
             umbral_db: a.umbral_db.filter(|u| u.is_finite()).map_or(self.umbral_db, |u| u.clamp(UMBRAL_DB.0, UMBRAL_DB.1)),
             grabar: a.grabar.unwrap_or(self.grabar),
             seguir: a.seguir.unwrap_or(self.seguir),
+            // Tal cual: quien conoce bandas.toml (el arranque) quita los nombres que ya no existen.
+            seleccion: if a.planes.is_some() || a.turnos.is_some() { Seleccion { planes: a.planes.clone(), turnos: a.turnos.clone() } } else { self.seleccion.clone() },
         }
     }
 
@@ -123,11 +135,13 @@ pub enum Fila {
     Umbral,
     Grabar,
     Seguir,
+    Bandas,
+    Sintonizador,
     Restablecer,
 }
 
-pub const FILAS: [Fila; 9] =
-    [Fila::Salida, Fila::Volumen, Fila::Probar, Fila::Rotacion, Fila::Idioma, Fila::Umbral, Fila::Grabar, Fila::Seguir, Fila::Restablecer];
+pub const FILAS: [Fila; 11] =
+    [Fila::Salida, Fila::Volumen, Fila::Probar, Fila::Rotacion, Fila::Idioma, Fila::Umbral, Fila::Grabar, Fila::Seguir, Fila::Bandas, Fila::Sintonizador, Fila::Restablecer];
 
 impl Fila {
     pub fn titulo(self) -> &'static str {
@@ -140,6 +154,8 @@ impl Fila {
             Fila::Umbral => "UMBRAL DE DETECCIÓN",
             Fila::Grabar => "GRABAR SEÑALES NUEVAS",
             Fila::Seguir => "SEGUIR CONTACTOS",
+            Fila::Bandas => "BANDAS A BARRER",
+            Fila::Sintonizador => "SINTONIZADOR MANUAL",
             Fila::Restablecer => "RESTABLECER",
         }
     }
@@ -154,13 +170,15 @@ impl Fila {
             Fila::Umbral => "Decibeles sobre el piso de ruido para dar una señal por presente. Más bajo ve señales débiles y también más ruido. Aplica desde el siguiente plan del barrido.",
             Fila::Grabar => "Al aparecer una señal nueva se guardan unos segundos de IQ para medirla. Apagado solo se anota que apareció. Aplica desde el siguiente plan.",
             Fila::Seguir => "Como un escáner de mano: al encontrar una señal en las bandas de voz (aérea, aficionados, marino, FRS) el receptor se queda en ella mientras haya señal y vuelve a barrer cuando calla. B la salta; X la excluye hasta cerrar. Lo que nunca calla se excluye solo. Aplica desde el siguiente plan.",
+            Fila::Bandas => "Enter abre la lista de planes y turnos para elegir cuáles se barren, con los modos rápidos TODO, SOLO AVIONES y SOLO ALERTAS. Aplica al empezar la siguiente vuelta, sin reiniciar.",
+            Fila::Sintonizador => "Enter abre el sintonizador (también con la tecla S): el receptor deja de barrer y la frecuencia se mueve a mano con las flechas o tecleándola. Tiene búsqueda de la siguiente señal, silenciador y memorias. B vuelve a barrer.",
             Fila::Restablecer => "Enter borra lo guardado y vuelve a los valores de bandas.toml.",
         }
     }
 
     /// Se ejecuta con Enter en vez de cambiarse con las flechas.
     pub fn es_accion(self) -> bool {
-        matches!(self, Fila::Probar | Fila::Restablecer)
+        matches!(self, Fila::Probar | Fila::Bandas | Fila::Sintonizador | Fila::Restablecer)
     }
 }
 
@@ -299,11 +317,45 @@ pub struct Panel {
     pub comando_audio: String,
     /// Por qué no se pudo guardar el último cambio.
     pub aviso: Option<String>,
+    /// Los planes y turnos que existen, para «BANDAS A BARRER».
+    pub oferta: Oferta,
+    /// La lista de bandas está abierta, con el cursor en este renglón (ver `items`).
+    pub lista: Option<usize>,
+    /// Por qué no se aceptó el último cambio de la lista (dejaría todo apagado).
+    pub aviso_lista: Option<String>,
+}
+
+/// Un modo rápido de «BANDAS A BARRER»: un atajo que pone la selección equivalente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rapido {
+    Todo,
+    Aviones,
+    Alertas,
+}
+
+impl Rapido {
+    pub fn titulo(self) -> &'static str {
+        match self {
+            Rapido::Todo => "TODO",
+            Rapido::Aviones => "SOLO AVIONES",
+            Rapido::Alertas => "SOLO ALERTAS",
+        }
+    }
+}
+
+/// Un renglón de la lista de bandas: los planes, los modos rápidos y los turnos, en ese orden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    /// Índice en `oferta.planes`.
+    Plan(usize),
+    Modo(Rapido),
+    /// Índice en `oferta.turnos`.
+    Turno(usize),
 }
 
 impl Panel {
     pub fn nuevo(ruta: PathBuf, guardados: Ajustes, base: Vigentes, vigentes: Vigentes, comando_audio: String) -> Panel {
-        Panel { ruta, guardados, base, vigentes, fila: 0, dispositivos: Vec::new(), comando_audio, aviso: None }
+        Panel { ruta, guardados, base, vigentes, fila: 0, dispositivos: Vec::new(), comando_audio, aviso: None, oferta: Oferta::default(), lista: None, aviso_lista: None }
     }
 
     pub fn actual(&self) -> Fila {
@@ -338,6 +390,8 @@ impl Panel {
             Fila::Umbral => format!("+{:.0} dB", v.umbral_db),
             Fila::Grabar => if v.grabar { "SÍ" } else { "NO" }.into(),
             Fila::Seguir => if v.seguir { "SÍ" } else { "NO" }.into(),
+            Fila::Bandas => self.oferta.resumen(&v.seleccion).unwrap_or_else(|| "TODO".into()),
+            Fila::Sintonizador => "ENTER".into(),
             Fila::Restablecer => "ENTER".into(),
         }
     }
@@ -382,7 +436,7 @@ impl Panel {
                 v.seguir = !v.seguir;
                 self.guardados.seguir = Some(v.seguir);
             }
-            Fila::Probar | Fila::Restablecer => return false,
+            Fila::Probar | Fila::Bandas | Fila::Sintonizador | Fila::Restablecer => return false,
         }
         if self.vigentes == antes {
             return false;
@@ -396,6 +450,121 @@ impl Panel {
         self.guardados = Ajustes::default();
         self.vigentes = self.base.clone();
         self.guardar();
+    }
+
+    /// Con los planes y turnos de `bandas.toml`, para que «BANDAS A BARRER» tenga qué listar.
+    pub fn con_oferta(mut self, oferta: Oferta) -> Panel {
+        self.oferta = oferta;
+        self
+    }
+
+    /// Los renglones de la lista de bandas, en el orden del cursor.
+    pub fn items(&self) -> Vec<Item> {
+        let planes = (0..self.oferta.planes.len()).map(Item::Plan);
+        let modos = [Rapido::Todo, Rapido::Aviones, Rapido::Alertas].map(Item::Modo);
+        planes.chain(modos).chain((0..self.oferta.turnos.len()).map(Item::Turno)).collect()
+    }
+
+    pub fn abrir_lista(&mut self) {
+        self.lista = Some(0);
+        self.aviso_lista = None;
+    }
+
+    pub fn cerrar_lista(&mut self) {
+        self.lista = None;
+        self.aviso_lista = None;
+    }
+
+    /// El renglón bajo el cursor de la lista de bandas.
+    pub fn item(&self) -> Option<Item> {
+        let items = self.items();
+        self.lista.map(|i| items[i.min(items.len() - 1)])
+    }
+
+    /// Sube o baja en la lista de bandas, con vuelta.
+    pub fn mover_lista(&mut self, pasos: i64) {
+        let n = self.items().len() as i64;
+        if let Some(i) = self.lista.as_mut() {
+            *i = (*i as i64 + pasos).rem_euclid(n) as usize;
+        }
+    }
+
+    /// Salta entre la columna de los planes y la de modos y turnos.
+    pub fn saltar_columna(&mut self) {
+        let planes = self.oferta.planes.len();
+        if let Some(i) = self.lista.as_mut() {
+            *i = if *i < planes { planes } else { 0 };
+        }
+    }
+
+    /// ¿Está marcado este renglón? Un modo rápido lo está si la selección es justo la suya.
+    pub fn marcado(&self, item: Item) -> bool {
+        let sel = &self.vigentes.seleccion;
+        match item {
+            Item::Plan(i) => sel.plan(&self.oferta.planes[i].nombre),
+            Item::Turno(i) => sel.turno(&self.oferta.turnos[i].nombre, self.oferta.turnos[i].de_fabrica),
+            Item::Modo(Rapido::Todo) => sel.es_todo(),
+            Item::Modo(Rapido::Aviones) => self.oferta.solo_aviones().is_ok_and(|s| self.oferta.normalizar(&s).0 == *sel),
+            Item::Modo(Rapido::Alertas) => self.oferta.solo_alertas().is_ok_and(|s| self.oferta.normalizar(&s).0 == *sel),
+        }
+    }
+
+    /// Enter o espacio en la lista: marca o desmarca el plan o el turno, o pone el modo rápido.
+    /// Devuelve si la selección cambió.
+    pub fn marcar(&mut self) -> bool {
+        let Some(item) = self.item() else { return false };
+        let sel = &self.vigentes.seleccion;
+        let nueva = match item {
+            Item::Plan(i) => Ok(self.oferta.alternar_plan(sel, &self.oferta.planes[i].nombre)),
+            Item::Turno(i) => Ok(self.oferta.alternar_turno(sel, &self.oferta.turnos[i].nombre)),
+            Item::Modo(m) => self.modo(m),
+        };
+        self.poner(nueva)
+    }
+
+    fn modo(&self, modo: Rapido) -> Result<Seleccion, String> {
+        match modo {
+            Rapido::Todo => Ok(Seleccion::default()),
+            Rapido::Aviones => self.oferta.solo_aviones(),
+            Rapido::Alertas => self.oferta.solo_alertas(),
+        }
+    }
+
+    /// Pone un modo rápido. Devuelve si la selección cambió.
+    pub fn modo_rapido(&mut self, modo: Rapido) -> bool {
+        let nueva = self.modo(modo);
+        self.poner(nueva)
+    }
+
+    /// Atajo: marca todos los planes (`true`) o ninguno. Los turnos no se tocan.
+    pub fn todas(&mut self, todas: bool) -> bool {
+        let nueva = Seleccion { planes: if todas { None } else { Some(Vec::new()) }, turnos: self.vigentes.seleccion.turnos.clone() };
+        self.poner(Ok(nueva))
+    }
+
+    /// Deja la selección nueva y la guarda. La que apagaría todo se rechaza con aviso y se
+    /// conserva la anterior.
+    fn poner(&mut self, nueva: Result<Seleccion, String>) -> bool {
+        let nueva = match nueva.map(|n| self.oferta.normalizar(&n).0) {
+            Ok(n) if self.oferta.vacia(&n) => Err("NO SE PUEDE DEJAR TODO APAGADO: se conserva la selección anterior.".to_string()),
+            otra => otra,
+        };
+        match nueva {
+            Err(aviso) => {
+                self.aviso_lista = Some(aviso);
+                false
+            }
+            Ok(n) => {
+                self.aviso_lista = None;
+                if n == self.vigentes.seleccion {
+                    return false;
+                }
+                (self.guardados.planes, self.guardados.turnos) = (n.planes.clone(), n.turnos.clone());
+                self.vigentes.seleccion = n;
+                self.guardar();
+                true
+            }
+        }
     }
 
     fn guardar(&mut self) {

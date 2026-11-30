@@ -44,7 +44,37 @@ Se acomoda a la pantalla que tenga: 16:9, 4:3, vertical, una barra ancha o una p
 |---|---|
 | ![Barra ancha](docs/capturas/muro-espectro-barra-1920x720.png) | ![Pantalla chica](docs/capturas/muro-contactos-800x480.png) |
 
-Teclas: `M` menú de señales · `C` ajustes · `B` volver a barrer · `A` audio · `T` terminal del agente · `Q` salir.
+Teclas: `M` menú de señales · `C` ajustes · `B` volver a barrer · `A` audio · `T` terminal del agente ·
+`E` exploración · `Q` salir.
+
+POSICIÓN sirve también cuando el GPS no tiene fix: enseña si el receptor manda tramas, qué satélites oye (cielo y
+tabla con su señal), el tipo de fix, la hora del GPS (y si cree que es 1980), el módulo y sus últimas tramas tal
+cual, para saber si falta cielo, antena o solo tiempo.
+
+Con el agente abierto, el panel TAREA lleva a **Dixie**, su mascota: un personaje dibujado con las piezas del muro
+que cambia de gesto según lo que el agente hace (escucha, analiza, anotó un hallazgo, duda, interferencia, alarma
+si falla el receptor, cierra el informe, duerme). Reacciona sola; el agente puede fijarle un gesto con
+`deck muro mascota <gesto>` (lista cerrada).
+
+## Modo exploración
+
+El agente del deck puede buscar señales por su cuenta un rato y dejar un informe. Lo arranca una persona (tecla `E`
+del muro, o `deck explorar --minutos 20 --tema "uhf"`); nunca arranca solo, porque gasta uso de la cuenta de Claude.
+
+- `deck escuchar <MHz> [--segundos N] [--ancha]`: `dogma` se queda en la frecuencia, graba IQ (SigMF, en
+  `~/dogma/escucha/`) y vuelve a barrer. Devuelve el análisis: presencia y ráfagas, nivel, ancho ocupado, modulación
+  (AM, FM angosta o ancha, portadora, ráfaga digital), desviación, subtono CTCSS, tonos, morse y «qué es probablemente».
+- `deck analizar <archivo>`: lo mismo sobre una grabación; acepta también el IQ crudo de `rtl_sdr`
+  (`--tasa 250000 --centro-mhz 466.8`). Solo lee dentro de la carpeta de escuchas.
+- `deck contactos`, `deck hallazgo`, `deck informe`: la base sin SQL libre, los hallazgos y el informe en Markdown
+  (`~/deck/informes/AAAA-MM-DD-HHMM-<tema>.md`).
+- `deck explorar --mostrar` enseña el encargo exacto que recibe el agente, sus permisos y la lista de decodificadores.
+
+Límites, en el código: el agente autónomo solo puede correr una orden de `deck` a la vez (lo revisa `deck guardia`
+antes de cada herramienta); no hay archivos ni red; un reloj lo corta al vencer el tiempo y al salir el receptor queda
+barriendo y hay informe (parcial si no cerró). De las comunicaciones privadas solo se guardan metadatos: el análisis
+nunca entrega audio, la voz solo se pasa a texto en radiodifusión y alertas, y no hay decodificadores de localizadores.
+Lo que se lee del aire (morse, RDS) sale marcado como dato. Sin radio: `sh pruebas/explorar_e2e.sh`.
 
 ## La web
 
@@ -61,6 +91,22 @@ receptor; solo acepta `GET`.
   muestra; se entra una vez con `http://<equipo>:8737/?f=<ficha>` y queda en una cookie.
 - Sin TLS: es para la red local. Abre el puerto en el cortafuegos solo a esa red.
 - Las grabaciones se demodulan al vuelo a WAV (FM ancha, FM angosta o AM según el plan).
+- **ANALIZAR** corre el análisis de `deck analizar` sobre lo ya grabado y muestra modulación, presencia, nivel, ancho,
+  subtono, morse y «probablemente es…». En cada grabación analiza sus 2 s; en el detalle de un contacto, la escucha
+  larga más reciente de esa frecuencia (carpeta `--escuchas`, de fábrica la de `[explorar] directorio`). Una escucha
+  nueva no se pide desde la web: `deck escuchar <MHz> --segundos 30` en el deck. De lo privado solo metadatos, y de
+  las escuchas la web no entrega audio.
+- **De fábrica no sale a internet.** En «Aviones», cada avión trae enlaces a sitios de rastreo (ADS-B Exchange,
+  airplanes.live, adsb.lol, FlightAware, Flightradar24) que abre tu navegador, no el deck. Dos opciones, apagadas,
+  hacen que el deck sí consulte fuera, siempre a un anfitrión fijo, por HTTPS (con `curl`), con caché y topes:
+  - `--datos-de-vuelos`: matrícula, tipo, operador y ruta habitual de los aviones oídos, de
+    [adsbdb.com](https://www.adsbdb.com) (`/api/avion/<ICAO>/ficha`; caché en `aviones-ficha.db` junto a la base).
+    Ese servicio ve la IP pública de donde esté el deck y qué aviones se le preguntan.
+  - `--mapa`: un mapa debajo de la traza, con teselas de © colaboradores de
+    [OpenStreetMap](https://www.openstreetmap.org/copyright) que baja y guarda el deck (`/mapa/<z>/<x>/<y>.png`;
+    caché en `mapa-teselas.db`, 64 MB). OpenStreetMap ve la IP pública y qué zona se mira.
+
+  Con el servicio: `sh servicio/instalar-web.sh --datos-de-vuelos --mapa` (y `--sin-datos-de-vuelos`, `--sin-mapa`).
 
 ## Equipo
 
@@ -156,7 +202,7 @@ flowchart LR
 | Decodificadores por turnos y sondas | `src/turnos.rs`, `src/sondas.rs`, `sondas/*.sh` |
 | Aviones (ADS-B): tramas, posición y país | `src/adsb.rs`, `src/adsb/simulada.rs` |
 | Señal fija, seguir y audio | `src/fija.rs`, `src/seguir.rs`, `src/audio.rs` |
-| Muro | `src/pantalla.rs`, `src/tablero.rs` |
+| Muro | `src/pantalla.rs`, `src/pantalla/` (POSICIÓN sin fix y la mascota), `src/mascota.rs`, `src/tablero.rs` |
 | Control y agente | `src/control.rs`, `src/memoria.rs`, `src/bin/deck.rs`, `servicio/agente/` |
 | Web | `src/web.rs`, `src/web/`, `src/bin/dogma-web.rs` |
 | Seguro del teclado (Pi 500+) | `src/candado.rs`, `src/bin/dogma-candado.rs` |

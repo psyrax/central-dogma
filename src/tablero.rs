@@ -216,6 +216,8 @@ pub struct BoletinVisto {
     /// Por qué no hay texto o audio, y qué hacer.
     pub nota: Option<String>,
     pub con_audio: bool,
+    /// ¿Se oyó el mensaje SAME entero? `si` | `sin-final` | `sin-inicio` | `no-aplica`.
+    pub completo: Option<String>,
 }
 
 /// Todo lo que la pantalla ALERTAS necesita: lo publica la escucha de los canales de alerta
@@ -238,6 +240,8 @@ pub struct EstadoAlerta {
     /// Segundos de cada escucha y cada cuántas vueltas toca (fuera del modo continuo).
     pub segundos: f64,
     pub cada: u64,
+    /// Si está, la escucha va por tiempo (minutos) y no por vueltas.
+    pub cada_min: Option<f64>,
     /// Última vez que el receptor estuvo en estos canales.
     pub ultima_escucha: Option<i64>,
     /// Última vez que alguno trajo portadora.
@@ -371,6 +375,45 @@ pub struct Estado {
     pub alerta: EstadoAlerta,
     /// Aviones oídos por ADS-B: los recientes y las cuentas de la sesión.
     pub aviones: EstadoAviones,
+    /// Escuchas a pedido (`deck escuchar`): la que espera, la que se graba y la última hecha.
+    pub escucha: EstadoEscucha,
+    /// «Seguir contactos» mientras dura una exploración: manda sobre `seguir` sin tocar lo
+    /// guardado en AJUSTES. `None` = vale lo del muro.
+    pub seguir_temporal: Option<bool>,
+    /// La mascota del agente: gesto fijado, reloj de la exploración y últimos hallazgos.
+    pub mascota: crate::mascota::EstadoMascota,
+}
+
+/// Una escucha pedida por el control: quedarse en una frecuencia y grabar unos segundos de IQ.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PedidoEscucha {
+    pub id: u64,
+    pub mhz: f64,
+    pub segundos: f64,
+    /// Grabar con ventana ancha (radiodifusión de FM) en vez de la angosta.
+    pub ancha: bool,
+}
+
+/// Una escucha ya grabada.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EscuchaHecha {
+    /// Ruta completa del `.sigmf-data`. La escribe dogma: no trae nada del aire.
+    pub archivo: String,
+    pub mhz: f64,
+    pub segundos: f64,
+    pub tasa_hz: f64,
+    pub bytes: u64,
+    /// El plan de bandas.toml al que pertenece la frecuencia.
+    pub plan: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EstadoEscucha {
+    pub ultimo_id: u64,
+    pub pendiente: Option<PedidoEscucha>,
+    pub en_curso: Option<PedidoEscucha>,
+    /// La última que terminó, bien o mal (el error dice qué hacer).
+    pub hecha: Option<(u64, Result<EscuchaHecha, String>)>,
 }
 
 /// Lo que el control le pide a la pantalla.
@@ -455,6 +498,22 @@ pub struct Tablero {
     despertar: Arc<Mutex<Option<Despertador>>>,
     /// La ganancia por plan. Aparte de `Estado` para no cambiarle la forma a quien lo arma entero.
     ganancia: Arc<Mutex<EstadoGanancia>>,
+    /// Qué se barre. También aparte de `Estado`, por lo mismo.
+    seleccion: Arc<Mutex<EstadoSeleccion>>,
+    /// El dial del sintonizador manual. Aparte de `Estado`, por lo mismo.
+    dial: Arc<Mutex<crate::sintonizador::Dial>>,
+}
+
+/// Qué planes y turnos se barren: lo que hay, lo elegido en AJUSTES y lo que pidió el control.
+#[derive(Debug, Clone, Default)]
+struct EstadoSeleccion {
+    oferta: crate::seleccion::Oferta,
+    /// Lo de AJUSTES (lo guardado).
+    guardada: crate::seleccion::Seleccion,
+    /// Lo pedido por el control (`solo …`): manda sin tocar lo guardado. `None` = vale lo de AJUSTES.
+    temporal: Option<crate::seleccion::Seleccion>,
+    /// Los planes vienen de `--plan`: en esta corrida la selección de planes no aplica.
+    planes_por_linea: bool,
 }
 
 fn candado<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -522,6 +581,7 @@ impl Tablero {
                 umbral_db: cfg.alerta.umbral_db,
                 segundos: cfg.alerta.segundos,
                 cada: cfg.alerta.cada,
+                cada_min: cfg.alerta.cada_min,
                 ..Default::default()
             },
             aviones: cfg
@@ -530,8 +590,22 @@ impl Tablero {
                 .find(|t| t.formato == crate::bandas::Formato::Adsb)
                 .map(|t| EstadoAviones { activo: t.activo, decodificador: crate::adsb::decodificador_de(&t.comando), segundos: t.segundos, cada: t.cada, ..Default::default() })
                 .unwrap_or_default(),
+            escucha: EstadoEscucha::default(),
+            seguir_temporal: None,
+            mascota: Default::default(),
         };
-        Tablero { estado: Arc::new(Mutex::new(estado)), despertar: Arc::new(Mutex::new(None)), ganancia: Default::default() }
+        let seleccion = EstadoSeleccion { oferta: crate::seleccion::Oferta::de(cfg), ..Default::default() };
+        // El dial arranca a media banda del primer plan, con el silenciador en el umbral de
+        // detección: lo que no se daría por señal, no suena.
+        let mut dial = crate::sintonizador::Dial::nuevo(seleccion.oferta.planes.first().map_or(100.0, |p| ((p.inicio_mhz + p.fin_mhz) / 2.0).round()));
+        dial.silenciador_db = ((cfg.deteccion.umbral_db / crate::sintonizador::SILENCIADOR_PASO_DB).round() * crate::sintonizador::SILENCIADOR_PASO_DB).clamp(0.0, crate::sintonizador::SILENCIADOR_MAX_DB);
+        Tablero {
+            estado: Arc::new(Mutex::new(estado)),
+            despertar: Arc::new(Mutex::new(None)),
+            ganancia: Default::default(),
+            seleccion: Arc::new(Mutex::new(seleccion)),
+            dial: Arc::new(Mutex::new(dial)),
+        }
     }
 
     /// La pantalla deja aquí cómo pedir que se redibuje dentro de cierto plazo.
@@ -742,6 +816,15 @@ impl Tablero {
     /// Pide quedarse en una señal (o, con `None`, volver a barrer). El motor lo atiende al
     /// terminar el plan en curso.
     pub fn fijar(&self, senal: Option<Senal>) {
+        // Fijar o soltar por cualquier otro camino (menú, control, B) saca al muro del sintonizador.
+        {
+            let mut d = candado(&self.dial);
+            (d.activo, d.busqueda, d.buscando) = (false, None, false);
+        }
+        self.fijar_objetivo(senal);
+    }
+
+    fn fijar_objetivo(&self, senal: Option<Senal>) {
         self.cambiar(PRONTO, |e| {
             // Soltar la señal apaga el sonido; cambiar de una a otra lo conserva. Con una señal
             // seguida es al revés: saltarla (B) conserva el sonido para la siguiente, y fijar a
@@ -760,7 +843,8 @@ impl Tablero {
     }
 
     pub fn seguir_activo(&self) -> bool {
-        candado(&self.estado).seguir
+        let e = candado(&self.estado);
+        e.seguir_temporal.unwrap_or(e.seguir)
     }
 
     /// El escáner se detiene solo en un contacto. No pisa una señal que ya esté pedida.
@@ -851,6 +935,7 @@ impl Tablero {
             e.grabar = v.grabar;
             e.seguir = v.seguir;
         });
+        self.seleccionar(&v.seleccion);
     }
 
     pub fn umbral_db(&self) -> f32 {
@@ -863,7 +948,7 @@ impl Tablero {
         let e = candado(&self.estado);
         cfg.deteccion.umbral_db = e.umbral_db;
         cfg.grabacion.activo = e.grabar;
-        cfg.seguir.activo = e.seguir;
+        cfg.seguir.activo = e.seguir_temporal.unwrap_or(e.seguir);
         cfg
     }
 
@@ -1147,6 +1232,182 @@ impl Tablero {
 
     pub fn equipo(&self, equipo: Equipo) {
         self.cambiar(LUEGO, |e| e.equipo = equipo);
+    }
+
+    /// Pide una escucha. Una a la vez: si hay otra esperando o grabándose, no se acepta.
+    pub fn escucha_pedir(&self, mhz: f64, segundos: f64, ancha: bool) -> Result<u64, String> {
+        let mut e = candado(&self.estado);
+        if let Some(p) = e.escucha.pendiente.as_ref().or(e.escucha.en_curso.as_ref()) {
+            return Err(format!("ya hay una escucha en curso (la {} en {} MHz): espera a que termine", p.id, p.mhz));
+        }
+        e.escucha.ultimo_id += 1;
+        let id = e.escucha.ultimo_id;
+        e.escucha.pendiente = Some(PedidoEscucha { id, mhz, segundos, ancha });
+        Ok(id)
+    }
+
+    /// Hay una escucha esperando al receptor.
+    pub fn escucha_pendiente(&self) -> bool {
+        candado(&self.estado).escucha.pendiente.is_some()
+    }
+
+    /// El motor toma la escucha pendiente para grabarla.
+    pub fn escucha_tomar(&self) -> Option<PedidoEscucha> {
+        let mut e = candado(&self.estado);
+        let p = e.escucha.pendiente.take()?;
+        e.escucha.en_curso = Some(p.clone());
+        Some(p)
+    }
+
+    /// El motor dice cómo acabó la escucha que tomó.
+    pub fn escucha_terminar(&self, id: u64, resultado: Result<EscuchaHecha, String>) {
+        self.cambiar(PRONTO, |e| {
+            e.escucha.en_curso = None;
+            e.escucha.hecha = Some((id, resultado));
+        });
+    }
+
+    /// Enciende o apaga «seguir contactos» solo por ahora (una exploración), sin tocar lo que
+    /// está guardado en AJUSTES. Con `None` vuelve a valer lo del muro.
+    pub fn seguir_temporal(&self, valor: Option<bool>) {
+        self.cambiar(PRONTO, |e| e.seguir_temporal = valor);
+    }
+
+    // ------------------------------------------------------------ sintonizador manual
+
+    pub fn dial(&self) -> crate::sintonizador::Dial {
+        candado(&self.dial).clone()
+    }
+
+    /// Entra al sintonizador (o, si ya está, va a `mhz`). Sin frecuencia arranca donde estaba el
+    /// dial, o en la señal fija que hubiera. Devuelve dónde quedó; fuera del receptor no se mueve.
+    pub fn sintonizar(&self, mhz: Option<f64>) -> Result<f64, String> {
+        let fijada = self.objetivo().map(|s| s.mhz);
+        {
+            let mut d = candado(&self.dial);
+            match mhz {
+                Some(m) => d.ir(m)?,
+                None if !d.activo => drop(fijada.map(|f| d.ir(f))),
+                None => {}
+            }
+            d.activo = true;
+        }
+        self.dial_con(|_| ());
+        Ok(self.dial().mhz)
+    }
+
+    /// Cambia el dial (girar, teclear, modo, silenciador) y, si con eso cambió la señal, deja al
+    /// receptor en la nueva. El sonido pedido se conserva de una frecuencia a otra.
+    pub fn dial_con(&self, f: impl FnOnce(&mut crate::sintonizador::Dial)) {
+        let oferta = self.oferta();
+        let senal = {
+            let mut d = candado(&self.dial);
+            f(&mut d);
+            d.activo.then(|| d.senal(&oferta))
+        };
+        match senal {
+            Some(s) if self.objetivo().as_ref() != Some(&s) => self.fijar_objetivo(Some(s)),
+            _ => self.cambiar(PRONTO, |_| ()),
+        }
+    }
+
+    /// Hay una búsqueda del sintonizador esperando al receptor.
+    pub fn busqueda_pendiente(&self) -> bool {
+        let d = candado(&self.dial);
+        d.activo && d.busqueda.is_some()
+    }
+
+    /// El motor toma la búsqueda pedida: +1 hacia arriba, −1 hacia abajo.
+    pub fn busqueda_tomar(&self) -> Option<i8> {
+        let mut d = candado(&self.dial);
+        let direccion = d.busqueda.take().filter(|_| d.activo)?;
+        d.buscando = true;
+        Some(direccion)
+    }
+
+    /// El motor dice dónde está la siguiente señal (Hz) o por qué el dial se queda donde está.
+    pub fn busqueda_resultado(&self, hallada: Result<f64, String>) {
+        self.dial_con(|d| {
+            d.buscando = false;
+            match hallada {
+                Ok(hz) => drop(d.ir(hz / 1e6)),
+                Err(aviso) => d.aviso = Some(aviso),
+            }
+        });
+    }
+
+    /// ¿Se calla el sonido de la señal fija? En el sintonizador decide su silenciador (el nivel
+    /// sobre el piso de la última lectura); fuera de él, lo de siempre: la voz se calla sin
+    /// señal y la radiodifusión suena siempre.
+    pub fn silenciado(&self, presente: bool, radiodifusion: bool) -> bool {
+        let d = self.dial();
+        if d.activo {
+            d.calla(candado(&self.estado).fija.as_ref().map_or(f32::NAN, |f| f.sobre_piso_db))
+        } else {
+            !radiodifusion && !presente
+        }
+    }
+
+    // ------------------------------------------------------------ qué se barre
+
+    /// Los planes y turnos que existen en `bandas.toml`.
+    pub fn oferta(&self) -> crate::seleccion::Oferta {
+        candado(&self.seleccion).oferta.clone()
+    }
+
+    /// Lo elegido en AJUSTES. Si cambia, lo que hubiera pedido el control deja de valer: manda
+    /// quien está frente al muro.
+    pub fn seleccionar(&self, sel: &crate::seleccion::Seleccion) {
+        let mut s = candado(&self.seleccion);
+        if s.guardada != *sel {
+            s.guardada = sel.clone();
+            s.temporal = None;
+        }
+    }
+
+    /// La selección por el control (`solo …`), sin tocar lo guardado en AJUSTES. Con `None`
+    /// vuelve a valer lo del muro. La que dejaría todo apagado se rechaza.
+    pub fn seleccion_temporal(&self, sel: Option<crate::seleccion::Seleccion>) -> Result<(), String> {
+        let mut s = candado(&self.seleccion);
+        if sel.as_ref().is_some_and(|x| s.oferta.vacia(x)) {
+            return Err("esa selección dejaría todo apagado: no se acepta".into());
+        }
+        s.temporal = sel;
+        Ok(())
+    }
+
+    /// Lo que el motor barre de verdad: lo del control si lo hay; si no, lo de AJUSTES.
+    pub fn seleccion_vigente(&self) -> crate::seleccion::Seleccion {
+        let s = candado(&self.seleccion);
+        let mut sel = s.temporal.clone().unwrap_or_else(|| s.guardada.clone());
+        if s.planes_por_linea {
+            sel.planes = None;
+        }
+        sel
+    }
+
+    /// (lo de AJUSTES, lo que pidió el control).
+    pub fn selecciones(&self) -> (crate::seleccion::Seleccion, Option<crate::seleccion::Seleccion>) {
+        let s = candado(&self.seleccion);
+        (s.guardada.clone(), s.temporal.clone())
+    }
+
+    /// El motor avisa que los planes de esta corrida vienen de `--plan`.
+    pub fn planes_por_linea(&self) {
+        candado(&self.seleccion).planes_por_linea = true;
+    }
+
+    /// Lo que la cabecera dice cuando no se barre todo.
+    pub fn resumen_seleccion(&self) -> Option<String> {
+        let sel = self.seleccion_vigente();
+        candado(&self.seleccion).oferta.resumen(&sel)
+    }
+
+    /// Cambia lo que el muro sabe de la mascota del agente (gesto fijado, exploración, hallazgos).
+    pub fn mascota<R>(&self, f: impl FnOnce(&mut crate::mascota::EstadoMascota) -> R) -> R {
+        let mut r = None;
+        self.cambiar(PRONTO, |e| r = Some(f(&mut e.mascota)));
+        r.expect("cambiar siempre corre su función")
     }
 }
 

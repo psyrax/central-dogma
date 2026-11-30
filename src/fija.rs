@@ -120,8 +120,19 @@ pub fn estancias_con(
     let mut lecturas = 0u64;
     let mut hechas = Vec::new();
     while let Some(senal) = tablero.objetivo() {
-        if parar.load(Ordering::SeqCst) {
+        if parar.load(Ordering::SeqCst) || tablero.escucha_pendiente() {
             break;
+        }
+        // El sintonizador pidió ir a la siguiente señal: se barre su plan desde aquí y el dial
+        // salta a lo que se encuentre (o se queda, con el porqué).
+        if let Some(direccion) = tablero.busqueda_tomar() {
+            al_fijar(fuente, &senal)?;
+            let hallada = crate::sintonizador::buscar(fuente, cfg, senal.hz(), direccion);
+            if hallada.is_err() {
+                tablero.busqueda_resultado(Err("la búsqueda se interrumpió: falló el receptor".into()));
+            }
+            tablero.busqueda_resultado(hallada?);
+            continue;
         }
         al_fijar(fuente, &senal)?;
         let v = ventana(&senal, fuente.tasa());
@@ -140,7 +151,8 @@ pub fn estancias_con(
         let inicio_ts = crate::registro::ahora();
         let mut bitacora =
             Bitacora { senal: &senal, impreso: Instant::now(), vigia: seguida.then(|| Vigia::nuevo(&cfg.seguir, Instant::now())), salida: None };
-        let sigue = || !parar.load(Ordering::SeqCst) && tablero.objetivo().as_ref() == Some(&senal);
+        // Una escucha a pedido (`deck escuchar`) necesita el receptor: se sale, el motor la graba y vuelve aquí.
+        let sigue = || !parar.load(Ordering::SeqCst) && !tablero.escucha_pendiente() && !tablero.busqueda_pendiente() && tablero.objetivo().as_ref() == Some(&senal);
         while sigue() {
             if tablero.audio_pedido().0 {
                 match Modo::de(&senal) {
@@ -268,7 +280,8 @@ fn oir(
             }
         }
         // En voz, sin señal solo hay ruido fuerte: se calla. La FM de radiodifusión suena siempre.
-        let silencio = modo != Modo::Wfm && !presente;
+        // En el sintonizador manual decide su silenciador.
+        let silencio = tablero.silenciado(presente, modo == Modo::Wfm);
         salida.escribir(&demod.procesar(&muestras, volumen, silencio))?;
     }
 }

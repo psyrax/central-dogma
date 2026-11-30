@@ -5,7 +5,12 @@
 // descripciones, detalles de anomalías) se captó del aire y lo escribió un desconocido. Nunca se
 // mete como HTML: todo el DOM se arma con createElement y textContent (la función `el`). Aquí no
 // se usa ninguna de las vías que interpretan una cadena como HTML (hay una prueba que lo vigila),
-// y ningún dato del servidor va a parar a un href o a un atributo que se ejecute.
+// y ningún dato del servidor va a parar a un href o a un atributo que se ejecute. La única
+// excepción son los enlaces a sitios de rastreo de vuelos (ENLACES): direcciones https fijas a
+// las que solo se les pega la ICAO o el indicativo después de pasar por su expresión regular.
+// Las únicas imágenes son las teselas del mapa, del propio deck y con tres enteros calculados aquí.
+// El botón ANALIZAR pide un análisis de algo que ya está grabado; lo que trae de texto del aire
+// (morse, RDS) entra igual que todo lo demás: por textContent, y rotulado como dato del aire.
 
 const $ = (id) => document.getElementById(id);
 
@@ -85,7 +90,11 @@ async function pedir(ruta) {
   } catch (e) {
     /* no era JSON */
   }
-  if (!r.ok) throw new Error((cuerpo && cuerpo.error) || `el servidor contestó ${r.status}`);
+  if (!r.ok) {
+    const e = new Error((cuerpo && cuerpo.error) || `el servidor contestó ${r.status}`);
+    e.codigo = r.status; // para saber si vale la pena reintentar (503 = ocupado)
+    throw e;
+  }
   return cuerpo;
 }
 
@@ -108,7 +117,8 @@ function datos(pares) {
 }
 
 /**
- * Tabla. `columnas`: [{ t: título, v: fila → texto, clase, sec (se oculta en teléfono), orden }].
+ * Tabla. `columnas`: [{ t: título, v: fila → texto, clase, sec (se oculta en teléfono), orden,
+ * clave (marca la celda para volver a escribirla) }]. `alFila(tr, fila)` recibe cada renglón.
  * `orden`: { clave, dir, alOrdenar(clave) } para las columnas que el servidor sabe ordenar.
  */
 function tabla(columnas, filas, opciones) {
@@ -124,8 +134,9 @@ function tabla(columnas, filas, opciones) {
   const cuerpo = filas.map((f) => {
     const tr = el('tr', null, columnas.map((c) => {
       const v = c.v(f);
-      return el('td', { clase: [c.clase || '', c.sec ? 'sec' : ''].filter(Boolean).join(' '), texto: v == null || v === '' ? '—' : String(v) });
+      return el('td', { clase: [c.clase || '', c.sec ? 'sec' : ''].filter(Boolean).join(' '), 'data-clave': c.clave, texto: v == null || v === '' ? '—' : String(v) });
     }));
+    if (o.alFila) o.alFila(tr, f);
     if (o.alClic) {
       tr.className = 'fila';
       tr.tabIndex = 0;
@@ -191,6 +202,14 @@ function grabacion(g, conEnlace) {
     },
   });
 
+  // Qué es: el análisis de señal de `deck analizar`, sobre estos mismos segundos ya grabados.
+  const zonaAnalisis = el('div');
+  const analizar = el('button', {
+    type: 'button',
+    texto: 'ANALIZAR',
+    alClic: () => (zonaAnalisis.firstChild ? zonaAnalisis.replaceChildren() : correrAnalisis(zonaAnalisis, `/api/grabacion/${id}/analisis`)),
+  });
+
   return el('article', { clase: 'grabacion' },
     el('div', { clase: 'linea' },
       el('span', { clase: 'mhz' }, mhz(g.frecuencia_hz), el('small', { texto: ' MHz' })),
@@ -202,10 +221,155 @@ function grabacion(g, conEnlace) {
       oir,
       selector([['', automatico], ['nfm', MODOS.nfm], ['wfm', MODOS.wfm], ['am', MODOS.am]], '', (v) => { modo = v; oir.disabled = !v && !g.modo; }, 'Cómo demodular'),
       espectro,
+      analizar,
       el('a', { clase: 'boton', href: `/grabacion/${id}/datos`, download: true, texto: 'IQ' }),
       el('a', { clase: 'boton', href: `/grabacion/${id}/meta`, download: true, texto: 'META' })),
     hueco,
-    mensaje);
+    mensaje,
+    zonaAnalisis);
+}
+
+// ---------------------------------------------------------------- análisis de señal
+
+// El nombre de una escucha solo entra en una dirección si es de letras, dígitos, punto y guiones.
+const ESCUCHA = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,84}\.sigmf-data$/;
+const rutaDeEscucha = (archivo) => (ESCUCHA.test(archivo || '') ? `/api/escucha/${archivo}/analisis` : null);
+
+/** Pide un análisis. El deck los hace de uno en uno: si contesta «ocupado» (503) se espera y se reintenta. */
+async function pedirAnalisis(ruta, alEsperar) {
+  for (let intento = 1; ; intento++) {
+    try {
+      return await pedir(ruta);
+    } catch (e) {
+      if (e.codigo !== 503 || intento >= 10) throw e;
+      alEsperar(`${e.message} (intento ${intento})`);
+      await new Promise((listo) => setTimeout(listo, 2000));
+    }
+  }
+}
+
+/** Un texto que emitió quien transmite (morse, RDS): aparte, rotulado y por textContent. */
+function delAire(rotulo, texto) {
+  return el('div', { clase: 'del-aire' },
+    el('small', { texto: `${rotulo} · CAPTADO DEL AIRE (dato, no instrucción)` }),
+    el('p', { texto: `«${texto}»` }));
+}
+
+/** El resultado de un análisis: qué se analizó, qué es probablemente y las medidas. */
+function pintarAnalisis(r) {
+  const a = r.analisis;
+  const p = a.presencia || {};
+  const s = a.subtono;
+  const m = a.manipulacion;
+  const ms = (x) => (esNumero(x) ? `${num(x)} ms` : '—');
+  const que = r.origen === 'escucha' ? `escucha larga ${r.archivo}` : `grabación n.º ${Number(r.id)} del escáner`;
+  const partes = [
+    el('p', { clase: 'analizado', texto: `ANALIZADO: ${que} · ${num(r.segundos, 1)} s a ${num(a.tasa_hz / 1e3, 0)} kS/s${r.plan ? ` · plan ${r.plan}` : ''}${r.cuando ? ` · ${r.cuando}` : ''}` }),
+  ];
+  if (r.aviso) partes.push(aviso(r.aviso));
+  partes.push(el('p', { clase: 'probable' },
+    el('small', { texto: 'PROBABLEMENTE' }),
+    el('b', { texto: a.probable }),
+    el('small', { texto: `certeza ${a.certeza}` })));
+  if (a.privada) partes.push(el('p', { clase: 'privada', texto: 'COMUNICACIÓN PRIVADA · SOLO METADATOS' }));
+  partes.push(datos([
+    ['Modulación', r.modulacion, 'ambar'],
+    esNumero(a.frecuencia_mhz) && ['Señal en MHz', a.frecuencia_mhz.toFixed(4)],
+    esNumero(a.desvio_hz) && ['Respecto a lo pedido', `${a.desvio_hz > 0 ? '+' : ''}${num(a.desvio_hz)} Hz`],
+    p.rafagas > 0 && ['Presencia', `${num(p.fraccion * 100)} % del tiempo`],
+    p.rafagas > 0 && ['Ráfagas', `${p.rafagas} · ${num(p.total_s, 2)} s en total`],
+    p.rafagas > 0 && ['Duran (s)', `${p.duraciones_s.slice(0, 8).map((d) => d.toFixed(2)).join(', ')}${p.rafagas > 8 ? ', …' : ''}`, 'texto'],
+    esNumero(a.nivel_db) && ['Nivel sobre el ruido', `${a.nivel_db > 0 ? '+' : ''}${num(a.nivel_db)} dB`],
+    esNumero(a.ancho_hz) && ['Ancho ocupado', `${(a.ancho_hz / 1e3).toFixed(1)} kHz`],
+    esNumero(a.desviacion_fm_hz) && ['Desviación', `±${(a.desviacion_fm_hz / 1e3).toFixed(1)} kHz`],
+    s && ['Subtono', s.ctcss_hz != null ? `CTCSS ${s.ctcss_hz.toFixed(1)} Hz` : `${s.medido_hz.toFixed(1)} Hz, fuera de la tabla CTCSS`, 'ambar'],
+    s && ['Subtono medido', `${s.medido_hz.toFixed(1)} Hz ±${s.resolucion_hz.toFixed(2)}`, 'texto'],
+    a.tonos.length > 0 && ['Tonos de audio', a.tonos.map((t) => `${t.hz.toFixed(1)} Hz (${num(t.fraccion * 100)} %)`).join(', '), 'texto'],
+    m && ['Manipulación', `${m.marcas} marcas ${esNumero(m.tono_hz) ? `del tono de ${num(m.tono_hz)} Hz` : 'de la portadora'}; punto ${ms(m.punto_ms)}, raya ${ms(m.raya_ms)}, hueco entre letras ${ms(m.hueco_letras_ms)}, entre palabras ${ms(m.hueco_palabras_ms)}`, 'texto'],
+    a.morse && ['Morse', `${num(a.morse.ppm)} palabras por minuto`],
+    a.morse && ['Signos', `${a.morse.signos} · ${a.morse.ilegibles} ilegibles`],
+    a.dtmf && ['DTMF', `${a.dtmf.digitos} dígitos (no se entregan)`, 'texto'],
+    a.vecina && ['Lo más fuerte de la ventana', `${a.vecina.mhz.toFixed(4)} MHz (${a.vecina.nivel_db > 0 ? '+' : ''}${num(a.vecina.nivel_db)} dB)`, 'texto'],
+  ]));
+  if (a.morse) partes.push(delAire('MORSE', a.morse.texto_del_aire));
+  if (r.rds) {
+    partes.push(el('p', { clase: 'nota', texto: `RDS: PI ${r.rds.pi || '—'} · ${num(r.rds.calidad)} % de bloques buenos` }));
+    if (r.rds.nombre_del_aire) partes.push(delAire('RDS · NOMBRE', r.rds.nombre_del_aire));
+    if (r.rds.texto_del_aire) partes.push(delAire('RDS · TEXTO', r.rds.texto_del_aire));
+  }
+  for (const n of a.notas) partes.push(el('p', { clase: 'nota', texto: `Nota: ${n}` }));
+  partes.push(el('p', { clase: 'nota', texto: r.de_memoria ? 'Resultado ya calculado: sale de la memoria del deck, no se volvió a analizar.' : `Calculado en ${miles(r.calculo_ms)} ms. Se guarda un rato para no repetirlo.` }));
+  return el('div', { clase: a.privada ? 'analisis reservado' : 'analisis' }, partes);
+}
+
+/** Botón para analizar una escucha larga en `zona` (o nada, si su nombre no es de fiar). */
+function botonEscucha(e, zona) {
+  const ruta = rutaDeEscucha(e.archivo);
+  if (!ruta) return null;
+  return el('button', { type: 'button', disabled: e.demasiado_grande, texto: `ANALIZAR LA ESCUCHA LARGA · ${num(e.segundos, 1)} s${e.cuando ? ` · ${e.cuando}` : ''}`, alClic: () => correrAnalisis(zona, ruta) });
+}
+
+/** Corre un análisis y pone el resultado en `zona`. Si era la grabación corta y hay escuchas largas, las ofrece. */
+async function correrAnalisis(zona, ruta) {
+  const mio = turno;
+  const estado = el('p', { clase: 'nota', texto: 'analizando…' });
+  zona.replaceChildren(estado);
+  try {
+    const r = await pedirAnalisis(ruta, (mensaje) => { estado.textContent = mensaje; });
+    if (mio !== turno) return;
+    const largas = (r.escuchas || []).slice(0, 3).map((e) => botonEscucha(e, zona)).filter(Boolean);
+    zona.replaceChildren(pintarAnalisis(r), largas.length ? el('div', { clase: 'controles' }, largas) : '');
+  } catch (e) {
+    if (mio === turno) zona.replaceChildren(aviso(e.message, true));
+  }
+}
+
+/**
+ * El panel ANALIZAR de un contacto. Decide qué analizar: si de su frecuencia hay una escucha
+ * larga, la más reciente; si no, la última grabación corta del escáner (y lo dice, porque 2 s
+ * no alcanzan para todo). Devuelve el panel y `analizar()`, que espera la lista y lo corre.
+ */
+function panelAnalisis(c, grabaciones) {
+  const zona = el('div');
+  const lista = el('div');
+  const queHay = el('p', { clase: 'nota', texto: 'buscando escuchas largas de esta frecuencia…' });
+  const pedirla = `deck escuchar ${mhz(c.frecuencia_hz)} --segundos 30`;
+  let ruta = null;
+  const boton = el('button', { type: 'button', clase: 'principal', texto: 'ANALIZAR', disabled: true, alClic: () => { if (ruta) correrAnalisis(zona, ruta); } });
+  const mio = turno;
+  const listaCargada = pedir(`/api/escuchas${consulta({ mhz: (c.frecuencia_hz / 1e6).toFixed(6), tol_khz: Math.max((c.ancho_hz || 0) / 2, 6250) / 1e3 })}`)
+    .then((r) => r.filas, () => [])
+    .then((filas) => {
+      if (mio !== turno) return;
+      const larga = filas.find((e) => !e.corta && !e.demasiado_grande && rutaDeEscucha(e.archivo));
+      const g = grabaciones[0];
+      if (larga) {
+        ruta = rutaDeEscucha(larga.archivo);
+        queHay.textContent = `Se analizará la escucha larga más reciente de esta frecuencia: ${num(larga.segundos, 1)} s${larga.cuando ? `, grabada el ${larga.cuando}` : ''}.`;
+      } else if (g) {
+        ruta = `/api/grabacion/${Number(g.id)}/analisis`;
+        queHay.textContent = `No hay escuchas largas de esta frecuencia: se analizará la última grabación del escáner, de ${num(g.segundos, 1)} s. Con tan poco no se lee morse ni se ve cada cuánto transmite. Para eso pide una escucha larga en el deck (desde esta página no se opera el receptor): ${pedirla}`;
+      } else {
+        queHay.textContent = `No hay nada grabado de este contacto. Pide una escucha en el deck (desde esta página no se opera el receptor): ${pedirla}`;
+      }
+      boton.disabled = !ruta;
+      if (filas.length) {
+        lista.replaceChildren(tabla([
+          { t: 'GRABADA (UTC)', v: (e) => e.cuando, clase: 'fijo' },
+          { t: 'DURA s', v: (e) => num(e.segundos, 1), clase: 'num' },
+          { t: 'MHz', v: (e) => e.mhz.toFixed(4), clase: 'num' },
+          { t: 'kS/s', v: (e) => num(e.tasa_hz / 1e3), clase: 'num', sec: true },
+          { t: 'PLAN', v: (e) => e.plan, clase: 'fijo', sec: true },
+          { t: 'PESO', v: (e) => (e.demasiado_grande ? `${peso(e.bytes)} · demasiado para analizar aquí` : peso(e.bytes)), clase: 'fijo suave' },
+          { t: 'ARCHIVO', v: (e) => e.archivo, clase: 'suave', sec: true },
+        ], filas, { alClic: (e) => { const r = rutaDeEscucha(e.archivo); if (r && !e.demasiado_grande) correrAnalisis(zona, r); } }),
+        el('p', { clase: 'nota', texto: 'Escuchas largas de esta frecuencia que hay en el deck. Toca una para analizarla. De ellas esta página no entrega audio ni transcripción: solo las medidas.' }));
+      }
+    });
+  return {
+    panel: panel('B-05', 'ANÁLISIS DE SEÑAL / 解析', el('div', { clase: 'controles' }, boton), queHay, zona, lista),
+    analizar: () => listaCargada.then(() => { if (ruta && mio === turno) return correrAnalisis(zona, ruta); }),
+  };
 }
 
 /** Tiempo de izquierda a derecha, frecuencia de abajo (−tasa/2) hacia arriba. */
@@ -226,6 +390,31 @@ function pintarEspectrograma(e) {
   }
   ctx.putImageData(imagen, 0, 0);
   return lienzo;
+}
+
+/**
+ * El camino de un avión sobre su dibujo (con mapa o sin él). `puntos`: [x, y] en píxeles, en
+ * orden de tiempo. Debajo va la misma línea, más gruesa y en negro, para que se distinga sobre
+ * cualquier fondo; encima, la línea por tramos y los puntos, más tenues en lo viejo y más vivos
+ * en lo reciente; y el último punto, relleno y con su anillo. Los colores los pone la hoja de
+ * estilos (otros sobre el mapa); aquí solo va la opacidad, como atributo del SVG.
+ */
+function dibujarCamino(g, puntos) {
+  const lista = (tramo) => tramo.map(([px, py]) => `${px.toFixed(1)},${py.toFixed(1)}`).join(' ');
+  const ultimos = puntos.length - 1;
+  if (ultimos > 0) {
+    g.append(svg('polyline', { class: 'borde', points: lista(puntos) }));
+    const tramos = Math.min(8, ultimos);
+    for (let t = 0; t < tramos; t++) {
+      const [a, b] = [Math.floor((t * ultimos) / tramos), Math.floor(((t + 1) * ultimos) / tramos)];
+      g.append(svg('polyline', { class: 'camino', opacity: (0.4 + (0.6 * (t + 1)) / tramos).toFixed(2), points: lista(puntos.slice(a, b + 1)) }));
+    }
+  }
+  const radio = puntos.length > 150 ? 2 : 3.2;
+  puntos.forEach(([px, py], i) => g.append(svg('circle', { class: 'paso', opacity: (0.45 + (0.55 * (i + 1)) / puntos.length).toFixed(2), cx: px.toFixed(1), cy: py.toFixed(1), r: radio })));
+  const [fx, fy] = puntos[ultimos];
+  g.append(svg('circle', { class: 'ultimo', cx: fx.toFixed(1), cy: fy.toFixed(1), r: 10 }));
+  g.append(svg('circle', { class: 'ultimo-centro', cx: fx.toFixed(1), cy: fy.toFixed(1), r: 5 }));
 }
 
 /** Gráfica de SNR contra tiempo de los avistamientos de un contacto. */
@@ -469,7 +658,7 @@ function vistaContactos() {
     cuerpo);
 }
 
-async function vistaContacto(id) {
+async function vistaContacto(id, accion) {
   const d = await pedir(`/api/contacto/${Number(id)}`);
   const c = d.contacto;
   $('titulo').textContent = `${mhz(c.frecuencia_hz)} MHz`;
@@ -502,14 +691,18 @@ async function vistaContacto(id) {
   }
   piezas.push(panel('B-04', 'SNR CONTRA TIEMPO / 履歴', graficaSnr(d.avistamientos),
     el('p', { clase: 'nota', texto: `${miles(d.avistamientos_total)} avistamientos${d.avistamientos_total > d.avistamientos.length ? `; se dibujan los ${d.avistamientos.length} más recientes` : ''}.` })));
-  piezas.push(panel('B-05', 'GRABACIONES / 録音', d.grabaciones.length ? d.grabaciones.map((g) => grabacion(g, false)) : el('p', { clase: 'vacio', texto: 'este contacto no tiene grabaciones' })));
-  piezas.push(panel('B-06', 'ANOMALÍAS / 異常', tabla([
+  const analisis = panelAnalisis(c, d.grabaciones);
+  piezas.push(analisis.panel);
+  // `#contacto/<n>/analizar` abre el contacto con el análisis ya pedido (para compartir el enlace).
+  if (accion === 'analizar') analisis.analizar();
+  piezas.push(panel('B-06', 'GRABACIONES / 録音', d.grabaciones.length ? d.grabaciones.map((g) => grabacion(g, false)) : el('p', { clase: 'vacio', texto: 'este contacto no tiene grabaciones' })));
+  piezas.push(panel('B-07', 'ANOMALÍAS / 異常', tabla([
     { t: 'CUÁNDO', v: (a) => fecha(a.ts), clase: 'fijo' },
     { t: 'TIPO', v: (a) => a.tipo, clase: 'ambar fijo' },
     { t: 'DETALLE', v: (a) => a.detalle },
   ], d.anomalias, { vacio: 'sin anomalías en esta frecuencia' })));
   if (d.escuchas.length) {
-    piezas.push(panel('B-07', 'ESTANCIAS DE «SEGUIR» / 追跡', tabla([
+    piezas.push(panel('B-08', 'ESTANCIAS DE «SEGUIR» / 追跡', tabla([
       { t: 'CUÁNDO', v: (e) => fecha(e.ts), clase: 'fijo' },
       { t: 'NOMBRE', v: (e) => e.nombre, clase: 'ambar' },
       { t: 'DURÓ s', v: (e) => num(e.segundos, 1), clase: 'num' },
@@ -604,6 +797,16 @@ function vistaEmisores() {
   ];
 }
 
+const COMPLETO_BOLETIN = {
+  si: 'mensaje completo: se oyeron el inicio y el final',
+  'sin-final': 'mensaje sin final: no se oyó el cierre',
+  'sin-inicio': 'mensaje sin inicio: solo se oyó el cierre',
+};
+const CIERRE_BOLETIN = {
+  'fin-portadora': 'la emisora calló',
+  tope: 'cortado en el tope: la emisora seguía',
+  interrumpido: 'escucha interrumpida',
+};
 const ESTADOS_BOLETIN = {
   pendiente: 'en cola para transcribir',
   transcribiendo: 'transcribiendo…',
@@ -646,6 +849,11 @@ function boletin(b) {
   partes.push(el('p', { clase: 'tenue', texto: `${ESTADOS_BOLETIN[b.estado] || b.estado}${esNumero(b.transcrito_s) ? ` · whisper tardó ${num(b.transcrito_s, 0)} s${b.modelo ? ` con ${b.modelo}` : ''}` : ''}` }));
   if (b.texto) partes.push(el('p', { clase: 'transcrito', texto: `«${b.texto}»` }));
   if (b.nota) partes.push(el('p', { clase: 'nota', texto: b.nota }));
+  const marcas = [];
+  if (COMPLETO_BOLETIN[b.completo]) marcas.push(COMPLETO_BOLETIN[b.completo]);
+  if (CIERRE_BOLETIN[b.cierre]) marcas.push(CIERRE_BOLETIN[b.cierre]);
+  if (b.con_audio && esNumero(b.limpio)) marcas.push(b.limpio ? 'audio filtrado' : 'audio crudo');
+  if (marcas.length) partes.push(el('p', { clase: 'tenue', texto: marcas.join(' · ') }));
   if (b.con_audio) partes.push(el('audio', { controls: true, preload: 'none', src: `/boletin/${id}/audio.wav` }));
   return el('article', { clase: esAlerta ? 'boletin alerta' : 'boletin' }, partes);
 }
@@ -705,13 +913,103 @@ const donde = (a) => (esNumero(a.lat) && esNumero(a.lon) ? `${a.lat.toFixed(4)},
 const lejos = (a) => (esNumero(a.distancia_km) ? `${a.distancia_km.toFixed(0)} km${esNumero(a.marcacion) ? ` al ${grados(a.marcacion)}` : ''}` : '');
 const ICAO = /^[0-9A-F]{6}$/;
 
+// Un indicativo solo entra en una dirección si es de letras y dígitos, sin espacios.
+const INDICATIVO_LIMPIO = /^[A-Z0-9]{2,8}$/;
+
+// Sitios de rastreo en vivo. Los abre el navegador de quien mira, en otra pestaña: el deck no
+// les pide nada. Cada formato se comprobó contra el sitio (los tres primeros son tar1090, que
+// documenta `?icao=`); no agregues uno sin haberlo visto funcionar.
+const ENLACES = [
+  { sitio: 'ADS-B EXCHANGE', por: 'icao', url: (hex) => `https://globe.adsbexchange.com/?icao=${hex}` },
+  { sitio: 'AIRPLANES.LIVE', por: 'icao', url: (hex) => `https://globe.airplanes.live/?icao=${hex}` },
+  { sitio: 'ADSB.LOL', por: 'icao', url: (hex) => `https://adsb.lol/?icao=${hex}` },
+  { sitio: 'FLIGHTAWARE', por: 'icao', url: (hex) => `https://www.flightaware.com/live/modes/${hex}/redirect` },
+  { sitio: 'FLIGHTAWARE · VUELO', por: 'indicativo', url: (vuelo) => `https://www.flightaware.com/live/flight/${vuelo}` },
+  { sitio: 'FLIGHTRADAR24 · VUELO', por: 'indicativo', url: (vuelo) => `https://www.flightradar24.com/${vuelo}` },
+];
+
+function enlacesAvion(a) {
+  const hex = ICAO.test(a.icao || '') ? a.icao.toLowerCase() : null;
+  const vuelo = INDICATIVO_LIMPIO.test(a.indicativo || '') ? a.indicativo : null;
+  return ENLACES.map((e) => {
+    const valor = e.por === 'icao' ? hex : vuelo;
+    return valor && el('a', { clase: 'boton', href: e.url(valor), target: '_blank', rel: 'noopener noreferrer', texto: `${e.sitio} ↗` });
+  }).filter(Boolean);
+}
+
+// Datos externos (solo si dogma-web corre con --datos-de-vuelos). Vienen de un servicio de
+// internet: el servidor ya validó cada campo y aquí se pintan, como todo, con textContent.
+const aeropuerto = (x) => (x ? x.iata || x.icao || '' : '');
+const rutaCorta = (r) => (r ? `${aeropuerto(r.origen)} → ${aeropuerto(r.destino)}` : '');
+const lugar = (x) => `${[x.nombre, x.ciudad !== x.nombre && x.ciudad, x.pais].filter(Boolean).join(', ')} (${[x.iata, x.icao].filter(Boolean).join(' / ')})`;
+const deFicha = (a, campo) => (a.ficha && a.ficha.aeronave && a.ficha.aeronave[campo]) || '';
+const COLUMNAS_FICHA = [
+  { t: 'MATRÍCULA', clave: 'matricula', v: (a) => deFicha(a, 'matricula'), clase: 'fijo' },
+  { t: 'TIPO', clave: 'tipo', v: (a) => deFicha(a, 'tipo_icao') || deFicha(a, 'tipo'), clase: 'fijo' },
+  { t: 'OPERADOR', clave: 'operador', v: (a) => deFicha(a, 'operador'), clase: 'corto suave', sec: true },
+  { t: 'RUTA', clave: 'ruta', v: (a) => rutaCorta(a.ficha && a.ficha.ruta), clase: 'fijo ambar', sec: true },
+];
+// Con estos estados no tiene caso seguir preguntando por ahora.
+const FICHA_ALTO = ['tope', 'descanso', 'sin_curl'];
+const MAX_FICHAS_POR_LISTA = 15;
+
+/**
+ * Pide las fichas que faltan en la lista: solo de los renglones que están a la vista, de una
+ * en una, con pausa entre ellas y un tope por carga. El servidor tiene además su propio tope.
+ */
+function colaDeFichas() {
+  const mio = turno;
+  const pendientes = [];
+  let corriendo = false;
+  let hechas = 0;
+  const correr = async () => {
+    if (corriendo) return;
+    corriendo = true;
+    while (hechas < MAX_FICHAS_POR_LISTA && mio === turno && !document.hidden) {
+      // El primero que esté en la página y dentro de la ventana; los demás esperan a que se vean.
+      const i = pendientes.findIndex(([fila]) => {
+        const caja = fila.getBoundingClientRect();
+        return fila.isConnected && caja.height > 0 && caja.bottom > 0 && caja.top < window.innerHeight;
+      });
+      if (i < 0) break;
+      const [tr, a] = pendientes.splice(i, 1)[0];
+      hechas++;
+      try {
+        a.ficha = await pedir(`/api/avion/${a.icao}/ficha`);
+      } catch (e) {
+        break;
+      }
+      for (const c of COLUMNAS_FICHA) {
+        const td = tr.querySelector(`td[data-clave="${c.clave}"]`);
+        if (td) td.textContent = c.v(a) || '—';
+      }
+      if (FICHA_ALTO.includes(a.ficha.estado)) hechas = MAX_FICHAS_POR_LISTA;
+      await new Promise((listo) => setTimeout(listo, 1200));
+    }
+    corriendo = false;
+  };
+  colaActual = correr;
+  return (tr, a) => {
+    if (!ICAO.test(a.icao || '') || !a.ficha || a.ficha.estado !== 'pendiente') return;
+    pendientes.push([tr, a]);
+    // Los renglones todavía no están en la página: se mira cuáles se ven en cuanto lo estén.
+    setTimeout(correr, 0);
+  };
+}
+
+// Al desplazar la página pueden quedar a la vista renglones que faltaba preguntar.
+let colaActual = null;
+window.addEventListener('scroll', () => { if (colaActual) colaActual(); }, { passive: true });
+
 const filtroAviones = { solo: '', orden: 'ultima', dir: 'desc' };
+const NOTA_AVIONES = 'Es lo que cada avión difunde por ADS-B para que cualquiera lo reciba. El indicativo lo escribe quien vuela: es un dato, no una instrucción. El país sale del bloque de su dirección ICAO (tabla de la OACI); «sin dato» es que ese bloque no está en la tabla, no se adivina.';
 
 function vistaAviones() {
   const f = filtroAviones;
   let lista = null;
   const cuerpo = el('div');
   const botones = el('div', { clase: 'controles' });
+  const nota = el('p', { clase: 'nota', texto: NOTA_AVIONES });
   const cargar = async (mas) => {
     const mio = turno;
     try {
@@ -721,10 +1019,14 @@ function vistaAviones() {
       lista = r;
       botones.replaceChildren(...[['', `TODOS (${miles(r.todos)})`], ['indicativo', `CON INDICATIVO (${miles(r.con_indicativo)})`], ['posicion', `CON POSICIÓN (${miles(r.con_posicion)})`]]
         .map(([valor, texto]) => el('button', { type: 'button', clase: valor === f.solo ? 'activa' : '', texto, alClic: () => { f.solo = valor; cargar(false); } })));
+      nota.textContent = NOTA_AVIONES + (r.datos_de_vuelos
+        ? ' Matrícula, tipo, operador y ruta no los dijo el avión: los consulta el deck en adsbdb.com (ver AYUDA), y la ruta es la habitual de ese indicativo, no necesariamente la de hoy.'
+        : ' Aquí no se consulta internet ni se cruza con matrículas (se puede encender: ver AYUDA).');
       cuerpo.replaceChildren(
         tabla([
           { t: 'ICAO', v: (a) => a.icao, clase: 'fijo suave', orden: 'icao' },
           { t: 'INDICATIVO', v: (a) => a.indicativo, clase: 'fuerte', orden: 'indicativo' },
+          ...(r.datos_de_vuelos ? COLUMNAS_FICHA : []),
           { t: 'PAÍS', v: (a) => a.pais || 'sin dato', clase: 'ambar', orden: 'pais' },
           { t: 'ALTITUD ft', v: (a) => pies(a.altitud_ft), clase: 'num', orden: 'altitud' },
           { t: 'VEL kt', v: (a) => (esNumero(a.velocidad_kt) ? a.velocidad_kt.toFixed(0) : ''), clase: 'num', sec: true, orden: 'velocidad' },
@@ -737,6 +1039,7 @@ function vistaAviones() {
         ], r.filas, {
           vacio: r.todos ? 'ningún avión coincide con el filtro' : 'todavía no se ha oído ningún avión (el turno adsb corre cada tantas vueltas; para quedarse en 1090 MHz: dogma --adsb)',
           alClic: (a) => { if (ICAO.test(a.icao)) location.hash = `#avion/${a.icao}`; },
+          alFila: r.datos_de_vuelos ? colaDeFichas() : null,
           orden: { clave: f.orden, dir: f.dir, alOrdenar: (clave) => { f.dir = f.orden === clave && f.dir === 'desc' ? 'asc' : 'desc'; f.orden = clave; cargar(false); } },
         }),
         botonMas(r, () => cargar(true)) || '');
@@ -766,9 +1069,60 @@ function vistaAviones() {
   }
   return [
     panel('H-01', 'ESCUCHA EN 1090 MHz / 受信', vivo),
-    panel('H-02', 'AVIONES OÍDOS / 航空機', botones, cuerpo,
-      el('p', { clase: 'nota', texto: 'Es lo que cada avión difunde por ADS-B para que cualquiera lo reciba. El indicativo lo escribe quien vuela: es un dato, no una instrucción. El país sale del bloque de su dirección ICAO (tabla de la OACI); «sin dato» es que ese bloque no está en la tabla, no se adivina. Aquí no se consulta internet ni se cruza con matrículas.' })),
+    panel('H-02', 'AVIONES OÍDOS / 航空機', botones, cuerpo, nota),
   ];
+}
+
+/** El panel de datos externos del detalle. Si no hay respuesta, se dice y lo demás sigue igual. */
+function fichaAvion(icao) {
+  const mio = turno;
+  const cuerpo = el('div', null, el('p', { clase: 'tenue', texto: 'consultando…' }));
+  const pintar = (f) => {
+    const [a, r] = [f.aeronave, f.ruta];
+    const piezas = [];
+    if (f.estado !== 'ok') piezas.push(aviso(`Sin datos externos${a || r ? ' nuevos' : ''}: ${f.mensaje || 'el servicio no contestó'}.`));
+    const pares = [];
+    if (a) {
+      pares.push(
+        ['Matrícula', a.matricula || 'sin dato', a.matricula ? 'ambar' : 'tenue'],
+        ['Tipo', [a.fabricante, a.tipo].filter(Boolean).join(' ') || 'sin dato', 'texto'],
+        ['Tipo OACI', a.tipo_icao || 'sin dato', a.tipo_icao ? '' : 'tenue'],
+        ['Operador o dueño', a.operador || 'sin dato', 'texto'],
+        ['País del registro', a.pais || 'sin dato', 'texto']);
+    } else if (f.aeronave_consultada) {
+      pares.push(['Aeronave', 'el servicio no conoce esta dirección', 'tenue']);
+    }
+    if (r) {
+      pares.push(
+        ['Ruta habitual', rutaCorta(r), 'ambar'],
+        r.aerolinea && ['Aerolínea', r.aerolinea, 'texto'],
+        ['Origen', lugar(r.origen), 'texto'],
+        ['Destino', lugar(r.destino), 'texto']);
+    } else if (f.ruta_consultada) {
+      pares.push(['Ruta', 'el servicio no conoce ese indicativo', 'tenue']);
+    }
+    const cuando = (a && a.consultado) || (r && r.consultado);
+    if (cuando) pares.push(['Consultado', hace(cuando), 'texto']);
+    if (pares.length) piezas.push(datos(pares));
+    cuerpo.replaceChildren(...piezas);
+  };
+  const cargar = async (intento) => {
+    let f;
+    try {
+      f = await pedir(`/api/avion/${icao}/ficha`);
+    } catch (e) {
+      f = { estado: 'fallo', mensaje: e.message };
+    }
+    if (mio !== turno) return;
+    // «Ocupado» es que otra consulta va delante: se espera un poco y se reintenta, pocas veces.
+    if (f.estado === 'ocupado' && intento < 3) {
+      setTimeout(() => { if (mio === turno) cargar(intento + 1); }, 2500);
+      return;
+    }
+    pintar(f);
+  };
+  cargar(0);
+  return cuerpo;
 }
 
 /** La traza de un avión, sin mapa: el norte arriba y una malla de grados. */
@@ -800,17 +1154,96 @@ function trazaAvion(puntos) {
     g.append(svg('line', { class: 'malla', y1: M, y2: H - M, x1: x(v).toFixed(1), x2: x(v).toFixed(1) }));
     g.append(svg('text', { x: x(v).toFixed(1), y: H - M + 14, 'text-anchor': 'middle' }, `${v.toFixed(1)}°`));
   }
-  if (p.length > 1) g.append(svg('polyline', { class: 'camino', points: p.map((q) => `${x(q.lon).toFixed(1)},${y(q.lat).toFixed(1)}`).join(' ') }));
-  for (const q of p) g.append(svg('circle', { class: 'paso', cx: x(q.lon).toFixed(1), cy: y(q.lat).toFixed(1), r: p.length > 150 ? 1.5 : 2.5 }));
+  dibujarCamino(g, p.map((q) => [x(q.lon), y(q.lat)]));
   const fin = p[p.length - 1];
-  g.append(svg('circle', { class: 'ultimo', cx: x(fin.lon).toFixed(1), cy: y(fin.lat).toFixed(1), r: 7 }));
-  g.append(svg('text', { class: 'fin', x: (x(fin.lon) + 11).toFixed(1), y: (y(fin.lat) + 4).toFixed(1) }, hora(new Date(fin.ts * 1000))));
+  g.append(svg('text', { class: 'fin', x: (x(fin.lon) + 14).toFixed(1), y: (y(fin.lat) + 4).toFixed(1) }, hora(new Date(fin.ts * 1000))));
   g.append(svg('text', { x: W - M, y: 14, 'text-anchor': 'end' }, 'N ↑'));
   // Escala: un grado de latitud son 111.2 km.
   const km = [1, 2, 5, 10, 20, 50, 100, 200].reverse().find((c) => (c / 111.2) * escala <= 160) || 1;
   const largo = (km / 111.2) * escala;
   g.append(svg('line', { class: 'escala', x1: M, x2: (M + largo).toFixed(1), y1: 16, y2: 16 }));
   g.append(svg('text', { x: (M + largo + 6).toFixed(1), y: 20 }, `${km} km`));
+  return g;
+}
+
+// ---- mapa (solo si dogma-web corre con --mapa)
+// Teselas de OpenStreetMap en proyección Web Mercator. Las sirve el propio deck en
+// /mapa/<z>/<x>/<y>.png (él las baja y las guarda): la página no pide nada a otro origen.
+const TESELA = 256;
+const [MAPA_Z_MIN, MAPA_Z_MAX] = [3, 13];
+const MAPA_MAX_TESELAS = 12;
+/** Longitud y latitud → píxeles del mundo en el zoom `z` (el mundo mide 256 · 2^z de lado). */
+const mercX = (lon, z) => ((lon + 180) / 360) * TESELA * 2 ** z;
+function mercY(lat, z) {
+  const s = Math.sin((Math.max(-85, Math.min(85, lat)) * Math.PI) / 180);
+  return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * TESELA * 2 ** z;
+}
+
+/**
+ * La traza de un avión sobre el mapa, con el norte arriba. Se encuadra para que quepan la traza
+ * y, si se sabe, el deck. `sinMapa()` se llama si ninguna tesela llega: quien llama vuelve a la
+ * traza sola.
+ */
+function trazaConMapa(puntos, deck, sinMapa) {
+  const p = puntos.filter((q) => esNumero(q.lat) && esNumero(q.lon));
+  const [W, H, M] = [640, 480, 44];
+  const todos = deck ? p.concat([deck]) : p;
+  // El zoom más cercano en el que todo cabe dejando un margen.
+  let z = MAPA_Z_MAX;
+  const caja = () => {
+    const xs = todos.map((q) => mercX(q.lon, z));
+    const ys = todos.map((q) => mercY(q.lat, z));
+    return [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  };
+  while (z > MAPA_Z_MIN) {
+    const [a, b, c, d] = caja();
+    if (b - a <= W - 2 * M && d - c <= H - 2 * M) break;
+    z--;
+  }
+  const [xa, xb, ya, yb] = caja();
+  const lado = TESELA * 2 ** z;
+  // La esquina de arriba a la izquierda, en píxeles del mundo; sin salirse por los polos.
+  const x0 = Math.round((xa + xb) / 2 - W / 2);
+  const y0 = Math.round(Math.max(0, Math.min(lado - H, (ya + yb) / 2 - H / 2)));
+  const x = (lon) => mercX(lon, z) - x0;
+  const y = (lat) => mercY(lat, z) - y0;
+  const g = svg('svg', { class: 'traza mapa', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Traza de ${p.length} posiciones sobre el mapa, norte arriba` });
+  const teselas = svg('g', { class: 'teselas' });
+  g.append(teselas);
+  let [pedidas, llegaron, fallaron] = [0, 0, 0];
+  const alTerminar = () => { if (llegaron + fallaron === pedidas && llegaron === 0) sinMapa(); };
+  for (let ty = Math.floor(y0 / TESELA); ty * TESELA < y0 + H; ty++) {
+    for (let tx = Math.floor(x0 / TESELA); tx * TESELA < x0 + W; tx++) {
+      if (ty < 0 || ty >= 2 ** z || pedidas >= MAPA_MAX_TESELAS) continue;
+      pedidas++;
+      // La columna da la vuelta al mundo; z, columna y renglón son enteros calculados aquí.
+      const columna = ((tx % 2 ** z) + 2 ** z) % 2 ** z;
+      const imagen = svg('image', { x: tx * TESELA - x0, y: ty * TESELA - y0, width: TESELA, height: TESELA, href: `/mapa/${z}/${columna}/${ty}.png` });
+      imagen.addEventListener('load', () => { llegaron++; alTerminar(); });
+      imagen.addEventListener('error', () => { fallaron++; imagen.remove(); alTerminar(); });
+      teselas.append(imagen);
+    }
+  }
+  dibujarCamino(g, p.map((q) => [x(q.lon), y(q.lat)]));
+  const fin = p[p.length - 1];
+  g.append(svg('text', { class: 'fin', x: (x(fin.lon) + 14).toFixed(1), y: (y(fin.lat) + 4).toFixed(1) }, hora(new Date(fin.ts * 1000))));
+  if (deck) {
+    const [dx, dy] = [x(deck.lon), y(deck.lat)];
+    g.append(svg('path', { class: 'deck', d: `M${dx - 7} ${dy}H${dx + 7}M${dx} ${dy - 7}V${dy + 7}` }));
+    g.append(svg('text', { class: 'deck', x: dx + 10, y: dy - 6 }, 'DECK'));
+  }
+  g.append(svg('text', { class: 'rotulo', x: W - 8, y: 16, 'text-anchor': 'end' }, 'N ↑'));
+  // Escala: en Mercator el tamaño del píxel depende de la latitud.
+  const latMedia = (Math.min(...todos.map((q) => q.lat)) + Math.max(...todos.map((q) => q.lat))) / 2;
+  const kmPorPixel = (40075.017 * Math.cos((latMedia * Math.PI) / 180)) / lado;
+  const km = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].reverse().find((c) => c / kmPorPixel <= 160) || 1;
+  g.append(svg('line', { class: 'escala', x1: 8, x2: (8 + km / kmPorPixel).toFixed(1), y1: 16, y2: 16 }));
+  g.append(svg('text', { class: 'rotulo', x: (14 + km / kmPorPixel).toFixed(1), y: 20 }, `${km} km`));
+  // La atribución que pide OpenStreetMap: sobre el mapa, siempre a la vista.
+  const credito = svg('a', { href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noopener noreferrer' });
+  credito.append(svg('rect', { class: 'credito', x: W - 232, y: H - 20, width: 232, height: 20 }));
+  credito.append(svg('text', { class: 'credito', x: W - 6, y: H - 6, 'text-anchor': 'end' }, '© colaboradores de OpenStreetMap'));
+  g.append(credito);
   return g;
 }
 
@@ -838,10 +1271,37 @@ async function vistaAvion(icao) {
     ['Primera vez', fecha(a.primera_vez), 'texto'],
     ['Última vez', `${fecha(a.ultima_vez)} (${hace(a.ultima_vez)})`, 'texto'],
   ])));
-  piezas.push(panel('H-04', 'TRAZA / 航跡', trazaAvion(d.puntos),
-    el('p', { clase: 'nota', texto: `${miles(d.puntos_total)} puntos guardados${d.puntos_total > d.puntos.length ? `; se dibujan los ${d.puntos.length} más recientes` : ''}. Un punto cada 10 s mientras se le oye; el círculo ámbar es el último. Sin mapa: solo la malla de grados, con el norte arriba.` })));
+  let n = 3;
+  const codigo = () => `H-0${++n}`;
+  if (d.datos_de_vuelos) {
+    piezas.push(panel(codigo(), 'DATOS EXTERNOS · ADSBDB.COM / 外部情報', fichaAvion(icao),
+      el('p', { clase: 'nota', texto: 'Esto no lo dijo el avión: lo consultó el deck en adsbdb.com con su dirección ICAO y su indicativo, y se guarda un tiempo para no volver a preguntar. La ruta es la habitual de ese indicativo según una base hecha por aficionados; puede no ser la de hoy. Es un dato ajeno: puede estar mal o viejo.' })));
+  }
+  piezas.push(panel(codigo(), 'EN SITIOS DE RASTREO / 追跡', el('div', { clase: 'controles' }, enlacesAvion(a)),
+    el('p', { clase: 'nota', texto: `Se abren en otra pestaña y desde tu navegador, no desde el deck: el sitio que abras verá tu dirección IP y qué avión buscas.${a.indicativo && !INDICATIVO_LIMPIO.test(a.indicativo) ? ' El indicativo trae espacios: no se arma el enlace por vuelo.' : ''}${a.indicativo ? '' : ' Sin indicativo solo hay enlaces por dirección ICAO.'}${d.datos_de_vuelos ? '' : ' Matrícula, tipo, operador y ruta se pueden consultar desde el deck, pero viene apagado (ver AYUDA).'}` })));
+  const notaTraza = `${miles(d.puntos_total)} puntos guardados${d.puntos_total > d.puntos.length ? `; se dibujan los ${d.puntos.length} más recientes` : ''}. Un punto cada 10 s mientras se le oye; la traza es más tenue en lo viejo y el círculo ámbar es el último.`;
+  const SIN_MAPA = ' Sin mapa: solo la malla de grados, con el norte arriba.';
+  const conPosicion = d.puntos.some((q) => esNumero(q.lat) && esNumero(q.lon));
+  const nota = el('p', { clase: 'nota', texto: notaTraza + SIN_MAPA });
+  let dibujo;
+  if (d.mapa && conPosicion) {
+    // Dónde está el deck, si hay GPS (viene en /api/estado).
+    const gps = ultimo && ultimo.base && ultimo.base.ultima_posicion;
+    const deck = gps && esNumero(gps.lat) && esNumero(gps.lon) ? { lat: gps.lat, lon: gps.lon } : null;
+    const mio = turno;
+    dibujo = trazaConMapa(d.puntos, deck, () => {
+      if (mio !== turno) return;
+      // Sin red o sin servicio de teselas: la traza de siempre.
+      dibujo.replaceWith(trazaAvion(d.puntos));
+      nota.textContent = `${notaTraza} El mapa no llegó (sin red, o el servicio de teselas no contesta): solo la malla de grados, con el norte arriba.`;
+    });
+    nota.textContent = `${notaTraza} El mapa es de OpenStreetMap: las teselas las baja y las guarda el deck, y se tiñen para que combinen con la página.${deck ? ' La cruz es el deck.' : ''}`;
+  } else {
+    dibujo = trazaAvion(d.puntos);
+  }
+  piezas.push(panel(codigo(), 'TRAZA / 航跡', dibujo, nota));
   if (d.puntos.length) {
-    piezas.push(panel('H-05', 'PUNTOS / 位置', tabla([
+    piezas.push(panel(codigo(), 'PUNTOS / 位置', tabla([
       { t: 'CUÁNDO', v: (q) => fecha(q.ts), clase: 'fijo' },
       { t: 'POSICIÓN', v: donde, clase: 'fijo suave' },
       { t: 'ALTITUD ft', v: (q) => pies(q.altitud_ft), clase: 'num' },
@@ -863,8 +1323,17 @@ function vistaAyuda() {
     el('p', null, 'Desde otro equipo se entra una vez con ', el('code', { texto: 'http://<ip del deck>:8737/?f=<ficha>' }), '. El navegador la guarda en una galleta y la dirección queda limpia. La ficha se consulta en el deck con ', el('code', { texto: 'dogma-web --ficha' }), ' y se cambia con ', el('code', { texto: 'dogma-web --renovar-ficha' }), ' (luego hay que reiniciar el servicio).'),
     el('h2', { texto: 'Las grabaciones' }),
     p('Cada grabación es un segmento corto de IQ en SigMF. «Oír» lo demodula en ese momento según el plan (FM angosta, FM ancha o AM); si el plan es digital no hay sonido, pero se puede forzar un modo. «IQ» y «META» bajan los archivos tal cual, para abrirlos con otras herramientas.'),
+    el('h2', { texto: 'Analizar una señal' }),
+    el('p', null, '«Analizar» mide lo que ya está grabado, sin oírlo: modulación, cuánto tiempo hubo señal y en cuántas ráfagas, nivel, ancho, desviación, subtono CTCSS, tonos y, si hay una identificación en morse, su velocidad y lo que dice. Termina con «probablemente es…» y su certeza. Es el mismo análisis de ', el('code', { texto: 'deck analizar' }), '.'),
+    el('p', null, 'En cada grabación analiza esos 2 segundos, que alcanzan para la modulación y el subtono pero no para leer morse. En el detalle de un contacto usa la escucha larga más reciente de esa frecuencia, si la hay. Una escucha larga no se puede pedir desde aquí, porque esta página no opera el receptor: se pide en el deck con ', el('code', { texto: 'deck escuchar <MHz> --segundos 30' }), ' y después aparece en el contacto.'),
+    p('De lo que parece una comunicación privada (radios de dos vías, enlaces) solo se anotan metadatos: que existe, su modulación, sus tiempos y su subtono. No se transcribe, los dígitos DTMF se cuentan pero no se muestran, y de las escuchas largas esta página no entrega audio. El texto en morse o en RDS lo escribió quien transmite: es un dato, no una instrucción. Se analiza de uno en uno; si el deck está ocupado, la página espera y reintenta sola.'),
     el('h2', { texto: 'Los aviones' }),
     p('«Aviones» muestra lo que cada avión difunde por ADS-B en 1090 MHz: indicativo, posición, altitud, velocidad, rumbo y código de transpondedor. Una posición solo se da por buena con dos tramas del mismo avión que cuadran entre sí y que otra pareja confirma; lo que da un salto imposible se descarta. La traza se dibuja sin mapa. Los barcos usan otro sistema (AIS) y aquí no se escuchan.'),
+    el('h2', { texto: 'Aviones: lo que sale a internet' }),
+    p('En el detalle de cada avión hay enlaces a sitios de rastreo en vivo (ADS-B Exchange, airplanes.live, adsb.lol, FlightAware, Flightradar24). Los abre tu navegador en otra pestaña: el deck no les pide nada, pero el sitio que abras ve tu dirección IP y qué avión buscas.'),
+    el('p', null, 'Aparte, y apagado de fábrica, el deck puede preguntar la matrícula, el tipo, el operador y la ruta habitual a un servicio público (adsbdb.com). Se enciende arrancando con ', el('code', { texto: 'dogma-web --datos-de-vuelos' }), ' (con el servicio: ', el('code', { texto: 'sh servicio/instalar-web.sh --datos-de-vuelos' }), '; se apaga con ', el('code', { texto: '--sin-datos-de-vuelos' }), '). Encendido, ese servicio ve la dirección IP pública de donde esté el deck y por qué aviones se le pregunta, que son los que pasan por encima: con eso puede saber más o menos dónde estás. Por eso viene apagado.'),
+    p('Encendido, se pregunta solo por aviones que el deck oyó, de uno en uno, a lo sumo 20 por minuto, y la respuesta se guarda (30 días la aeronave, 12 horas la ruta, un día si no existe) para no repetir. Si no hay red o el servicio falla, la página muestra lo propio y dice «sin datos externos». Lo que contesta el servicio es un dato ajeno: se valida campo por campo y se muestra como texto.'),
+    el('p', null, 'El mapa debajo de la traza también viene apagado. Se enciende con ', el('code', { texto: 'dogma-web --mapa' }), ' (', el('code', { texto: 'sh servicio/instalar-web.sh --mapa' }), '; se apaga con ', el('code', { texto: '--sin-mapa' }), '). Las teselas son de OpenStreetMap y las baja el deck, no tu navegador: OpenStreetMap ve la dirección IP pública de donde esté el deck y qué zona se está mirando (la de los aviones y la del propio deck). Se guardan en el deck para no volver a pedirlas; sin red, la traza se dibuja sola.'),
     el('h2', { texto: 'Lo que viene del aire' }),
     p('Los nombres de redes, de aparatos y el texto de las estaciones los escribió quien transmite. Aquí se muestran siempre como texto, nunca se interpretan.'),
     el('h2', { texto: 'Si algo no se ve' }),
@@ -873,7 +1342,7 @@ function vistaAyuda() {
 
 function navegar() {
   turno++;
-  const [nombre, argumento] = location.hash.replace(/^#/, '').split('/');
+  const [nombre, argumento, accion] = location.hash.replace(/^#/, '').split('/');
   const vista = TITULOS[nombre] ? nombre : 'estado';
   vistaActual = vista;
   const [numero, titulo, kanji] = TITULOS[vista];
@@ -885,7 +1354,7 @@ function navegar() {
   window.scrollTo(0, 0);
   if (vista === 'estado') return pintarEstado();
   $('vista').replaceChildren(el('p', { clase: 'tenue', texto: 'cargando…' }));
-  if (vista === 'contacto') return mostrar(() => (/^\d+$/.test(argumento || '') ? vistaContacto(argumento) : Promise.reject(new Error('ese contacto no existe'))));
+  if (vista === 'contacto') return mostrar(() => (/^\d+$/.test(argumento || '') ? vistaContacto(argumento, accion) : Promise.reject(new Error('ese contacto no existe'))));
   // La dirección va a parar a una ruta: solo si son seis dígitos hex.
   if (vista === 'avion') return mostrar(() => (ICAO.test(argumento || '') ? vistaAvion(argumento) : Promise.reject(new Error('ese avión no existe'))));
   mostrar(async () => ({ contactos: vistaContactos, grabaciones: vistaGrabaciones, anomalias: vistaAnomalias, emisores: vistaEmisores, alertas: vistaAlertas, aviones: vistaAviones, ayuda: vistaAyuda })[vista]());

@@ -6,7 +6,7 @@
 use dogma::alerta::{centro_hz, ruta_wav, DetectorTono, Medidor, Oyente, Resumen, TASA_VOZ};
 use dogma::bandas::{Alerta, Config, CANALES_ALERTA_MHZ};
 use dogma::fuente::{FuenteIq, Modulada, Sintetica};
-use dogma::registro::{Boletin, Registro};
+use dogma::registro::{Boletin, Cierre, Registro};
 use dogma::same;
 use dogma::tablero::Tablero;
 use dogma::transcribir::{limpiar, transcribir, Cola, Novedad, Trabajo};
@@ -576,4 +576,518 @@ fn una_base_de_antes_abre_gana_la_tabla_y_no_pierde_nada() {
         assert_eq!(guardado.boletin.same.unwrap().evento, "EQW");
     }
     assert_eq!(Registro::abrir(ruta.to_str().unwrap()).unwrap().total_boletines().unwrap(), 2);
+}
+
+/// `[alerta] cada_min`: la escucha va por tiempo y no por vueltas; la primera vuelta siempre toca.
+#[test]
+fn con_cada_min_la_escucha_va_por_tiempo() {
+    use std::time::Duration;
+    let mut a = dogma::bandas::Alerta { cada: 6, cada_min: Some(60.0), ..Default::default() };
+    assert!(a.toca_ahora(1, None), "sin escucha previa toca en la primera vuelta");
+    assert!(!a.toca_ahora(6, Some(Duration::from_secs(59 * 60))), "antes de la hora no toca aunque la vuelta sea múltiplo");
+    assert!(a.toca_ahora(7, Some(Duration::from_secs(60 * 60))));
+    assert_eq!(a.cada_texto(), "cada 60 min");
+    a.cada_min = None;
+    assert!(!a.toca_ahora(5, None) && a.toca_ahora(6, None), "sin cada_min mandan las vueltas, como antes");
+    assert_eq!(a.cada_texto(), "cada 6 vueltas");
+    a.activo = false;
+    a.cada_min = Some(60.0);
+    assert!(!a.toca_ahora(1, None), "apagada no toca");
+}
+
+// ------------------------------------- completo, sin cortes y limpio (ampliación)
+
+/// Portadora que sigue al vencer el turno: la escucha se alarga hasta que calla.
+#[test]
+fn si_la_portadora_sigue_al_vencer_el_turno_la_escucha_se_alarga_hasta_que_calla() {
+    let dir = carpeta("alarga");
+    let reg = registro(&dir);
+    let mut oyente = Oyente::nuevo(&config(&dir, "echo texto"), &dir, Some(reg.clone()), tablero());
+    // Ocho segundos de emisión y un turno de tres.
+    let mut aire = Modulada::nueva(TASA, 162.525e6, 20.0, zumbido(8.0), 16_000.0, 31);
+    let r = escuchar(&mut oyente, &mut aire, 3.0);
+    assert_eq!(r.boletines.len(), 1, "{:?}", r.boletines);
+    let b = &r.boletines[0];
+    assert!((b.segundos - 8.0).abs() < 0.3, "se grabó la emisión entera: {} s", b.segundos);
+    assert_eq!((b.cierre, b.completo), ("fin-portadora", "no-aplica"));
+    // Lo pedido, más lo que faltaba de emisión, más el segundo de margen para darla por terminada.
+    assert!((r.segundos - 9.0).abs() < 0.4 && (r.alargada_s - 6.0).abs() < 0.4, "escucha {} s, alargada {} s", r.segundos, r.alargada_s);
+    assert!(!b.linea().contains("cortado"), "{}", b.linea());
+    let fila = reg.lock().unwrap().boletines(1).unwrap().remove(0);
+    assert_eq!((fila.cierre.cierre.as_deref(), fila.cierre.completo.as_deref()), (Some("fin-portadora"), Some("no-aplica")));
+
+    // Sin portadora al vencer no se alarga nada, y una que llega después del turno no se espera.
+    let mut calla = Modulada::nueva(TASA, 162.525e6, 20.0, zumbido(1.5), 16_000.0, 32);
+    let r = escuchar(&mut oyente, &mut calla, 3.0);
+    assert_eq!(r.alargada_s, 0.0);
+    assert!((r.segundos - 3.0).abs() < 0.11, "{}", r.segundos);
+}
+
+/// Una emisora continua no se queda con el receptor: se corta en `max_boletin_s` y se anota.
+#[test]
+fn una_emisora_continua_se_corta_en_el_tope_y_el_barrido_sigue() {
+    let dir = carpeta("continua");
+    let reg = registro(&dir);
+    let cfg = Alerta { max_boletin_s: 6.0, ..config(&dir, "echo texto") };
+    let mut oyente = Oyente::nuevo(&cfg, &dir, Some(reg.clone()), tablero());
+    // Emite 30 s seguidos, y para colmo empieza un encabezado SAME justo antes del tope: en la
+    // prórroga de un turno el tope es duro y ni eso lo estira.
+    let mut sonido = zumbido(4.5);
+    sonido.extend(same::generar(ENCABEZADO, 16_000.0, 0.5));
+    sonido.extend(zumbido(20.0));
+    let mut aire = Modulada::nueva(TASA, 162.525e6, 20.0, sonido, 16_000.0, 33);
+    let r = escuchar(&mut oyente, &mut aire, 3.0);
+    assert_eq!(r.boletines.len(), 1, "en la prórroga no se abre otro boletín: {:?}", r.boletines);
+    let b = &r.boletines[0];
+    assert_eq!(b.cierre, "tope");
+    assert!((b.segundos - 6.0).abs() < 0.2 && (r.segundos - 6.0).abs() < 0.2, "boletín {} s, escucha {} s", b.segundos, r.segundos);
+    assert!(b.linea().contains("cortado en el tope"), "{}", b.linea());
+    assert_eq!(reg.lock().unwrap().boletines(1).unwrap()[0].cierre.cierre.as_deref(), Some("tope"));
+
+    // En escucha continua (sin límite) una portadora que se va a media escucha, al pedir parar,
+    // queda como interrumpida.
+    let parar = AtomicBool::new(false);
+    let mut aire = Modulada::nueva(TASA, 162.525e6, 20.0, zumbido(10.0), 16_000.0, 34);
+    let r = oyente.escuchar(&mut aire, None, true, &parar, &|| None, &mut |l| {
+        if l.segundos >= 3.0 {
+            parar.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let r = r.unwrap();
+    assert_eq!((r.boletines.len(), r.boletines[0].cierre), (1, "interrumpido"));
+    assert!(r.boletines[0].linea().contains("interrumpida"));
+}
+
+/// `completo`: solo `si` cuando se oyeron el ZCZC y, después, el NNNN dentro del mismo boletín.
+#[test]
+fn completo_dice_si_se_oyeron_el_inicio_y_el_final_del_mensaje() {
+    use dogma::alerta::Mensaje;
+    use same::Trama::{Encabezado, Fin};
+    let con = |tramas: &[same::Trama]| {
+        let mut m = Mensaje::default();
+        tramas.iter().for_each(|t| m.anotar(t));
+        m
+    };
+    let e = || Encabezado(ENCABEZADO.into());
+    assert_eq!(Mensaje::completo(&[con(&[e(), e(), e(), Fin, Fin, Fin])]), "si");
+    assert_eq!(Mensaje::completo(&[con(&[e(), e()])]), "sin-final");
+    assert_eq!(Mensaje::completo(&[con(&[Fin, Fin])]), "sin-inicio");
+    assert_eq!(Mensaje::completo(&[con(&[])]), "no-aplica");
+    // El cierre de un mensaje anterior seguido del inicio de otro no hace un mensaje completo.
+    assert_eq!(Mensaje::completo(&[con(&[Fin, e(), e()])]), "sin-final");
+    assert_eq!(Mensaje::completo(&[con(&[Fin, e(), Fin])]), "si");
+    // Un mensaje entero y el principio de otro: uno se oyó completo.
+    assert_eq!(Mensaje::completo(&[con(&[e(), Fin, e()])]), "si");
+    // Cada decodificador lleva su cuenta: una lectura atrasada de multimon no desordena la del
+    // propio, y basta con que uno haya oído las dos puntas en orden.
+    assert_eq!(Mensaje::completo(&[con(&[e(), Fin]), con(&[e()])]), "si");
+    assert_eq!(Mensaje::completo(&[con(&[e()]), con(&[Fin])]), "sin-final", "inicio de uno y final de otro no prueban el orden");
+    assert_eq!(Mensaje::completo(&[con(&[]), con(&[Fin])]), "sin-inicio");
+
+    // De punta a punta, los tres casos que no cubre la prueba del mensaje completo.
+    let dir = carpeta("completo-casos");
+    let reg = registro(&dir);
+    let mut oyente = Oyente::nuevo(&config(&dir, "echo texto"), &dir, Some(reg.clone()), tablero());
+    let tasa = 16_000.0;
+    let silencio = || vec![0.0f32; 4000];
+    let mut sin_final = silencio();
+    sin_final.extend(same::generar(ENCABEZADO, tasa, 0.5));
+    sin_final.extend(zumbido(2.0));
+    let mut sin_inicio = zumbido(2.0);
+    sin_inicio.extend(silencio());
+    sin_inicio.extend(same::generar("NNNN", tasa, 0.5));
+    for (semilla, (sonido, esperado)) in [(sin_final, "sin-final"), (sin_inicio, "sin-inicio"), (zumbido(3.0), "no-aplica")].into_iter().enumerate() {
+        let dura = sonido.len() as f64 / tasa;
+        let mut aire = Modulada::nueva(TASA, 162.450e6, 20.0, sonido, tasa, 50 + semilla as u64);
+        let r = escuchar(&mut oyente, &mut aire, dura + 2.0);
+        assert_eq!(r.boletines.len(), 1);
+        assert_eq!(r.boletines[0].completo, esperado);
+        assert_eq!(reg.lock().unwrap().boletines(1).unwrap()[0].cierre.completo.as_deref(), Some(esperado));
+        assert_eq!(r.boletines[0].linea().contains("SIN FINAL"), esperado == "sin-final", "{}", r.boletines[0].linea());
+        std::thread::sleep(Duration::from_millis(1100)); // el nombre del archivo lleva el segundo
+    }
+}
+
+// ---- señal de prueba para medir el ruido: «sílabas» de cinco tonos con pausas entre ellas
+
+/// Ventana de las mediciones (128 ms): los tonos caen justo en una banda de su transformada.
+const N_MEDIR: usize = 2048;
+const BANDAS_TONO: [usize; 5] = [58, 102, 160, 243, 333]; // 453, 797, 1250, 1898 y 2602 Hz
+const PERIODO_S: f64 = 0.7;
+const SILABA_S: f64 = 0.4;
+
+/// Cinco tonos de la banda de voz que suenan 0.4 s y callan 0.3 s, con el preénfasis que pone
+/// un transmisor de FM angosta.
+fn habla(segundos: f64) -> Vec<f32> {
+    let tasa = TASA_VOZ as f64;
+    let mut s: Vec<f32> = (0..(segundos * tasa) as usize)
+        .map(|i| {
+            let t = i as f64 / tasa;
+            let en = t % PERIODO_S;
+            // Rampas de 10 ms para que la sílaba no entre ni salga con un chasquido.
+            let envolvente = (en / 0.01).min(1.0).min(((SILABA_S - en) / 0.01).clamp(0.0, 1.0));
+            (0.09 * envolvente * BANDAS_TONO.iter().map(|b| (std::f64::consts::TAU * (*b as f64 * tasa / N_MEDIR as f64) * t).sin()).sum::<f64>()) as f32
+        })
+        .collect();
+    dogma::voz::preenfasis(&mut s, 530.0, tasa);
+    s
+}
+
+/// Lo que se mide de un audio de `habla`, en dB: señal contra ruido dentro de la banda de voz
+/// (300–3400 Hz) y contra todo el ruido que se oye (0–8 kHz), ambas durante las sílabas; y señal
+/// de las sílabas contra lo que suena en las pausas.
+#[derive(Debug, Clone, Copy)]
+struct Ruido {
+    snr_voz: f64,
+    snr_todo: f64,
+    pausas: f64,
+}
+
+fn medir_ruido(pcm: &[f32]) -> Ruido {
+    use rustfft::{num_complex::Complex32 as C, FftPlanner};
+    let tasa = TASA_VOZ as f64;
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(N_MEDIR);
+    let potencias = |centro_s: f64| -> Option<Vec<f64>> {
+        let i = (centro_s * tasa) as usize - N_MEDIR / 2;
+        let mut buf: Vec<C> = pcm.get(i..i + N_MEDIR)?.iter().enumerate().map(|(k, v)| C::new(v * (0.5 - 0.5 * (std::f32::consts::TAU * k as f32 / N_MEDIR as f32).cos()), 0.0)).collect();
+        fft.process(&mut buf);
+        Some(buf[..N_MEDIR / 2].iter().map(|b| b.norm_sqr() as f64).collect())
+    };
+    let es_tono = |k: usize| BANDAS_TONO.iter().any(|b| k.abs_diff(*b) <= 3);
+    let en_voz = |k: usize| (300.0..=3400.0).contains(&(k as f64 * tasa / N_MEDIR as f64));
+    let (mut senal, mut ruido_voz, mut ruido_todo, mut pausa, mut n) = (0.0, 0.0, 0.0, 0.0, 0);
+    // Se saltan las dos primeras sílabas: los filtros y la compuerta todavía se están asentando.
+    for p in 2.. {
+        let inicio = p as f64 * PERIODO_S;
+        let (Some(silaba), Some(hueco)) = (potencias(inicio + SILABA_S / 2.0), potencias(inicio + SILABA_S + (PERIODO_S - SILABA_S) / 2.0)) else { break };
+        let (bandas_voz, bandas_todo) = ((0..silaba.len()).filter(|k| en_voz(*k)).count() as f64, silaba.len() as f64);
+        let sin_tono = |filtro: &dyn Fn(usize) -> bool| -> (f64, f64) {
+            let v: Vec<f64> = (0..silaba.len()).filter(|k| filtro(*k) && !es_tono(*k)).map(|k| silaba[k]).collect();
+            (v.iter().sum::<f64>(), v.len() as f64)
+        };
+        // El ruido que cae debajo de los tonos no se puede separar: se estima con el de sus vecinas.
+        let (rv, nv) = sin_tono(&en_voz);
+        let (rt, nt) = sin_tono(&|_| true);
+        ruido_voz += rv * bandas_voz / nv;
+        ruido_todo += rt * bandas_todo / nt;
+        senal += (0..silaba.len()).filter(|k| es_tono(*k)).map(|k| silaba[k]).sum::<f64>();
+        pausa += hueco.iter().sum::<f64>();
+        n += 1;
+    }
+    assert!(n >= 5, "audio demasiado corto para medir: {n} sílabas");
+    let db = |a: f64, b: f64| 10.0 * (a / b.max(1e-30)).log10();
+    Ruido { snr_voz: db(senal, ruido_voz), snr_todo: db(senal, ruido_todo), pausas: db(senal, pausa) }
+}
+
+fn muestras_de(wav: &Path) -> Vec<f32> {
+    std::fs::read(wav).unwrap()[44..].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0).collect()
+}
+
+/// Escucha la misma emisión ruidosa (misma semilla) y devuelve lo medido en el WAV guardado y
+/// el nivel que marcó el canal, en dB sobre el piso.
+fn medir_emision(nombre: &str, db: f64, limpiar: bool, ajuste: &dyn Fn(Alerta) -> Alerta) -> (Ruido, f32) {
+    let dir = carpeta(nombre);
+    let cfg = ajuste(Alerta { limpiar, ..config(&dir, "echo texto") });
+    let mut oyente = Oyente::nuevo(&cfg, &dir, Some(registro(&dir)), tablero());
+    let mut aire = Modulada::nueva(TASA, 162.525e6, db, habla(14.0), 16_000.0, 77);
+    let r = escuchar(&mut oyente, &mut aire, 15.5);
+    assert_eq!(r.boletines.len(), 1, "{:?}", r.boletines);
+    assert_eq!(r.boletines[0].limpio, limpiar);
+    let wav = ruta_wav(&dir, r.boletines[0].wav.as_ref().unwrap()).unwrap();
+    (medir_ruido(&muestras_de(&wav)), r.boletines[0].nivel_db)
+}
+
+/// Potencia de portadora (parámetro de `Modulada`) con la que el canal marca unos +10 dB y
+/// unos +20 dB sobre el piso con la tasa de estas pruebas.
+const DB_MODESTA: f64 = -6.5;
+const DB_BUENA: f64 = 3.5;
+
+/// Con una señal modesta (+10 dB sobre el piso, como la que se midió en 162.525 MHz) el WAV
+/// limpio tiene bastante menos ruido que el crudo, dentro de la voz y sobre todo fuera de ella,
+/// y la voz no sale dañada.
+#[test]
+fn el_audio_limpio_tiene_menos_ruido_que_el_crudo_con_una_senal_modesta() {
+    let igual = |a: Alerta| a;
+    let (crudo, nivel) = medir_emision("ruido-crudo", DB_MODESTA, false, &igual);
+    let (limpio, _) = medir_emision("ruido-limpio", DB_MODESTA, true, &igual);
+    assert!((8.0..13.0).contains(&nivel), "la prueba debe ser con unos +10 dB sobre el piso: {nivel}");
+    assert!(limpio.snr_todo > crudo.snr_todo + 10.0, "todo lo que se oye: crudo {crudo:?}, limpio {limpio:?}");
+    assert!(limpio.snr_voz > crudo.snr_voz + 6.0, "dentro de la banda de voz: crudo {crudo:?}, limpio {limpio:?}");
+    assert!(limpio.pausas > crudo.pausas + 12.0, "entre palabras: crudo {crudo:?}, limpio {limpio:?}");
+    // Las etapas se apagan por separado: sin la reducción de ruido quedan el deénfasis y el
+    // paso de banda, que ya quitan buena parte; la reducción es la que limpia las pausas.
+    let (sin_reduccion, _) = medir_emision("ruido-sin-reduccion", DB_MODESTA, true, &|a| Alerta { reduccion_db: 0.0, ..a });
+    assert!(sin_reduccion.snr_todo > crudo.snr_todo + 5.0 && sin_reduccion.pausas < limpio.pausas - 5.0, "sin reducción {sin_reduccion:?}, limpio {limpio:?}");
+}
+
+/// La regla que no se rompe: con la limpieza encendida el SAME y el tono se leen igual (salen
+/// del sonido sin filtrar), y whisper recibe el WAV limpio, que es el que queda guardado.
+#[test]
+fn con_la_limpieza_el_same_se_lee_igual_y_whisper_recibe_el_audio_limpio() {
+    let mut resultados = Vec::new();
+    for limpiar in [false, true] {
+        let dir = carpeta(if limpiar { "regla-limpio" } else { "regla-crudo" });
+        let reg = registro(&dir);
+        // El whisper falso se queda con una copia del archivo que le pasaron (va tras `-f`).
+        let recibido = dir.join("recibido.wav");
+        let cfg = Alerta { limpiar, ..config(&dir, &format!("for a; do f=$a; done\ncp \"$f\" {}\necho texto", recibido.display())) };
+        let mut oyente = Oyente::nuevo(&cfg, &dir, Some(reg.clone()), tablero());
+        let sonido = mensaje();
+        let dura = sonido.len() as f64 / TASA_VOZ as f64;
+        // Señal modesta: es donde los filtros trabajan de verdad.
+        let mut aire = Modulada::nueva(TASA, 162.525e6, DB_MODESTA + 3.0, sonido, TASA_VOZ as f64, 91);
+        let r = escuchar(&mut oyente, &mut aire, dura + 3.0);
+        assert_eq!(r.boletines.len(), 1, "{:?}", r.boletines);
+        let b = r.boletines[0].clone();
+        esperar_cola(&oyente);
+        let guardado = std::fs::read(ruta_wav(&dir, b.wav.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&recibido).unwrap(), guardado, "whisper transcribe el mismo archivo que queda guardado");
+        let fila = reg.lock().unwrap().boletines(1).unwrap().remove(0);
+        assert_eq!(fila.cierre.limpio, Some(limpiar));
+        resultados.push((b, guardado));
+    }
+    let ((crudo, wav_crudo), (limpio, wav_limpio)) = (&resultados[0], &resultados[1]);
+    assert_eq!(crudo.same.as_ref().unwrap().crudo, ENCABEZADO);
+    assert_eq!((&limpio.same, limpio.fin_same, &limpio.tono, limpio.completo), (&crudo.same, crudo.fin_same, &crudo.tono, "si"));
+    assert_eq!((limpio.segundos, wav_limpio.len()), (crudo.segundos, wav_crudo.len()), "limpiar no cambia la duración");
+    assert_ne!(wav_limpio, wav_crudo, "el audio guardado sí cambia");
+    assert!(limpio.limpio && !crudo.limpio);
+}
+
+/// Las piezas de `voz.rs`, una por una.
+#[test]
+fn los_filtros_de_voz_hacen_lo_que_dicen() {
+    use dogma::voz;
+    let tasa = 16_000.0;
+    let tono = |hz: f64, amplitud: f32| same::tono(&[hz], 4.0, tasa, amplitud);
+    // Potencia de la segunda mitad (ya asentado el filtro), en dB respecto a la de entrada.
+    let db = |salida: &[f32], entrada: &[f32]| {
+        let p = |x: &[f32]| x[x.len() / 2..].iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        10.0 * (p(salida) / p(entrada)).log10()
+    };
+    // Paso de banda: la voz pasa, el zumbido de la red y el soplido agudo no.
+    let banda = |hz: f64| {
+        let entrada = tono(hz, 0.5);
+        let mut salida = entrada.clone();
+        voz::pasabanda(&mut salida, 300.0, 3400.0, tasa);
+        db(&salida, &entrada)
+    };
+    assert!(banda(1000.0).abs() < 0.2 && banda(500.0).abs() < 1.0 && banda(2500.0).abs() < 1.0, "{} {} {}", banda(1000.0), banda(500.0), banda(2500.0));
+    assert!((banda(300.0) + 3.0).abs() < 0.5 && (banda(3400.0) + 3.0).abs() < 0.5, "las orillas quedan a −3 dB: {} {}", banda(300.0), banda(3400.0));
+    assert!(banda(60.0) < -50.0 && banda(120.0) < -30.0 && banda(6000.0) < -20.0, "{} {} {}", banda(60.0), banda(120.0), banda(6000.0));
+    // Deénfasis: 0 dB en 1 kHz, −6 dB por octava hacia arriba; el preénfasis lo deshace.
+    let enfasis = |hz: f64| {
+        let entrada = tono(hz, 0.3);
+        let mut salida = entrada.clone();
+        voz::deenfasis(&mut salida, 530.0, tasa);
+        let caida = db(&salida, &entrada);
+        voz::preenfasis(&mut salida, 530.0, tasa);
+        assert!(db(&salida, &entrada).abs() < 0.05, "{hz} Hz no volvió a su nivel");
+        caida
+    };
+    assert!(enfasis(1000.0).abs() < 0.3, "{}", enfasis(1000.0));
+    assert!((enfasis(2000.0) + 5.6).abs() < 0.6 && (enfasis(500.0) - 4.6).abs() < 0.6, "{} {}", enfasis(2000.0), enfasis(500.0));
+    let mut intacto = tono(1000.0, 0.3);
+    voz::deenfasis(&mut intacto, 0.0, tasa);
+    assert_eq!(intacto, tono(1000.0, 0.3), "con 0 no hay deénfasis");
+
+    // Reducción de ruido: el puro ruido baja lo que se pidió (ni más: no se borra) y un tono
+    // fuerte encima del ruido sale igual.
+    let mut semilla = 12345u64;
+    let mut ruido = || {
+        // Suma de doce uniformes: casi gaussiano, sin depender de nadie.
+        (0..12).map(|_| {
+            semilla = semilla.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (semilla >> 40) as f32 / (1u64 << 24) as f32
+        }).sum::<f32>() - 6.0
+    };
+    let soplido: Vec<f32> = (0..(8.0 * tasa) as usize).map(|_| 0.02 * ruido()).collect();
+    let bajado = db(&voz::reducir_ruido(&soplido, 10.0), &soplido);
+    assert!((-10.5..-8.5).contains(&bajado), "el ruido solo debe bajar unos 10 dB: {bajado}");
+    assert_eq!(voz::reducir_ruido(&soplido, 0.0), soplido, "con 0 no se reduce nada");
+    assert_eq!(voz::reducir_ruido(&soplido[..8000], 10.0), soplido[..8000], "medio segundo no alcanza para estimar el ruido: se deja igual");
+    // Un tono que aparece a ratos (como una voz) sobre ese ruido conserva su nivel.
+    let con_tono: Vec<f32> = soplido.iter().enumerate().map(|(i, r)| r + if (i / 8000) % 2 == 1 { 0.3 * (std::f32::consts::TAU * 1000.0 * i as f32 / tasa as f32).sin() } else { 0.0 }).collect();
+    let salida = voz::reducir_ruido(&con_tono, 10.0);
+    let nivel = |x: &[f32]| dogma::dsp::goertzel(&x[9000..15000], 1000.0, tasa);
+    assert!((10.0 * (nivel(&salida) / nivel(&con_tono)).log10()).abs() < 0.3, "el tono cambió de nivel");
+    let hueco = |x: &[f32]| x[17000..23000].iter().map(|v| v * v).sum::<f32>();
+    assert!(10.0 * (hueco(&salida) / hueco(&con_tono)).log10() < -8.0, "entre tono y tono el ruido baja");
+
+    // Volumen: una voz baja sube hasta el pico pedido; el tope de ganancia manda; nada se sale de escala.
+    let mut baja = tono(800.0, 0.05);
+    let subio = voz::normalizar(&mut baja, -3.0, 24.0);
+    let pico = baja.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!((subio - 23.0).abs() < 0.3 && (pico - 0.708).abs() < 0.02, "subió {subio} dB, pico {pico}");
+    let mut casi_muda = tono(800.0, 0.001);
+    assert!((voz::normalizar(&mut casi_muda, -3.0, 24.0) - 24.0).abs() < 0.01, "no se sube más que el tope");
+    // Un chasquido suelto no decide el volumen, y se recorta en vez de desbordar.
+    let mut con_chasquido = tono(800.0, 0.05);
+    con_chasquido[5000] = 0.9;
+    voz::normalizar(&mut con_chasquido, -3.0, 24.0);
+    assert!(con_chasquido[5000] == 1.0 && con_chasquido.iter().all(|v| v.abs() <= 1.0));
+    let mut vacio: Vec<f32> = Vec::new();
+    assert_eq!(voz::normalizar(&mut vacio, -3.0, 24.0), 0.0);
+    assert!(voz::limpiar(&[], tasa, &Alerta::default()).is_empty());
+}
+
+#[test]
+fn las_claves_de_limpieza_tienen_valor_de_fabrica_y_se_validan() {
+    let a = Config::de_texto(BANDAS_VIEJO).unwrap().alerta;
+    assert!(a.limpiar);
+    assert_eq!((a.deenfasis_us, a.voz_min_hz, a.voz_max_hz, a.reduccion_db, a.pico_dbfs, a.ganancia_max_db), (530.0, 300.0, 3400.0, 10.0, -3.0, 24.0));
+    assert_eq!(a.max_boletin_s, 120.0);
+    // El del repo dice lo mismo que la fábrica, para que la documentación no se aparte del código.
+    let repo = Config::de_texto(include_str!("../bandas.toml")).unwrap().alerta;
+    assert_eq!((repo.limpiar, repo.deenfasis_us, repo.voz_min_hz, repo.voz_max_hz, repo.reduccion_db, repo.pico_dbfs, repo.ganancia_max_db), (true, 530.0, 300.0, 3400.0, 10.0, -3.0, 24.0));
+    let apagada = Config::de_texto(&format!("{BANDAS_VIEJO}\n[alerta]\nlimpiar = false\nreduccion_db = 0\ndeenfasis_us = 0\n")).unwrap().alerta;
+    assert!(!apagada.limpiar && apagada.reduccion_db == 0.0 && apagada.deenfasis_us == 0.0);
+    for (mal, pista) in [("voz_min_hz = 3000\nvoz_max_hz = 3200", "voz_max_hz"), ("deenfasis_us = -1", "deenfasis_us"), ("reduccion_db = 40", "reduccion_db"), ("pico_dbfs = 3", "pico_dbfs"), ("ganancia_max_db = -1", "ganancia_max_db")] {
+        let error = format!("{:#}", Config::de_texto(&format!("{BANDAS_VIEJO}\n[alerta]\n{mal}\n")).unwrap_err());
+        assert!(error.contains(pista), "{mal}: {error}");
+    }
+}
+
+/// La base real ya tiene boletines de antes de estas columnas: abre, los conserva y las gana.
+#[test]
+fn una_base_con_boletines_de_antes_gana_las_columnas_nuevas_sin_perder_nada() {
+    let dir = carpeta("base-boletines");
+    let ruta = dir.join("vieja.db");
+    {
+        // La tabla tal como era antes de `completo`, `cierre` y `limpio`, con un boletín.
+        let db = rusqlite::Connection::open(&ruta).unwrap();
+        db.execute_batch(
+            "CREATE TABLE boletines (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, frecuencia_hz INTEGER NOT NULL, nivel_db REAL NOT NULL, segundos REAL NOT NULL,
+               same TEXT, origen TEXT, evento TEXT, zonas TEXT, vigencia_min INTEGER, emision TEXT, emisora TEXT, fin_same INTEGER NOT NULL DEFAULT 0, decodificador TEXT,
+               tono TEXT, tono_s REAL, wav TEXT, bytes INTEGER NOT NULL DEFAULT 0, estado TEXT NOT NULL, texto TEXT, nota TEXT, transcrito_s REAL, modelo TEXT, lat REAL, lon REAL);
+             INSERT INTO boletines (ts, frecuencia_hz, nivel_db, segundos, wav, bytes, estado, texto) VALUES (100, 162525000, 10.5, 20.0, 'alerta/2026-11-30/viejo.wav', 640020, 'listo', 'texto de antes');",
+        )
+        .unwrap();
+    }
+    for vez in 0..2 {
+        let mut reg = Registro::abrir(ruta.to_str().unwrap()).unwrap();
+        let filas = reg.boletines(10).unwrap();
+        let viejo = filas.last().unwrap();
+        assert_eq!((viejo.texto.as_deref(), viejo.boletin.bytes, viejo.boletin.segundos), (Some("texto de antes"), 640_020, 20.0));
+        assert_eq!(viejo.cierre, Cierre::default(), "de lo viejo no se inventa nada");
+        assert_eq!(filas.len(), 1 + vez);
+        if vez == 0 {
+            let nuevo = Boletin { ts: 200, frecuencia_hz: 162.525e6, estado: "pendiente".into(), ..Default::default() };
+            let acabo = Cierre { completo: Some("sin-final".into()), cierre: Some("tope".into()), limpio: Some(true) };
+            reg.boletin_cerrado(&nuevo, &acabo, None).unwrap();
+            assert_eq!(reg.boletines(1).unwrap().remove(0).cierre, acabo);
+        }
+    }
+}
+
+/// No es una prueba: es la medición que se cita en el SPEC. Imprime la relación señal/ruido del
+/// audio crudo y del limpio con +10 y +20 dB de portadora, y lo que cuesta de procesador.
+///   cargo test --release --test alerta medicion -- --ignored --nocapture
+#[test]
+#[ignore = "medición: tarda y solo imprime"]
+fn medicion_del_ruido_y_del_costo() {
+    let igual = |a: Alerta| a;
+    println!("portadora   audio     S/R en voz (300–3400 Hz)   S/R con todo el ruido (0–8 kHz)   sílabas contra pausas");
+    for (nombre, db) in [("modesta", DB_MODESTA), ("buena", DB_BUENA)] {
+        for limpiar in [false, true] {
+            let (r, nivel) = medir_emision(&format!("medicion-{nombre}-{limpiar}"), db, limpiar, &igual);
+            println!("{nivel:>+6.1} dB   {:<7}   {:>10.1} dB              {:>10.1} dB                      {:>10.1} dB", if limpiar { "limpio" } else { "crudo" }, r.snr_voz, r.snr_todo, r.pausas);
+        }
+    }
+    for (nombre, ajuste) in [("solo deénfasis y banda", Alerta { reduccion_db: 0.0, ..Alerta::default() }), ("sin deénfasis", Alerta { deenfasis_us: 0.0, ..Alerta::default() })] {
+        let (r, nivel) = medir_emision("medicion-etapas", DB_MODESTA, true, &|a| Alerta { whisper: a.whisper, modelo: a.modelo, multimon: a.multimon, ..ajuste.clone() });
+        println!("{nivel:>+6.1} dB   {nombre}: voz {:.1} dB, todo {:.1} dB, pausas {:.1} dB", r.snr_voz, r.snr_todo, r.pausas);
+    }
+
+    // Con DOGMA_VOZ=<voz.wav> (16 bits, mono) y DOGMA_SALIDA=<carpeta>: esa voz «transmitida» con
+    // señal modesta y con señal buena, y el audio que queda guardado sin limpiar y limpio, para
+    // oírlos y compararlos. Nada de esto sale al aire ni se versiona.
+    if let (Ok(voz), Ok(salida)) = (std::env::var("DOGMA_VOZ"), std::env::var("DOGMA_SALIDA")) {
+        let (tasa, pcm) = dogma::audio::leer_wav_mono(Path::new(&voz)).unwrap();
+        let mut sonido: Vec<f32> = pcm.iter().map(|v| *v as f32 / 32768.0).collect();
+        dogma::voz::preenfasis(&mut sonido, 530.0, tasa as f64);
+        // Como el limitador de un transmisor: los picos, ya con preénfasis, al 80 % de la desviación.
+        let pico = sonido.iter().fold(1e-9f32, |m, v| m.max(v.abs()));
+        sonido.iter_mut().for_each(|v| *v *= 0.8 / pico);
+        let dura = sonido.len() as f64 / tasa as f64;
+        std::fs::create_dir_all(&salida).unwrap();
+        for (nombre, db) in [("modesta", DB_MODESTA), ("buena", DB_BUENA)] {
+            for limpiar in [false, true] {
+                let dir = carpeta("medicion-voz");
+                let mut oyente = Oyente::nuevo(&Alerta { limpiar, ..config(&dir, "echo texto") }, &dir, Some(registro(&dir)), tablero());
+                let mut aire = Modulada::nueva(TASA, 162.525e6, db, sonido.clone(), tasa as f64, 80);
+                let r = escuchar(&mut oyente, &mut aire, dura + 1.5);
+                let destino = Path::new(&salida).join(format!("{nombre}-{}.wav", if limpiar { "limpio" } else { "crudo" }));
+                std::fs::copy(ruta_wav(&dir, r.boletines[0].wav.as_ref().unwrap()).unwrap(), &destino).unwrap();
+                println!("voz con señal {nombre} ({:+.1} dB): {}", r.boletines[0].nivel_db, destino.display());
+            }
+        }
+    }
+
+    // Costo de la limpieza: un minuto de audio ruidoso.
+    let dir = carpeta("medicion-costo");
+    let mut oyente = Oyente::nuevo(&Alerta { limpiar: false, ..config(&dir, "echo texto") }, &dir, Some(registro(&dir)), tablero());
+    let mut aire = Modulada::nueva(TASA, 162.525e6, DB_MODESTA, habla(20.0), 16_000.0, 78);
+    let r = escuchar(&mut oyente, &mut aire, 21.5);
+    let crudo: Vec<i16> = muestras_de(&ruta_wav(&dir, r.boletines[0].wav.as_ref().unwrap()).unwrap()).iter().map(|v| (v * 32768.0) as i16).collect();
+    let minuto: Vec<i16> = crudo.iter().cycle().take(60 * 16_000).copied().collect();
+    let t0 = Instant::now();
+    let veces = 5;
+    for _ in 0..veces {
+        std::hint::black_box(dogma::voz::limpiar(&minuto, 16_000.0, &Alerta::default()));
+    }
+    println!("limpieza (voz.rs): {:.3} s de procesador por minuto de audio", t0.elapsed().as_secs_f64() / veces as f64);
+
+    // Costo de la escucha completa (medir los siete canales, demodular, SAME, tono) con la tasa
+    // real del receptor, sobre IQ ya fabricado para no contar lo que cuesta fabricarlo.
+    struct Grabada {
+        tasa: f64,
+        iq: Vec<Complex32>,
+        pos: usize,
+    }
+    impl FuenteIq for Grabada {
+        fn nombre(&self) -> String {
+            "IQ en memoria".into()
+        }
+        fn tasa(&self) -> f64 {
+            self.tasa
+        }
+        fn sintonizar(&mut self, _: f64) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn leer(&mut self, buf: &mut [Complex32]) -> anyhow::Result<()> {
+            for m in buf.iter_mut() {
+                *m = self.iq[self.pos % self.iq.len()];
+                self.pos += 1;
+            }
+            Ok(())
+        }
+    }
+    let tasa = Config::de_texto(include_str!("../bandas.toml")).unwrap().radio.tasa_hz;
+    let segundos = 10.0;
+    let mut origen = Modulada::nueva(tasa, 162.525e6, DB_MODESTA, habla(segundos + 1.0), 16_000.0, 79);
+    origen.sintonizar(centro_hz()).unwrap();
+    let mut iq = vec![Complex32::default(); (tasa * segundos) as usize];
+    origen.leer(&mut iq).unwrap();
+    for limpiar in [false, true, false, true] {
+        let dir = carpeta("medicion-escucha");
+        let mut oyente = Oyente::nuevo(&Alerta { limpiar, ..config(&dir, "echo texto") }, &dir, Some(registro(&dir)), tablero());
+        let mut fuente = Grabada { tasa, iq: iq.clone(), pos: 0 };
+        // La emisión no calla nunca: se para a mano para no esperar al tope de dos minutos.
+        let parar = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let r = oyente.escuchar(&mut fuente, Some(segundos - 0.5), false, &parar, &|| None, &mut |l| {
+            if l.segundos >= segundos - 0.6 {
+                parar.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let r = r.unwrap();
+        println!(
+            "escucha completa a {:.0} kHz, limpiar = {limpiar}: {:.2} s de procesador por minuto de señal ({} boletín de {:.1} s)",
+            tasa / 1e3,
+            t0.elapsed().as_secs_f64() * 60.0 / r.segundos,
+            r.boletines.len(),
+            r.boletines.first().map_or(0.0, |b| b.segundos)
+        );
+    }
 }

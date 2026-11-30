@@ -34,6 +34,8 @@ pub struct Config {
     /// Calibración y vigilancia de la ganancia por plan (SPEC-ganancia.md). Opcional entera.
     #[serde(default)]
     pub ganancia: AjusteGanancia,
+    #[serde(default)]
+    pub explorar: Explorar,
 }
 
 /// Ganancia pedida en `bandas.toml`: un número de dB o `"auto"` (se calibra sola por plan).
@@ -123,6 +125,10 @@ pub struct Alerta {
     pub segundos: f64,
     /// El turno corre cada tantas vueltas de barrido.
     pub cada: u64,
+    /// Si está, manda sobre `cada`: el turno corre cuando han pasado estos minutos desde la última
+    /// escucha (y en la primera vuelta). Las vueltas duran distinto según lo que haya en el aire;
+    /// con minutos se sabe cuánto tiempo se le quita al barrido.
+    pub cada_min: Option<f64>,
     /// dB que la potencia de un canal debe rebasar al piso para darlo por portadora. Sin
     /// portadora no se demodula ni se guarda nada.
     pub umbral_db: f32,
@@ -145,6 +151,23 @@ pub struct Alerta {
     /// Segundo decodificador SAME: recibe el sonido (16 bits, mono, 22050 Hz) por su entrada
     /// estándar. Vacío = solo el decodificador propio.
     pub multimon: String,
+    /// Limpiar la voz que se guarda y se transcribe (`voz.rs`). El decodificador SAME y el
+    /// detector de tono reciben siempre el sonido sin estos filtros. `false` = el WAV sale crudo.
+    pub limpiar: bool,
+    /// Deénfasis de FM angosta, en microsegundos (530 = esquina en 300 Hz, lo normal en VHF de
+    /// voz). 0 = sin deénfasis. Si la voz sale opaca, la emisora no preenfatiza: bájalo o ponlo en 0.
+    pub deenfasis_us: f64,
+    /// Banda de voz que se conserva. `voz_min_hz = 0` quita el pasaaltos; `voz_max_hz` de 8000 o
+    /// más, el pasabajos.
+    pub voz_min_hz: f64,
+    pub voz_max_hz: f64,
+    /// Cuánto se baja, como mucho, lo que queda al nivel del ruido (reducción espectral suave).
+    /// 0 = sin reducción de ruido.
+    pub reduccion_db: f32,
+    /// A dónde se lleva el pico de la voz al normalizar el volumen (dB respecto a la escala
+    /// completa), y lo más que se puede subir para lograrlo.
+    pub pico_dbfs: f32,
+    pub ganancia_max_db: f32,
 }
 
 impl Default for Alerta {
@@ -154,6 +177,7 @@ impl Default for Alerta {
             canal_mhz: None,
             segundos: 20.0,
             cada: 6,
+            cada_min: None,
             umbral_db: 6.0,
             max_boletin_s: 120.0,
             min_voz_s: 2.0,
@@ -165,6 +189,13 @@ impl Default for Alerta {
             tope_s: 300.0,
             cola_max: 4,
             multimon: "multimon-ng -q -t raw -a EAS -".into(),
+            limpiar: true,
+            deenfasis_us: 530.0,
+            voz_min_hz: 300.0,
+            voz_max_hz: 3400.0,
+            reduccion_db: 10.0,
+            pico_dbfs: -3.0,
+            ganancia_max_db: 24.0,
         }
     }
 }
@@ -197,6 +228,23 @@ impl Alerta {
     /// ¿Toca escuchar en esta vuelta de barrido (la primera es la 1)?
     pub fn toca(&self, vuelta: u64) -> bool {
         self.activo && self.cada > 0 && vuelta % self.cada == 0
+    }
+
+    /// Lo mismo, sabiendo cuánto hace de la última escucha (`None` = todavía ninguna). Con
+    /// `cada_min` decide el tiempo; sin él, las vueltas.
+    pub fn toca_ahora(&self, vuelta: u64, desde_la_ultima: Option<std::time::Duration>) -> bool {
+        match self.cada_min {
+            Some(min) => self.activo && desde_la_ultima.is_none_or(|d| d.as_secs_f64() >= min * 60.0),
+            None => self.toca(vuelta),
+        }
+    }
+
+    /// «cada 6 vueltas» o «cada 60 min», para mostrar.
+    pub fn cada_texto(&self) -> String {
+        match self.cada_min {
+            Some(min) => format!("cada {min:.0} min"),
+            None => format!("cada {} vueltas", self.cada),
+        }
     }
 }
 
@@ -616,6 +664,9 @@ impl Config {
             bail!("seguir.constante debe estar entre 0 y 1");
         }
         let a = &self.alerta;
+        if a.cada_min.is_some_and(|m| !(m > 0.0 && m <= 1440.0)) {
+            bail!("[alerta] cada_min debe estar entre 0 y 1440 minutos (un día)");
+        }
         if !(a.segundos > 0.0 && a.segundos <= 3600.0) || a.cada == 0 {
             bail!("[alerta] segundos debe estar entre 0 y 3600, y cada ser al menos 1");
         }
@@ -627,6 +678,12 @@ impl Config {
         }
         if !(a.umbral_db > 0.0) {
             bail!("[alerta] umbral_db debe ser mayor que 0");
+        }
+        if !((0.0..=5000.0).contains(&a.deenfasis_us) && a.voz_min_hz >= 0.0 && a.voz_max_hz >= a.voz_min_hz + 500.0) {
+            bail!("[alerta] deenfasis_us debe estar entre 0 y 5000, y voz_max_hz quedar al menos 500 Hz arriba de voz_min_hz (de fábrica: 530, 300 y 3400)");
+        }
+        if !((0.0..=30.0).contains(&a.reduccion_db) && (-40.0..=0.0).contains(&a.pico_dbfs) && (0.0..=60.0).contains(&a.ganancia_max_db)) {
+            bail!("[alerta] reduccion_db debe estar entre 0 y 30, pico_dbfs entre -40 y 0, y ganancia_max_db entre 0 y 60 (de fábrica: 10, -3 y 24)");
         }
         let mut turnos = std::collections::HashSet::new();
         for t in &self.turnos {
@@ -694,5 +751,59 @@ impl Config {
 
     pub fn esta_ignorada(&self, hz: f64) -> bool {
         self.ignoradas.iter().any(|i| (hz - i.mhz * 1e6).abs() <= i.tolerancia_khz * 1e3)
+    }
+}
+
+/// Modo exploración (SPEC-explorar.md): el agente del deck busca señales por su cuenta un rato,
+/// las graba con `deck escuchar`, las analiza y deja un informe. Nunca arranca sola. Todo tiene
+/// valor de fábrica: un `bandas.toml` sin la sección `[explorar]` funciona igual.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Explorar {
+    /// Planes cuya voz sí se puede pasar a texto: emisiones públicas por naturaleza. De todo lo
+    /// demás (radios de dos vías, enlaces) solo se anotan metadatos.
+    pub transcribir: Vec<String>,
+    /// Lo que dura una exploración si no se dice (el tope es `MAX_MINUTOS_EXPLORAR`).
+    pub minutos: f64,
+    /// Tope de turnos del agente en una exploración.
+    pub max_turnos: u32,
+    /// Carpeta de las escuchas a pedido. `~` es la carpeta del usuario.
+    pub directorio: String,
+    /// Tope de todo lo que hay en esa carpeta. Al llegar se borran las escuchas más viejas que
+    /// ningún informe cita; si aun así no cabe, no se graba y se avisa.
+    pub max_mb: f64,
+    /// Segundos de una escucha si no se dice (el tope es `MAX_SEGUNDOS_ESCUCHA`).
+    pub segundos: f64,
+}
+
+/// Lo más que dura una exploración, se pida lo que se pida.
+pub const MAX_MINUTOS_EXPLORAR: f64 = 120.0;
+/// Lo más que dura una escucha angosta; la ancha (256 kS/s) se queda en `MAX_SEGUNDOS_ANCHA`.
+pub const MAX_SEGUNDOS_ESCUCHA: f64 = 120.0;
+pub const MAX_SEGUNDOS_ANCHA: f64 = 30.0;
+
+impl Default for Explorar {
+    fn default() -> Self {
+        Explorar {
+            transcribir: vec!["fm".into(), "alerta".into()],
+            minutos: 20.0,
+            max_turnos: 150,
+            directorio: "~/dogma/escucha".into(),
+            max_mb: 300.0,
+            segundos: 20.0,
+        }
+    }
+}
+
+impl Config {
+    /// El plan al que pertenece una frecuencia: el más angosto que la contiene («todo» no cuenta
+    /// si hay otro). `None` = ninguno la cubre.
+    pub fn plan_de(&self, mhz: f64) -> Option<&Plan> {
+        self.planes.iter().filter(|p| p.inicio_mhz <= mhz && mhz <= p.fin_mhz).min_by(|a, b| (a.fin_mhz - a.inicio_mhz).total_cmp(&(b.fin_mhz - b.inicio_mhz)))
+    }
+
+    /// ¿Se puede pasar a texto la voz de esta frecuencia? Solo si su plan está en `[explorar] transcribir`.
+    pub fn transcribible(&self, mhz: f64) -> bool {
+        self.plan_de(mhz).is_some_and(|p| self.explorar.transcribir.iter().any(|t| *t == p.nombre))
     }
 }

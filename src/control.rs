@@ -17,7 +17,7 @@ use std::time::Duration;
 /// Nombres de las pantallas de la rotación, en su orden.
 pub const PANTALLAS: [&str; 7] = ["espectro", "contactos", "bandas", "posicion", "redes", "sistema", "alertas"];
 
-const AYUDA: &str = "órdenes: estado | pantalla <espectro|contactos|bandas|posicion|redes|sistema|alertas> | rotar | fijar <MHz> | barrer | audio <si|no> | aviso <texto> | boletin [id]";
+const AYUDA: &str = "órdenes: estado | pantalla <espectro|contactos|bandas|posicion|redes|sistema|alertas> | rotar | fijar <MHz> | barrer | audio <si|no> | aviso <texto> | boletin [id] | escuchar <MHz> [segundos] [ancha] | escucha [id] | seguir <si|no|restaurar> | mascota <auto|reposo|escuchando|analizando|hallazgo|duda|fastidio|alarma|informe|dormida> | solo <todo|aviones|alertas|restaurar|plan o turno…> | sintonizar [MHz]";
 
 /// Dónde vive el socket: `DOGMA_SOCKET`, o la carpeta de la sesión del usuario, o (sin ella) una
 /// carpeta privada en su casa. Nunca en una carpeta compartida como `/tmp`: ahí otro usuario
@@ -122,6 +122,42 @@ pub fn atender(tablero: &Tablero, catalogo: &Catalogo, linea: &str) -> Value {
             tablero.avisar_agente(crate::registro::ahora(), resto);
             json!({ "ok": true })
         }
+        "escuchar" => escuchar(tablero, resto),
+        "escucha" => escucha(tablero, resto),
+        "seguir" => match resto.to_lowercase().as_str() {
+            "si" | "sí" | "on" | "1" => {
+                tablero.seguir_temporal(Some(true));
+                json!({ "ok": true, "seguir": true, "nota": "solo por ahora: no cambia lo guardado en AJUSTES; «seguir restaurar» lo deja como estaba" })
+            }
+            "no" | "off" | "0" => {
+                tablero.seguir_temporal(Some(false));
+                json!({ "ok": true, "seguir": false, "nota": "solo por ahora: no cambia lo guardado en AJUSTES; «seguir restaurar» lo deja como estaba" })
+            }
+            "restaurar" => {
+                tablero.seguir_temporal(None);
+                json!({ "ok": true, "seguir": tablero.seguir_activo(), "nota": "vale otra vez lo de AJUSTES" })
+            }
+            _ => fallo("seguir necesita «si», «no» o «restaurar»"),
+        },
+        "solo" => solo(tablero, resto),
+        "sintonizar" => {
+            let texto = resto.replace(',', ".");
+            let texto = texto.trim_end_matches("mhz").trim_end_matches("MHz").trim();
+            let mhz = match texto {
+                "" => None,
+                t => match t.parse::<f64>() {
+                    Ok(m) => Some(m),
+                    Err(_) => return fallo("sintonizar lleva una frecuencia en MHz (o nada, para entrar donde estaba el dial), p. ej.: sintonizar 96.1"),
+                },
+            };
+            match tablero.sintonizar(mhz) {
+                Ok(_) => json!({ "ok": true, "sintonizador": sintonizador(tablero), "nota": "el muro pasa al sintonizador y el receptor llega al terminar el plan en curso; «barrer» lo suelta" }),
+                Err(e) => fallo(e),
+            }
+        }
+        "mascota" => mascota(tablero, resto),
+        "exploracion" | "exploración" => exploracion(tablero, resto),
+        "hallazgo" => hallazgo(tablero, resto),
         "" | "ayuda" => json!({ "ok": true, "ayuda": AYUDA }),
         otra => fallo(format!("no conozco la orden «{otra}». {AYUDA}")),
     }
@@ -129,6 +165,8 @@ pub fn atender(tablero: &Tablero, catalogo: &Catalogo, linea: &str) -> Value {
 
 fn estado(tablero: &Tablero) -> Value {
     let ganancia = ganancia(&tablero.ganancia());
+    let seleccion = seleccion(tablero);
+    let sintonizador = sintonizador(tablero);
     tablero.leer(|e| {
         let fase = match &e.fase {
             Fase::Arrancando => "arrancando".to_string(),
@@ -138,6 +176,8 @@ fn estado(tablero: &Tablero) -> Value {
             Fase::Terminado => "terminado".to_string(),
             Fase::Fija(n) => format!("señal fija: {n}"),
         };
+        let ts = crate::registro::ahora();
+        let agente_abierto = e.muro.as_ref().is_some_and(|m| m.agente_abierto);
         json!({
             "ok": true,
             "fase": fase,
@@ -163,7 +203,198 @@ fn estado(tablero: &Tablero) -> Value {
             "alerta": alerta(&e.alerta),
             "aviones": aviones(&e.aviones),
             "ganancia": ganancia,
+            "seguir": json!({ "activo": e.seguir_temporal.unwrap_or(e.seguir), "en_ajustes": e.seguir, "temporal": e.seguir_temporal }),
+            "escucha": json!({ "pendiente": e.escucha.pendiente.as_ref().map(|p| p.id), "grabando": e.escucha.en_curso.as_ref().map(|p| p.id), "ultima": e.escucha.hecha.as_ref().map(|(id, _)| *id) }),
+            "seleccion": seleccion,
+            "sintonizador": sintonizador,
+            "gps_receptor": e.posicion.as_ref().map(gps_receptor),
+            "mascota": json!({
+                "gesto": crate::mascota::gesto_de(e, agente_abierto.then_some(ts), ts).nombre(),
+                "fijada": e.mascota.fijada.filter(|(_, cuando)| ts - cuando < crate::mascota::FIJADA_S).map(|(g, _)| g.nombre()),
+                "exploracion_restan_s": e.mascota.restan_s(ts),
+                "hallazgos": e.mascota.hallazgos_total,
+            }),
         })
+    })
+}
+
+/// El dial del sintonizador manual, para `estado`. `null` = el muro no está en el sintonizador.
+fn sintonizador(tablero: &Tablero) -> Value {
+    let d = tablero.dial();
+    if !d.activo {
+        return Value::Null;
+    }
+    json!({ "mhz": d.mhz, "paso_khz": d.paso_khz(), "modo": d.modo.rotulo().to_lowercase(), "silenciador_db": d.silenciador_db, "buscando": d.buscando || d.busqueda.is_some(), "aviso": d.aviso })
+}
+
+/// Qué se barre, para `estado`: los planes y turnos vigentes (nombres de `bandas.toml`), si es
+/// todo, cómo lo dice la cabecera del muro y si lo puso el control o viene de AJUSTES.
+fn seleccion(tablero: &Tablero) -> Value {
+    let oferta = tablero.oferta();
+    let vigente = tablero.seleccion_vigente();
+    let (guardada, temporal) = tablero.selecciones();
+    let nombres = |v: Vec<&crate::seleccion::Opcion>| v.iter().map(|o| o.nombre.clone()).collect::<Vec<_>>();
+    json!({
+        "todo": oferta.resumen(&vigente).is_none(),
+        "resumen": oferta.resumen(&vigente),
+        "planes": nombres(oferta.planes_de(&vigente)),
+        "turnos": nombres(oferta.turnos_de(&vigente)),
+        "planes_que_hay": oferta.planes.len(),
+        "turnos_que_hay": oferta.turnos.len(),
+        "por_control": temporal.is_some(),
+        "en_ajustes": oferta.resumen(&guardada).unwrap_or_else(|| "TODO".into()),
+    })
+}
+
+/// `solo <todo|aviones|alertas|restaurar|nombres…>`: qué planes y turnos se barren desde la
+/// siguiente vuelta. Lista cerrada: solo nombres que existen en `bandas.toml`. No toca lo
+/// guardado en AJUSTES; «solo restaurar» lo deja como estaba.
+fn solo(tablero: &Tablero, resto: &str) -> Value {
+    let minusculas = resto.to_lowercase();
+    let palabras: Vec<&str> = minusculas.split_whitespace().collect();
+    let pedida = match palabras.as_slice() {
+        ["restaurar"] => None,
+        otras => match tablero.oferta().de_palabras(otras) {
+            Ok(s) => Some(s),
+            Err(e) => return fallo(e),
+        },
+    };
+    let restaurada = pedida.is_none();
+    if let Err(e) = tablero.seleccion_temporal(pedida) {
+        return fallo(e);
+    }
+    let nota = if restaurada { "vale otra vez lo de AJUSTES; aplica al empezar la siguiente vuelta" } else { "aplica al empezar la siguiente vuelta. Solo por ahora: no cambia lo guardado en AJUSTES; «solo restaurar» lo deja como estaba" };
+    json!({ "ok": true, "seleccion": seleccion(tablero), "nota": nota })
+}
+
+/// Lo que dice el GPS de sí mismo aunque no tenga fix, para `estado`: solo números y, del módulo,
+/// las etiquetas ya acotadas (letras, dígitos y poco más) que guarda `sondas`.
+pub fn gps_receptor(p: &crate::sondas::Posicion) -> Value {
+    let ahora = std::time::Instant::now();
+    p.detalle(|d| {
+        json!({
+            "hablando": d.hablando(ahora),
+            "tramas": d.tramas,
+            "errores_de_suma": d.errores,
+            "a_la_vista": d.a_la_vista(ahora),
+            "en_uso": d.en_uso_total(ahora),
+            "tipo_fix": d.tipo_fix(ahora).map(|m| match m { 3 => "3D", 2 => "2D", _ => "sin fix" }),
+            "fecha_creible": d.fecha_creible(),
+            "modelo": d.modelo,
+            "firmware": d.firmware,
+            "pps": match d.pps { crate::sondas::Pps::Pulso => "pulso", crate::sondas::Pps::SinPulso => "sin pulso", crate::sondas::Pps::SinDispositivo => "sin dispositivo" },
+        })
+    })
+}
+
+/// `mascota <gesto|auto>`: el agente le pone un gesto a su mascota por un rato. Lista cerrada:
+/// aquí no viaja texto libre.
+fn mascota(tablero: &Tablero, resto: &str) -> Value {
+    use crate::mascota::{Gesto, FIJADA_S};
+    let pedido = resto.to_lowercase();
+    let gesto = match pedido.as_str() {
+        "auto" => None,
+        otro => match Gesto::de_nombre(otro) {
+            Some(g) => Some(g),
+            None => return fallo(format!("no conozco ese gesto. Hay: auto|{}", crate::mascota::lista())),
+        },
+    };
+    tablero.mascota(|m| m.fijar(gesto, crate::registro::ahora()));
+    match gesto {
+        Some(g) => json!({ "ok": true, "mascota": g.nombre(), "nota": format!("dura {FIJADA_S} s y vuelve sola al automático; «mascota auto» la suelta antes. Una alarma del equipo manda sobre cualquier gesto") }),
+        None => json!({ "ok": true, "mascota": "auto" }),
+    }
+}
+
+/// `exploracion <fin>|fin`: lo manda `deck` (el guion de la exploración, `deck reloj`), no el
+/// agente. `<fin>` es la hora Unix en que el reloj la corta; se acepta solo si cae en un plazo creíble.
+fn exploracion(tablero: &Tablero, resto: &str) -> Value {
+    if resto == "fin" {
+        tablero.mascota(|m| m.terminar_exploracion());
+        return json!({ "ok": true, "exploracion": Value::Null });
+    }
+    let ts = crate::registro::ahora();
+    match resto.parse::<i64>() {
+        Ok(fin) if tablero.mascota(|m| m.explorar(fin, ts)) => json!({ "ok": true, "exploracion": fin, "restan_s": (fin - ts).max(0) }),
+        _ => fallo("exploracion necesita la hora Unix en que termina (de aquí a tres horas como mucho) o «fin»"),
+    }
+}
+
+/// `hallazgo <clase> [MHz]`: lo manda `deck hallazgo` al anotar uno. Al muro solo llegan la clase
+/// (de la lista cerrada de `explorar`) y la frecuencia: el texto del hallazgo se queda en el informe.
+fn hallazgo(tablero: &Tablero, resto: &str) -> Value {
+    let mut partes = resto.split_whitespace();
+    let Some(clase) = partes.next().and_then(|c| crate::explorar::CLASES.iter().position(|k| *k == c)) else {
+        return fallo(format!("hallazgo necesita una clase: {}", crate::explorar::CLASES.join("|")));
+    };
+    let mhz = match partes.next() {
+        None => None,
+        Some(t) => match t.parse::<f64>() {
+            Ok(f) if f.is_finite() && (0.0..=RANGO_RECEPTOR_MHZ.1).contains(&f) => Some(f),
+            _ => return fallo("la frecuencia del hallazgo va en MHz, dentro de lo que sintoniza el receptor"),
+        },
+    };
+    if partes.next().is_some() {
+        return fallo("hallazgo lleva solo la clase y la frecuencia");
+    }
+    tablero.mascota(|m| m.anotar(clase, mhz, crate::registro::ahora()));
+    json!({ "ok": true })
+}
+
+/// `escuchar <MHz> [segundos] [ancha]`: pide que el receptor se quede en una frecuencia y grabe
+/// unos segundos de IQ. No espera: contesta con el número de la escucha, y `escucha <id>` dice
+/// cómo va. El receptor es de `dogma`; por eso graba él y no quien lo pide.
+fn escuchar(tablero: &Tablero, resto: &str) -> Value {
+    use crate::bandas::{MAX_SEGUNDOS_ANCHA, MAX_SEGUNDOS_ESCUCHA};
+    let mut partes = resto.split_whitespace();
+    let Some(mhz) = partes.next().and_then(|t| t.replace(',', ".").trim_end_matches("mhz").trim_end_matches("MHz").parse::<f64>().ok()) else {
+        return fallo("escuchar necesita una frecuencia en MHz, p. ej.: escuchar 466.85 20");
+    };
+    if !(RANGO_RECEPTOR_MHZ.0..=RANGO_RECEPTOR_MHZ.1).contains(&mhz) {
+        return fallo(format!("{mhz} MHz está fuera de lo que sintoniza el receptor ({} a {} MHz)", RANGO_RECEPTOR_MHZ.0, RANGO_RECEPTOR_MHZ.1));
+    }
+    let (mut segundos, mut ancha) = (None, false);
+    for p in partes {
+        match p.to_lowercase().as_str() {
+            "ancha" => ancha = true,
+            otro => match otro.parse::<f64>() {
+                Ok(s) if s.is_finite() && s >= 1.0 => segundos = Some(s),
+                _ => return fallo(format!("no entiendo «{otro}»: escuchar <MHz> [segundos, de 1 en adelante] [ancha]")),
+            },
+        }
+    }
+    let tope = if ancha { MAX_SEGUNDOS_ANCHA } else { MAX_SEGUNDOS_ESCUCHA };
+    // Sin segundos se usa lo de `[explorar] segundos` (el motor lo sabe): aquí viaja como 0.
+    let segundos = segundos.map_or(0.0, |s| s.min(tope));
+    match tablero.escucha_pedir(mhz, segundos, ancha) {
+        Ok(id) => json!({ "ok": true, "id": id, "mhz": mhz, "segundos": segundos, "ancha": ancha, "nota": "el receptor llega al terminar el plan en curso; pregunta con «escucha <id>»" }),
+        Err(e) => fallo(e),
+    }
+}
+
+/// `escucha [id]`: cómo va una escucha pedida. Solo trae lo que escribe `dogma` (ruta, números y
+/// el nombre del plan): nada captado del aire. El análisis se pide aparte, con `deck analizar`.
+fn escucha(tablero: &Tablero, resto: &str) -> Value {
+    let pedido = match resto {
+        "" => None,
+        t => match t.parse::<u64>() {
+            Ok(id) => Some(id),
+            Err(_) => return fallo("escucha necesita el número que devolvió «escuchar» (o nada, para la última)"),
+        },
+    };
+    tablero.leer(|e| {
+        let es = |id: u64| pedido.is_none_or(|p| p == id);
+        if let Some(p) = e.escucha.pendiente.as_ref().filter(|p| es(p.id)) {
+            return json!({ "ok": true, "id": p.id, "estado": "pendiente", "mhz": p.mhz });
+        }
+        if let Some(p) = e.escucha.en_curso.as_ref().filter(|p| es(p.id)) {
+            return json!({ "ok": true, "id": p.id, "estado": "grabando", "mhz": p.mhz });
+        }
+        match e.escucha.hecha.as_ref().filter(|(id, _)| es(*id)) {
+            Some((id, Ok(h))) => json!({ "ok": true, "id": id, "estado": "lista", "mhz": h.mhz, "archivo": h.archivo, "segundos": h.segundos, "tasa_hz": h.tasa_hz, "bytes": h.bytes, "plan": h.plan }),
+            Some((id, Err(m))) => json!({ "ok": false, "id": id, "estado": "fallo", "error": m }),
+            None => fallo("no hay ninguna escucha con ese número en esta sesión de dogma"),
+        }
     })
 }
 
@@ -251,6 +482,7 @@ fn alerta(a: &crate::tablero::EstadoAlerta) -> Value {
         "escuchando": a.escuchando,
         "segundos": a.segundos,
         "cada_vueltas": a.cada,
+        "cada_min": a.cada_min,
         "umbral_db": a.umbral_db,
         "canales": a.canales.iter().map(|c| json!({ "mhz": c.mhz, "sobre_piso_db": c.sobre_piso_db.map(decima), "presente": c.presente, "ultima_portadora": c.ultima_portadora })).collect::<Vec<_>>(),
         "canal_abierto_mhz": a.canal_abierto,
@@ -280,6 +512,8 @@ fn alerta(a: &crate::tablero::EstadoAlerta) -> Value {
             // Cuánto texto hay, no el texto: para leerlo, la orden `boletin`.
             "texto_caracteres": b.texto.as_ref().map_or(0, |t| t.chars().count()),
             "con_audio": b.con_audio,
+            // Solo los cuatro valores que escribe dogma: si | sin-final | sin-inicio | no-aplica.
+            "completo": b.completo.as_deref().and_then(|c| ["si", "sin-final", "sin-inicio", "no-aplica"].into_iter().find(|v| *v == c)),
         })),
         "boletines_sesion": a.boletines,
         "boletines_en_base": a.boletines_en_base,

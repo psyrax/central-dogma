@@ -9,8 +9,15 @@
 //! - Fuera de loopback no arranca sin ficha, y sin ficha válida contesta 401 y nada más.
 //! - Los archivos que entrega salen de la tabla `grabaciones` por su número, nunca de un nombre
 //!   que mande el navegador, y se comprueba que queden dentro de la carpeta de capturas.
+//! - No sale a internet, salvo que se pida al arrancar: con `--datos-de-vuelos` pregunta por
+//!   los aviones oídos a un servicio público fijo (ver `datos_vuelos`) y con `--mapa` baja
+//!   teselas de OpenStreetMap (ver `mapa`). La página nunca carga nada de otro origen.
 //! - Topes: conexiones simultáneas, tamaño de la petición, filas por respuesta y tamaño de lo
-//!   que se demodula.
+//!   que se demodula o se analiza.
+//! - «ANALIZAR» corre el análisis de `escucha` (el de `deck analizar`) sobre lo que ya está en
+//!   disco: una grabación del escáner, por su número, o una escucha a pedido, por un nombre que
+//!   tiene que estar en el listado de su carpeta. No graba nada nuevo, y de las escuchas no
+//!   entrega audio ni transcripción: solo las medidas, y de lo privado solo metadatos.
 //!
 //! El servidor HTTP está hecho a mano sobre `std::net` (una petición por conexión) para tener
 //! esos topes sin traer un framework: son pocas rutas y todas de lectura.
@@ -18,7 +25,10 @@
 use crate::audio::{cabecera_wav, Demodulador, Modo, TASA_AUDIO, VOLUMEN_MAX};
 use crate::bandas::Config;
 use crate::catalogo::{Catalogo, Senal};
+use crate::datos_vuelos::{self, DatosDeVuelos};
 use crate::dsp::{a_db, percentil, Espectrometro};
+use crate::escucha::{self, Modulacion};
+use crate::mapa::{self, Mapa};
 use anyhow::{bail, Context, Result};
 use num_complex::Complex32;
 use rusqlite::types::ValueRef;
@@ -30,8 +40,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Dónde escucha si no se pide otra cosa: solo este equipo.
 pub const ESCUCHA_DEFECTO: &str = "127.0.0.1:8737";
@@ -47,6 +57,17 @@ const FILAS_DEFECTO: i64 = 200;
 const MAX_IQ_BYTES: u64 = 64 << 20;
 /// Audios ya demodulados que se guardan: el navegador pide el mismo WAV por pedazos.
 const AUDIOS_GUARDADOS: usize = 6;
+/// Lo más grande que se analiza aquí: 64 MB son 4 min de escucha angosta (64 kS/s) o 1 min de
+/// ancha. Lo que pese más se analiza en el deck, que no le quita memoria a esta web.
+const MAX_ANALISIS_BYTES: u64 = 64 << 20;
+/// Análisis que se guardan en memoria, y cuánto: volver a pedir el mismo no lo recalcula.
+const ANALISIS_GUARDADOS: usize = 24;
+const ANALISIS_CADUCA: Duration = Duration::from_secs(15 * 60);
+/// Con menos segundos que esto no alcanza para leer morse ni para ver el ritmo de las ráfagas
+/// (las grabaciones del escáner son de 2 s): el resultado lleva un aviso que lo dice.
+const SEGUNDOS_CORTA: f64 = 8.0;
+/// Escuchas que salen en una lista (las más recientes).
+const MAX_ESCUCHAS: usize = 200;
 
 const CSP: &str = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
@@ -59,6 +80,9 @@ pub struct Opciones {
     pub base: PathBuf,
     /// Carpeta de capturas: las rutas de la tabla `grabaciones` son relativas a ella.
     pub capturas: PathBuf,
+    /// Carpeta de las escuchas a pedido (las de `deck escuchar` y el modo exploración). De ahí
+    /// solo se leen las que «ANALIZAR» pide por su nombre; nunca se escribe.
+    pub escuchas: PathBuf,
     pub escucha: SocketAddr,
     /// `None` = sin ficha; fuera de loopback solo se acepta con `abierta`.
     pub ficha: Option<String>,
@@ -71,6 +95,12 @@ pub struct Opciones {
     /// Socket de control de `dogma`.
     pub socket: PathBuf,
     pub max_conexiones: usize,
+    /// `None` (de fábrica) = la web no sale a internet. Con ajustes, pregunta matrícula, tipo,
+    /// operador y ruta de los aviones oídos (`--datos-de-vuelos`).
+    pub datos_de_vuelos: Option<datos_vuelos::Ajustes>,
+    /// `None` (de fábrica) = sin mapa. Con ajustes, el deck baja teselas de OpenStreetMap para
+    /// ponerlas debajo de la traza de un avión (`--mapa`).
+    pub mapa: Option<mapa::Ajustes>,
 }
 
 // ------------------------------------------------------------------- ficha
@@ -416,6 +446,12 @@ struct Nucleo {
     /// Una sola demodulación a la vez: el procesador es del escáner.
     taller: Mutex<()>,
     audios: Mutex<VecDeque<((i64, &'static str), Arc<Vec<u8>>)>>,
+    /// Análisis ya hechos: (qué archivo y en qué estado estaba, cuándo se calculó, el resultado).
+    analisis: Mutex<VecDeque<(ClaveAnalisis, Instant, Value)>>,
+    /// Los datos de vuelos, si se encendieron.
+    vuelos: Option<DatosDeVuelos>,
+    /// El mapa, si se encendió.
+    mapa: Option<Mapa>,
 }
 
 fn candado<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -488,6 +524,79 @@ fn modo_de_clave(texto: &str) -> Option<Modo> {
         "am" => Some(Modo::Am),
         _ => None,
     }
+}
+
+/// Qué se analizó: «g:<número>» o «e:<nombre>», con el tamaño y la fecha del archivo. Si el
+/// archivo cambia, la clave cambia y lo guardado deja de valer.
+type ClaveAnalisis = (String, u64, Option<SystemTime>);
+
+/// Una escucha a pedido que está en su carpeta, con lo que dicen sus metadatos.
+struct EscuchaEnDisco {
+    /// El nombre del `.sigmf-data`, tal como está en el listado de la carpeta.
+    nombre: String,
+    datos: PathBuf,
+    meta: PathBuf,
+    bytes: u64,
+    /// La frecuencia que se pidió escuchar.
+    hz: f64,
+    tasa_hz: f64,
+    plan: Option<String>,
+    /// Cuándo se grabó (ISO, UTC), si los metadatos lo dicen bien.
+    cuando: Option<String>,
+    ancha: bool,
+}
+
+impl EscuchaEnDisco {
+    fn segundos(&self) -> f64 {
+        self.bytes as f64 / 4.0 / self.tasa_hz
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "archivo": self.nombre,
+            "mhz": (self.hz / 100.0).round() / 1e4,
+            "segundos": (self.segundos() * 10.0).round() / 10.0,
+            "tasa_hz": self.tasa_hz,
+            "bytes": self.bytes,
+            "plan": self.plan,
+            "cuando": self.cuando,
+            "ancha": self.ancha,
+            "corta": self.segundos() < SEGUNDOS_CORTA,
+            "demasiado_grande": self.bytes > MAX_ANALISIS_BYTES,
+        })
+    }
+}
+
+/// ¿Puede ser el nombre de una escucha? Solo letras, dígitos, punto, guion y guion bajo, sin
+/// punto al principio y terminado en `.sigmf-data`. Con eso no cabe ni una barra ni un `..`.
+fn nombre_de_escucha(nombre: &str) -> bool {
+    nombre.len() <= 96 && nombre.ends_with(".sigmf-data") && !nombre.starts_with('.') && nombre.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Un nombre de plan o una fecha de los metadatos: solo si no trae nada raro.
+fn rotulo_de_meta(v: &Value, extra: &[char]) -> Option<String> {
+    v.as_str().filter(|t| !t.is_empty() && t.len() <= 40 && t.chars().all(|c| c.is_alphanumeric() || extra.contains(&c))).map(String::from)
+}
+
+/// Lo que dice el RDS de una FM ancha de radiodifusión (contenido público), como en `deck
+/// analizar`. El nombre y el texto los escribió la estación: van aparte, limpios y marcados.
+fn rds_de(entrada: &escucha::Entrada, a: &escucha::Analisis) -> Option<Value> {
+    if a.modulacion != Modulacion::FmAncha || a.privada || entrada.tasa < 200e3 {
+        return None;
+    }
+    let desfase = a.frecuencia_mhz.map_or(0.0, |f| f * 1e6 - entrada.centro_hz);
+    let mut frente = crate::rds::Frente::nuevo(entrada.tasa, desfase);
+    let mut mpx = Vec::new();
+    frente.procesar(&entrada.muestras, &mut mpx);
+    let l = crate::rds::grupos_de_bits(&crate::rds::bits_de_mpx(&mpx, frente.tasa_mpx()));
+    l.hay_algo().then(|| {
+        json!({
+            "pi": l.pi.map(|p| format!("{p:04X}")),
+            "nombre_del_aire": l.ps.as_deref().map(escucha::limpio),
+            "texto_del_aire": l.rt.as_deref().map(escucha::limpio),
+            "calidad": l.calidad().round(),
+        })
+    })
 }
 
 /// Muestras de una grabación con lo que dice su `.sigmf-meta`.
@@ -755,7 +864,14 @@ impl Nucleo {
         let db = self.base()?;
         let mut lista = filas(&db, &format!("SELECT * FROM aeronaves WHERE {FILTRO} ORDER BY {columna} {sentido}, icao LIMIT ?2 OFFSET ?3"), &[&solo, &limite, &desde])?;
         lista.retain_mut(sanear_avion);
+        if let Some(vuelos) = &self.vuelos {
+            // Solo lo que ya está en la caché: armar la lista nunca sale a la red.
+            for f in &mut lista {
+                f["ficha"] = vuelos.ficha(f["icao"].as_str().unwrap_or(""), f["indicativo"].as_str(), false);
+            }
+        }
         Ok(json!({
+            "datos_de_vuelos": self.vuelos.is_some(),
             "total": uno(&db, &format!("SELECT COUNT(*) FROM aeronaves WHERE {FILTRO}"), &[&solo])?,
             "todos": uno(&db, "SELECT COUNT(*) FROM aeronaves", &[])?,
             "con_indicativo": uno(&db, "SELECT COUNT(indicativo) FROM aeronaves", &[])?,
@@ -779,10 +895,46 @@ impl Nucleo {
         let mut puntos = filas(&db, "SELECT ts, lat, lon, altitud_ft, velocidad_kt, rumbo FROM aeronaves_puntos WHERE icao = ?1 ORDER BY ts DESC, id DESC LIMIT ?2", &[&icao, &MAX_FILAS])?;
         puntos.reverse();
         Ok(json!({
+            "datos_de_vuelos": self.vuelos.is_some(),
+            "mapa": self.mapa.is_some(),
             "avion": avion,
             "puntos_total": uno(&db, "SELECT COUNT(*) FROM aeronaves_puntos WHERE icao = ?1", &[&icao])?,
             "puntos": puntos,
         }))
+    }
+
+    /// Lo que un servicio público sabe de un avión (matrícula, tipo, operador, ruta). Apagado,
+    /// la ruta no existe y no se toca nada. Encendido, solo se pregunta por aviones que están
+    /// en la base, y con el indicativo de la base: del navegador no llega más que la ICAO, que
+    /// sirve para buscar la fila. Así nadie usa el deck para consultar lo que quiera.
+    fn ficha_avion(&self, icao: &str) -> std::result::Result<Value, Fallo> {
+        let Some(vuelos) = &self.vuelos else { return Err(Fallo::no_hay("esa ruta")) };
+        let db = self.base()?;
+        let Some(mut avion) = filas(&db, "SELECT icao, indicativo FROM aeronaves WHERE icao = ?1", &[&icao])?.into_iter().next() else {
+            return Err(Fallo::no_hay("ese avión"));
+        };
+        // La base se suelta antes de salir a la red: la consulta puede tardar segundos.
+        drop(db);
+        if !sanear_avion(&mut avion) {
+            return Err(Fallo::no_hay("ese avión"));
+        }
+        Ok(vuelos.ficha(avion["icao"].as_str().unwrap_or(""), avion["indicativo"].as_str(), true))
+    }
+
+    /// Una tesela del mapa. Apagado, la ruta no existe. Del navegador llegan tres números, que
+    /// se comprueban contra su rango antes de nada: `/mapa/<z>/<x>/<y>.png`.
+    fn tesela(&self, z: &str, x: &str, y: &str) -> std::result::Result<Respuesta, Fallo> {
+        let Some(mapa) = &self.mapa else { return Err(Fallo::no_hay("esa ruta")) };
+        // Solo dígitos y sin ceros de más: una tesela tiene una sola dirección.
+        let numero = |t: &str| t.parse::<u32>().ok().filter(|n| t.len() <= 7 && n.to_string() == t);
+        let (Some(z), Some(x), Some(y)) = (numero(z), numero(x), y.strip_suffix(".png").and_then(numero)) else {
+            return Err(Fallo::no_hay("esa tesela"));
+        };
+        match mapa.tesela(z, x, y) {
+            // El navegador la guarda un día: mirar otra vez el mismo avión no le cuesta nada al deck.
+            Ok(png) => Ok(Respuesta::bytes(200, "image/png", png).con("Cache-Control", "private, max-age=86400")),
+            Err((codigo, mensaje)) => Err(Fallo::nuevo(codigo, mensaje)),
+        }
     }
 
     // --------------------------------------------------------------- alerta temprana
@@ -795,11 +947,19 @@ impl Nucleo {
         // 1 = solo los que traen SAME o tono de atención.
         let solo = i64::from(p.parametro("solo") == Some("alertas"));
         let db = self.base()?;
-        let mut lista = filas(
+        // Una base que todavía no abrió un escáner nuevo no tiene completo, cierre ni limpio: se lee sin ellas.
+        let mut lista = match filas(
             &db,
-            "SELECT id, ts, frecuencia_hz, nivel_db, segundos, same, origen, evento, zonas, vigencia_min, emision, emisora, fin_same, decodificador, tono, tono_s,                     wav IS NOT NULL AS con_audio, bytes, estado, texto, nota, transcrito_s, modelo              FROM boletines WHERE (?1 = 0 OR same IS NOT NULL OR tono IS NOT NULL) ORDER BY ts DESC, id DESC LIMIT ?2 OFFSET ?3",
+            "SELECT id, ts, frecuencia_hz, nivel_db, segundos, same, origen, evento, zonas, vigencia_min, emision, emisora, fin_same, decodificador, tono, tono_s,                     wav IS NOT NULL AS con_audio, bytes, estado, texto, nota, transcrito_s, modelo, completo, cierre, limpio              FROM boletines WHERE (?1 = 0 OR same IS NOT NULL OR tono IS NOT NULL) ORDER BY ts DESC, id DESC LIMIT ?2 OFFSET ?3",
             &[&solo, &limite, &desde],
-        )?;
+        ) {
+            Ok(l) => l,
+            Err(_) => filas(
+                &db,
+                "SELECT id, ts, frecuencia_hz, nivel_db, segundos, same, origen, evento, zonas, vigencia_min, emision, emisora, fin_same, decodificador, tono, tono_s,                     wav IS NOT NULL AS con_audio, bytes, estado, texto, nota, transcrito_s, modelo              FROM boletines WHERE (?1 = 0 OR same IS NOT NULL OR tono IS NOT NULL) ORDER BY ts DESC, id DESC LIMIT ?2 OFFSET ?3",
+                &[&solo, &limite, &desde],
+            )?,
+        };
         for f in &mut lista {
             let codigo = f["evento"].as_str().unwrap_or("").to_string();
             f["evento_nombre"] = json!(crate::same::evento(&codigo));
@@ -957,6 +1117,193 @@ impl Nucleo {
         Ok(v)
     }
 
+    // --------------------------------------------------------------- análisis de señal
+
+    /// Los nombres de las escuchas que hay en la carpeta, del más reciente al más viejo (el
+    /// nombre empieza por la fecha). Es el listado contra el que se valida lo que pide el navegador.
+    fn nombres_de_escuchas(&self) -> Vec<String> {
+        let mut nombres: Vec<String> = std::fs::read_dir(&self.op.escuchas).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| nombre_de_escucha(n)).collect();
+        nombres.sort_by(|a, b| b.cmp(a));
+        nombres
+    }
+
+    /// Una escucha del listado con sus metadatos. `None` si alguno de sus dos archivos no está de
+    /// verdad dentro de la carpeta (un enlace hacia afuera no pasa: lo comprueba `explorar`, igual
+    /// que para `deck analizar`) o si los metadatos no dicen la tasa y la frecuencia.
+    fn escucha_en_disco(&self, nombre: &str) -> Option<EscuchaEnDisco> {
+        if !nombre_de_escucha(nombre) {
+            return None;
+        }
+        let dir = &self.op.escuchas;
+        let datos = crate::explorar::dentro_de_escuchas(dir, nombre).ok()?;
+        let meta = crate::explorar::dentro_de_escuchas(dir, &format!("{}.sigmf-meta", nombre.strip_suffix(".sigmf-data")?)).ok()?;
+        // Los dos resueltos tienen que seguir siendo pareja: `leer_sigmf` saca uno del otro.
+        if datos.with_extension("sigmf-meta") != meta {
+            return None;
+        }
+        let bytes = std::fs::metadata(&datos).ok()?.len();
+        let v: Value = std::fs::read(&meta).ok().filter(|b| b.len() < 1 << 16).and_then(|b| serde_json::from_slice(&b).ok())?;
+        let global = &v["global"];
+        let tasa_hz = global["core:sample_rate"].as_f64().filter(|t| (8000.0..=4e6).contains(t))?;
+        let hz = global["dogma:objetivo_hz"].as_f64().or_else(|| v["captures"][0]["core:frequency"].as_f64()).filter(|f| (1e3..=1e11).contains(f))?;
+        Some(EscuchaEnDisco {
+            nombre: nombre.to_string(),
+            datos,
+            meta,
+            bytes,
+            hz,
+            tasa_hz,
+            plan: rotulo_de_meta(&global["dogma:plan"], &['-', '_']),
+            cuando: rotulo_de_meta(&v["captures"][0]["core:datetime"], &['-', ':']),
+            ancha: global["dogma:ancha"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// Las escuchas a `tolerancia_hz` o menos de `hz` (todas si no se dice frecuencia), las más
+    /// recientes primero.
+    fn escuchas_cerca(&self, hz: Option<f64>, tolerancia_hz: f64) -> Vec<EscuchaEnDisco> {
+        self.nombres_de_escuchas().iter().filter_map(|n| self.escucha_en_disco(n)).filter(|e| hz.is_none_or(|hz| (e.hz - hz).abs() <= tolerancia_hz)).take(MAX_ESCUCHAS).collect()
+    }
+
+    /// `GET /api/escuchas?mhz=<MHz>&tol_khz=<kHz>`: las escuchas largas que hay en disco.
+    fn escuchas(&self, p: &Peticion) -> std::result::Result<Value, Fallo> {
+        let mhz = match p.parametro("mhz") {
+            Some(t) => Some(t.parse::<f64>().ok().filter(|m| (0.001..=100_000.0).contains(m)).ok_or_else(|| Fallo::nuevo(400, "mhz debe ser una frecuencia en MHz, p. ej. 442.6375"))?),
+            None => None,
+        };
+        // De fábrica, medio canal de 12.5 kHz: la frecuencia medida de un contacto nunca cae justa.
+        let tolerancia_khz = p.parametro("tol_khz").and_then(|t| t.parse::<f64>().ok()).unwrap_or(6.25).clamp(0.5, 150.0);
+        let lista = self.escuchas_cerca(mhz.map(|m| m * 1e6), tolerancia_khz * 1e3);
+        Ok(json!({
+            "hay_carpeta": self.op.escuchas.is_dir(),
+            "mhz": mhz,
+            "tolerancia_khz": tolerancia_khz,
+            "tope_mb": MAX_ANALISIS_BYTES >> 20,
+            "filas": lista.iter().map(EscuchaEnDisco::json).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Corre el análisis de `escucha` sobre un par `.sigmf-data`/`.sigmf-meta` cuyas rutas YA se
+    /// validaron. Uno a la vez (comparte el turno con la demodulación: el procesador es del
+    /// escáner): si hay otro en curso no espera, contesta «ocupado». Lo calculado se guarda un rato.
+    fn analizar(&self, que: String, datos: &Path, meta: &Path) -> std::result::Result<Value, Fallo> {
+        let no_esta = || Fallo::nuevo(404, "esa grabación ya no está en el disco");
+        let en_disco = std::fs::metadata(datos).map_err(|_| no_esta())?;
+        if en_disco.len() > MAX_ANALISIS_BYTES {
+            return Err(Fallo::nuevo(422, format!("pesa {} MB y aquí se analiza hasta {} MB. Analízala en el deck, que no carga a esta página: deck analizar <archivo>", en_disco.len() >> 20, MAX_ANALISIS_BYTES >> 20)));
+        }
+        if std::fs::metadata(meta).map_err(|_| Fallo::nuevo(404, "a esa grabación le faltan sus metadatos (.sigmf-meta): sin ellos no se sabe su tasa ni su frecuencia"))?.len() > 1 << 20 {
+            return Err(Fallo::nuevo(422, "los metadatos de esa grabación pesan demasiado para ser un .sigmf-meta"));
+        }
+        let clave: ClaveAnalisis = (que, en_disco.len(), en_disco.modified().ok());
+        let guardado = || candado(&self.analisis).iter().find(|(c, cuando, _)| *c == clave && cuando.elapsed() < ANALISIS_CADUCA).map(|(_, _, v)| v.clone());
+        let de_memoria = |mut v: Value| {
+            v["de_memoria"] = json!(true);
+            v
+        };
+        if let Some(v) = guardado() {
+            return Ok(de_memoria(v));
+        }
+        let _turno = match self.taller.try_lock() {
+            Ok(t) => t,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(Fallo::nuevo(503, "ocupado: hay otro análisis o una demodulación en curso y se hace de uno en uno. Se reintenta solo en unos segundos")),
+        };
+        // Quien llegó mientras otro calculaba este mismo lo encuentra hecho.
+        if let Some(v) = guardado() {
+            return Ok(de_memoria(v));
+        }
+        let inicio = Instant::now();
+        let (mut entrada, origen) = escucha::leer_sigmf(datos).map_err(|e| {
+            // El detalle (con rutas del disco) se queda en la bitácora del deck.
+            eprintln!("dogma-web: no se pudo analizar: {e:#}");
+            Fallo::nuevo(422, "esa grabación no se puede analizar: no es SigMF ci16_le o sus metadatos no traen una tasa y una frecuencia válidas")
+        })?;
+        // Las grabaciones del escáner no dicen qué frecuencia se buscaba: van centradas en la
+        // señal medida, así que lo pedido es su centro. Sin esto se analizaría lo más fuerte de
+        // la ventana, que puede ser una vecina.
+        if entrada.objetivo_hz.is_none() {
+            entrada.objetivo_hz = Some(entrada.centro_hz);
+        }
+        let mut a = escucha::analizar(&entrada);
+        // De lo privado solo metadatos. Hoy el análisis nunca lee morse en algo que marca como
+        // privado; si un día lo hiciera, de aquí no sale.
+        if a.privada {
+            a.morse = None;
+        }
+        let rds = rds_de(&entrada, &a);
+        let mut medidas = serde_json::to_value(&a).map_err(|e| Fallo::nuevo(500, format!("no se pudo escribir el análisis: {e}")))?;
+        // El subtono de tabla es un f32: sin esto viaja como 233.60000610351562.
+        if let Some(c) = a.subtono.as_ref().and_then(|s| s.ctcss_hz) {
+            medidas["subtono"]["ctcss_hz"] = json!((c as f64 * 10.0).round() / 10.0);
+        }
+        let v = json!({
+            "plan": origen.plan,
+            "cuando": origen.ts,
+            "segundos": a.segundos,
+            "corta": a.segundos < SEGUNDOS_CORTA,
+            "modulacion": a.modulacion.rotulo(),
+            "analisis": medidas,
+            "rds": rds,
+            // Lo mismo que imprime `deck analizar`, para leerlo sin la página.
+            "texto": a.texto(),
+            "calculo_ms": inicio.elapsed().as_millis() as u64,
+            "de_memoria": false,
+        });
+        let mut hechos = candado(&self.analisis);
+        hechos.retain(|(c, cuando, _)| c.0 != clave.0 && cuando.elapsed() < ANALISIS_CADUCA);
+        hechos.push_back((clave, Instant::now(), v.clone()));
+        while hechos.len() > ANALISIS_GUARDADOS {
+            hechos.pop_front();
+        }
+        Ok(v)
+    }
+
+    /// `GET /api/grabacion/<id>/analisis`: la grabación corta del escáner, por su número de fila.
+    /// Como son 2 s, la respuesta dice para qué no alcanzan y qué escuchas largas hay de esa
+    /// frecuencia.
+    fn analisis_grabacion(&self, id: i64) -> std::result::Result<Value, Fallo> {
+        let (relativa, plan, hz, ancho_hz, _) = self.fila_grabacion(id)?;
+        let (datos, meta) = (self.archivo(&relativa, false)?, self.archivo(&relativa, true)?);
+        let mut v = self.analizar(format!("g:{id}"), &datos, &meta)?;
+        let largas: Vec<Value> = self.escuchas_cerca(Some(hz), (ancho_hz / 2.0).max(6250.0)).iter().filter(|e| e.segundos() >= SEGUNDOS_CORTA).map(EscuchaEnDisco::json).collect();
+        if v["corta"] == json!(true) {
+            let que_hacer = if largas.is_empty() {
+                format!("Se pide en el deck, porque desde esta página no se opera el receptor: deck escuchar {:.4} --segundos 30. Después aparece aquí.", hz / 1e6)
+            } else {
+                format!("De esta frecuencia hay {}: analiza esa.", if largas.len() == 1 { "una escucha larga".to_string() } else { format!("{} escuchas largas", largas.len()) })
+            };
+            v["aviso"] = json!(format!(
+                "Son solo {:.1} s: alcanzan para la modulación, el nivel, el ancho y el subtono, pero no para leer morse ni para ver cada cuánto transmite. Para eso hace falta una escucha larga. {que_hacer}",
+                v["segundos"].as_f64().unwrap_or(0.0)
+            ));
+        }
+        v["origen"] = json!("grabacion");
+        v["id"] = json!(id);
+        if v["plan"].is_null() {
+            v["plan"] = json!(plan);
+        }
+        v["escuchas"] = json!(largas);
+        Ok(v)
+    }
+
+    /// `GET /api/escucha/<archivo>/analisis`: una escucha a pedido. El nombre no se usa como
+    /// ruta: tiene que ser, letra por letra, uno de los que hay en la carpeta.
+    fn analisis_escucha(&self, nombre: &str) -> std::result::Result<Value, Fallo> {
+        let no_hay = || Fallo::no_hay("esa escucha (los nombres salen de /api/escuchas)");
+        if !nombre_de_escucha(nombre) || !self.nombres_de_escuchas().iter().any(|n| n == nombre) {
+            return Err(no_hay());
+        }
+        let e = self.escucha_en_disco(nombre).ok_or_else(no_hay)?;
+        let mut v = self.analizar(format!("e:{nombre}"), &e.datos, &e.meta)?;
+        if v["corta"] == json!(true) {
+            v["aviso"] = json!(format!("Son solo {:.1} s: puede no alcanzar para leer morse ni para ver cada cuánto transmite. Pide una más larga en el deck: deck escuchar {:.4} --segundos 30", v["segundos"].as_f64().unwrap_or(0.0), e.hz / 1e6));
+        }
+        v["origen"] = json!("escucha");
+        v["archivo"] = json!(e.nombre);
+        Ok(v)
+    }
+
     // --------------------------------------------------------------- despacho
 
     /// ¿Trae la ficha? En la galleta (el navegador) o en `Authorization: Bearer` (curl, scripts).
@@ -1017,12 +1364,17 @@ impl Nucleo {
             ["api", "contacto", id] => numero(id).ok_or_else(|| Fallo::no_hay("ese contacto")).and_then(|id| self.contacto(id)).map(|v| Respuesta::json(&v)),
             ["api", "grabaciones"] => self.grabaciones(p).map(|v| Respuesta::json(&v)),
             ["api", "grabacion", id, "espectrograma"] => numero(id).ok_or_else(|| Fallo::no_hay("esa grabación")).and_then(|id| self.espectrograma(id)).map(|v| Respuesta::json(&v)),
+            ["api", "grabacion", id, "analisis"] => numero(id).ok_or_else(|| Fallo::no_hay("esa grabación")).and_then(|id| self.analisis_grabacion(id)).map(|v| Respuesta::json(&v)),
+            ["api", "escuchas"] => self.escuchas(p).map(|v| Respuesta::json(&v)),
+            ["api", "escucha", archivo, "analisis"] => self.analisis_escucha(archivo).map(|v| Respuesta::json(&v)),
             ["api", "anomalias"] => self.anomalias(p).map(|v| Respuesta::json(&v)),
             ["api", "emisores"] => self.emisores(p).map(|v| Respuesta::json(&v)),
             ["api", "boletines"] => self.boletines(p).map(|v| Respuesta::json(&v)),
             ["api", "aviones"] => self.aviones(p).map(|v| Respuesta::json(&v)),
             // La dirección se comprueba antes de tocar la base: seis dígitos hex en mayúsculas.
             ["api", "avion", icao] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay("ese avión")).and_then(|i| self.avion(i)).map(|v| Respuesta::json(&v)),
+            ["api", "avion", icao, "ficha"] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay(if self.vuelos.is_some() { "ese avión" } else { "esa ruta" })).and_then(|i| self.ficha_avion(i)).map(|v| Respuesta::json(&v)),
+            ["mapa", z, x, y] => self.tesela(z, x, y),
             ["boletin", id, "audio.wav"] => numero(id).ok_or_else(|| Fallo::no_hay("ese boletín")).and_then(|id| self.audio_boletin(id)),
             ["grabacion", id, que @ ("audio.wav" | "datos" | "meta")] => numero(id).ok_or_else(|| Fallo::no_hay("esa grabación")).and_then(|id| match *que {
                 "audio.wav" => self.audio(id, p),
@@ -1034,6 +1386,10 @@ impl Nucleo {
         resultado.unwrap_or_else(|f| {
             let mut r = Respuesta::json(&json!({ "ok": false, "error": f.mensaje }));
             r.codigo = f.codigo;
+            // «Ocupado» (la base o el turno de análisis): quien pregunta sabe cuándo volver.
+            if f.codigo == 503 {
+                r = r.con("Retry-After", "2");
+            }
             r
         })
     }
@@ -1167,7 +1523,7 @@ fn es_este_equipo(nombre: &str) -> bool {
 }
 
 /// Empieza a atender. No arranca fuera de loopback sin ficha, salvo que se pida abierta.
-pub fn servir(op: Opciones) -> Result<Servidor> {
+pub fn servir(mut op: Opciones) -> Result<Servidor> {
     if !op.escucha.ip().is_loopback() && op.ficha.is_none() && !op.abierta {
         bail!("fuera de loopback no se escucha sin ficha ({}). Es un error de quien llama: la ficha se lee con ficha_leer_o_crear", op.escucha);
     }
@@ -1176,6 +1532,9 @@ pub fn servir(op: Opciones) -> Result<Servidor> {
             bail!("la ficha no es válida (deben ser 64 dígitos hex). Genera otra: dogma-web --renovar-ficha");
         }
     }
+    // La caché se abre antes de escuchar: si no se puede, que se sepa al arrancar y no al primer avión.
+    let vuelos = op.datos_de_vuelos.take().map(DatosDeVuelos::abrir).transpose()?;
+    let mapa = op.mapa.take().map(Mapa::abrir).transpose()?;
     let escucha = TcpListener::bind(op.escucha).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
             anyhow::anyhow!("el puerto {} ya está ocupado (¿otro dogma-web corriendo?). Ciérralo o usa otro puerto: --escucha {}:<puerto>", op.escucha.port(), op.escucha.ip())
@@ -1185,7 +1544,7 @@ pub fn servir(op: Opciones) -> Result<Servidor> {
     })?;
     let direccion = escucha.local_addr()?;
     let max = op.max_conexiones.max(2);
-    let nucleo = Arc::new(Nucleo { op, estado: Mutex::new(None), equipo: Mutex::new(None), taller: Mutex::new(()), audios: Mutex::new(VecDeque::new()) });
+    let nucleo = Arc::new(Nucleo { op, estado: Mutex::new(None), equipo: Mutex::new(None), taller: Mutex::new(()), audios: Mutex::new(VecDeque::new()), analisis: Mutex::new(VecDeque::new()), vuelos, mapa });
     let parar = Arc::new(AtomicBool::new(false));
     let abiertas = Arc::new(AtomicUsize::new(0));
     let hilo = {

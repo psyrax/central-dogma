@@ -271,8 +271,9 @@ cada = 5
 # estos son los valores de fábrica. Para vigilar de continuo (sin barrer): dogma --alerta
 [alerta]
 activo = true
-segundos = 20          # lo que dura la escucha dentro de la rotación
-cada = 6               # cada cuántas vueltas de barrido
+segundos = 60          # lo que dura cada escucha (y cada grabación, si hay portadora)
+cada = 6               # cada cuántas vueltas de barrido (se usa solo si no hay cada_min)
+cada_min = 60          # una escucha por hora (pedido del usuario el 2026-11-30); manda sobre «cada»
 umbral_db = 6.0        # dB del canal sobre el piso para darlo por portadora
 # canal_mhz = 162.550  # escuchar solo este canal; sin la clave, el más fuerte de los siete
 max_boletin_s = 120    # una emisora continua se parte en audios de este largo
@@ -286,6 +287,16 @@ tope_s = 300           # segundos que se le dan a una transcripción antes de ma
 cola_max = 4           # boletines que pueden esperar; los que traen SAME o tono pasan primero
 # Segundo decodificador SAME (el propio siempre corre). Vacío = no usarlo.
 multimon = "multimon-ng -q -t raw -a EAS -"
+# Si al vencer «segundos» la portadora sigue, la escucha se alarga hasta que calle o hasta que el
+# audio llegue a max_boletin_s (ahí se corta, se anota «tope» y el barrido sigue).
+# Limpieza de la voz que se guarda y se transcribe (el SAME y el tono se leen del sonido sin filtrar):
+limpiar = true         # false = el WAV sale crudo, como antes
+deenfasis_us = 530     # deénfasis de FM angosta (esquina en 300 Hz); 0 = sin él si la voz sale opaca
+voz_min_hz = 300       # banda de voz que se conserva
+voz_max_hz = 3400
+reduccion_db = 10      # lo más que se baja lo que queda al nivel del ruido; 0 = sin reducción
+pico_dbfs = -3         # volumen: a dónde se lleva el pico de la voz…
+ganancia_max_db = 24   # …sin subir más que esto (una portadora casi muda no se vuelve puro soplido)
 
 # ---------------------------------------------------------------------------------------------
 # Agente: la tecla T de la pantalla abre una terminal con Claude Code encima del muro (el barrido
@@ -295,6 +306,21 @@ multimon = "multimon-ng -q -t raw -a EAS -"
 comando = "sh servicio/agente/abrir.sh"
 # panel = el muro se encoge y la terminal queda dentro de un marco suyo; completa = tapa el muro.
 modo = "panel"
+
+# ---------------------------------------------------------------------------------------------
+# Modo exploración (tecla E, o `deck explorar --minutos N --tema "…"`): el agente busca señales
+# por su cuenta un rato, las graba con `deck escuchar`, las analiza y deja un informe en
+# ~/deck/informes. Gasta uso de la cuenta de Claude: nunca arranca sola. Solo recepción.
+# De las comunicaciones privadas solo se anotan metadatos: la voz se pasa a texto únicamente en
+# los planes de `transcribir` (emisiones públicas por naturaleza).
+
+[explorar]
+transcribir = ["fm", "alerta"]
+minutos = 20            # lo que dura si no se dice; el tope es 120
+max_turnos = 150        # tope de órdenes del agente por exploración
+directorio = "~/dogma/escucha"   # las escuchas a pedido (IQ en SigMF)
+max_mb = 300            # al llegar se borran las más viejas que ningún informe cita
+segundos = 20           # lo que dura una escucha si no se dice; el tope es 120 (30 con --ancha)
 
 # ---------------------------------------------------------------------------------------------
 # Sondas: los radios que no son el SDR. Corren todo el tiempo, a la vez que el barrido, y se apagan

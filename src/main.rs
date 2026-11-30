@@ -112,6 +112,10 @@ struct Args {
     #[arg(long, default_value = "ajustes.toml")]
     ajustes: PathBuf,
 
+    /// Memorias propias del sintonizador manual (tecla S del muro). Se crea al guardar la primera.
+    #[arg(long, default_value = "~/dogma/memorias.toml")]
+    memorias: String,
+
     /// Arranca quieto en esta frecuencia en vez de barrer (señal fija). En la pantalla se suelta
     /// con B; sin pantalla, con Ctrl-C.
     #[arg(long, value_name = "MHZ")]
@@ -182,6 +186,11 @@ struct Args {
     /// mono). Nada sale al aire y nada toca la base real: todo va a una carpeta temporal.
     #[arg(long, value_name = "WAV", num_args = 0..=1, default_missing_value = "")]
     alerta_prueba: Option<String>,
+
+    /// Pasa un WAV ya grabado (16 bits, mono) por los filtros de voz de [alerta] y escribe el
+    /// resultado en otro, para comparar de oído el mismo boletín crudo y limpio. No usa el radio.
+    #[arg(long, value_names = ["ENTRADA", "SALIDA"], num_args = 2)]
+    alerta_limpiar: Option<Vec<String>>,
 
     /// Aviones: se queda solo en 1090 MHz con el decodificador del turno `adsb`, sin barrer, hasta
     /// Ctrl-C. Guarda lo que cada avión difunde (indicativo, posición, altitud, velocidad, código).
@@ -255,7 +264,19 @@ fn correr() -> Result<()> {
         eprintln!("el reproductor terminó sin error");
         return Ok(());
     }
-    let panel = dogma::ajustes::Panel::nuevo(args.ajustes.clone(), guardados, base, vigentes, cfg.audio.comando.clone());
+    // Qué se barre: lo guardado, sin los planes o turnos que ya no existan en bandas.toml. Una
+    // selección que dejaría todo apagado no se acepta: se barre todo.
+    let oferta = dogma::seleccion::Oferta::de(&cfg);
+    let (seleccion, avisos) = oferta.normalizar(&vigentes.seleccion);
+    avisos.iter().for_each(|a| eprintln!("dogma: {a}"));
+    vigentes.seleccion = if oferta.vacia(&seleccion) {
+        eprintln!("dogma: la selección de bandas guardada en {} no deja nada que barrer: se barre todo. Corrígela en AJUSTES (tecla C)", args.ajustes.display());
+        Default::default()
+    } else {
+        seleccion
+    };
+    let seleccion = vigentes.seleccion.clone();
+    let panel = dogma::ajustes::Panel::nuevo(args.ajustes.clone(), guardados, base, vigentes, cfg.audio.comando.clone()).con_oferta(oferta);
 
     if args.listar {
         for p in &cfg.planes {
@@ -287,10 +308,10 @@ fn correr() -> Result<()> {
         }
         let a = &cfg.alerta;
         println!(
-            "turno {:14} {:>5.0} s cada {} vueltas{}  [same]  receptor propio; whisper {} ({})",
+            "turno {:14} {:>5.0} s {}{}  [same]  receptor propio; whisper {} ({})",
             "alerta",
             a.segundos,
-            a.cada,
+            a.cada_texto(),
             if a.activo { "" } else { " (inactivo)" },
             a.whisper,
             a.modelo.rsplit('/').next().unwrap_or("")
@@ -332,6 +353,7 @@ fn correr() -> Result<()> {
         Catalogo::default()
     });
     let tablero = Tablero::nuevo(&cfg);
+    tablero.seleccionar(&seleccion);
     if let Some(mhz) = args.fijar {
         let senal = catalogo.exacta(mhz).cloned().unwrap_or_else(|| Senal::manual(mhz, 200.0));
         if !senal.sintonizable() {
@@ -362,6 +384,9 @@ fn correr() -> Result<()> {
     }
     if args.alerta_prueba.is_some() {
         return alerta_prueba(&args, &cfg, &tablero, &parar);
+    }
+    if let Some([entrada, salida]) = args.alerta_limpiar.as_deref() {
+        return alerta_limpiar(&cfg, Path::new(entrada), Path::new(salida));
     }
     // El control (por donde el agente opera el muro). Sin él todo lo demás sigue igual.
     let _control = if args.capturas.is_some() {
@@ -646,6 +671,16 @@ fn imprimir_boletines(registro: &Arc<Mutex<Registro>>, resumen: &dogma::alerta::
     let filas = registro.lock().unwrap_or_else(|e| e.into_inner()).boletines(50).unwrap_or_default();
     for b in resumen.boletines.iter().filter_map(|b| filas.iter().find(|f| Some(f.id) == b.id)) {
         println!("boletín {}  {:.3} MHz  {:.1} s  estado: {}", b.id, b.boletin.frecuencia_hz / 1e6, b.boletin.segundos, b.boletin.estado);
+        println!(
+            "    mensaje completo: {} · cierre: {} · audio {}",
+            b.cierre.completo.as_deref().unwrap_or("?"),
+            b.cierre.cierre.as_deref().unwrap_or("?"),
+            match b.cierre.limpio {
+                Some(true) => "limpio (filtros de voz)",
+                Some(false) => "crudo",
+                None => "no guardado",
+            }
+        );
         if let Some(s) = &b.boletin.same {
             println!("    {}", s.linea());
         }
@@ -899,6 +934,33 @@ fn emision_same(ts: i64) -> String {
     format!("{:03}{}{}", antes + dia, &iso[11..13], &iso[14..16])
 }
 
+/// `--alerta-limpiar`: los filtros de voz de `[alerta]` sobre un WAV ya grabado. El original no
+/// se toca; sirve para oír el mismo boletín crudo y limpio, o para limpiar los de antes.
+fn alerta_limpiar(cfg: &Config, entrada: &Path, salida: &Path) -> Result<()> {
+    if salida.exists() {
+        bail!("{} ya existe y no se sobrescribe: da otro nombre para la salida", salida.display());
+    }
+    let (tasa, pcm) = dogma::audio::leer_wav_mono(entrada)?;
+    let t0 = Instant::now();
+    let limpio = dogma::voz::limpiar(&pcm, tasa as f64, &cfg.alerta);
+    let tardo = t0.elapsed().as_secs_f64();
+    std::fs::write(salida, dogma::audio::wav_a(tasa, &limpio)).map_err(|e| anyhow::anyhow!("no se pudo escribir {} ({e}). Revisa permisos y espacio en disco", salida.display()))?;
+    let a = &cfg.alerta;
+    println!(
+        "{} → {}: {:.1} s de audio limpiados en {:.2} s (deénfasis {:.0} µs, voz {:.0}–{:.0} Hz, ruido −{:.0} dB, pico {:.0} dBFS)",
+        entrada.display(),
+        salida.display(),
+        pcm.len() as f64 / tasa as f64,
+        tardo,
+        a.deenfasis_us,
+        a.voz_min_hz,
+        a.voz_max_hz,
+        a.reduccion_db,
+        a.pico_dbfs
+    );
+    Ok(())
+}
+
 /// `--alerta-prueba`: toda la cadena (medir, demodular, SAME, tono, WAV, whisper) contra una
 /// transmisión fabricada aquí mismo. Sirve para comprobar en el equipo real que multimon-ng y
 /// whisper responden, sin esperar a que haya una alerta. Usa base y carpeta temporales.
@@ -1007,6 +1069,11 @@ fn con_pantalla(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas
         agente: cfg.agente.comando.clone(),
         agente_panel: cfg.agente.modo == "panel",
         ejemplo: args.ejemplo,
+        memorias: dogma::sintonizador::Fuentes {
+            propias: dogma::bandas::expandir(&args.memorias),
+            base: (!args.sin_registro).then(|| PathBuf::from(&args.base)),
+            cfg: cfg.clone(),
+        },
     };
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -1115,11 +1182,32 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
     };
 
     let mut vuelta = 0u64;
+    // Cuándo fue la última escucha de alerta (para `[alerta] cada_min`).
+    let mut ultima_alerta: Option<Instant> = None;
+    // Con `--plan` (o una captura) los planes de esta corrida ya vienen elegidos.
+    if !args.planes.is_empty() || args.reproducir.is_some() {
+        tablero.planes_por_linea();
+    }
+    // Sin ningún plan que barrer (SOLO AVIONES, SOLO ALERTAS): veces seguidas que un decodificador
+    // murió recién lanzado, y si ya se avisó de que no hay nada que pueda correr.
+    let mut fallos_rapidos = 0u32;
+    let mut ocio_avisado = false;
     'vueltas: loop {
         vuelta += 1;
         tablero.vuelta(vuelta);
         let mut cupo = cfg.grabacion.max_por_vuelta;
-        for (n_plan, plan) in planes.iter().enumerate() {
+        // Qué se barre en esta vuelta (AJUSTES o `--ctl solo …`). Un cambio a media vuelta aplica
+        // en la siguiente. Sin ningún plan marcado queda un solo paso vacío, para que las señales
+        // fijas y las escuchas pedidas se sigan atendiendo.
+        let inicio_vuelta = Instant::now();
+        let seleccion = tablero.seleccion_vigente();
+        let mut pasos: Vec<Option<(usize, &Plan)>> = planes.iter().enumerate().filter(|(_, p)| seleccion.plan(&p.nombre)).map(Some).collect();
+        let sin_planes = pasos.is_empty();
+        if sin_planes {
+            pasos.push(None);
+        }
+        let mut corrio_algo = false;
+        for paso in pasos {
             if parar.load(Ordering::SeqCst) {
                 break 'vueltas;
             }
@@ -1129,7 +1217,10 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
             let cfg = &vigente;
             let ctx = Contexto { cfg, atribuciones, capturas, equipo: &equipo, ganancia_db: None };
             // Señal fija pedida desde el menú (o con --fijar): el barrido espera hasta que se suelte.
-            if tablero.objetivo().is_some() {
+            // Una escucha a pedido (`deck escuchar`) pasa antes: graba y se vuelve a lo que se hacía.
+            // La señal fija la suelta un momento para eso; por eso aquí es un ciclo.
+            atender_escucha(f.as_mut(), cfg, tablero, &equipo, se_resintoniza, parar, vigia)?;
+            while tablero.objetivo().is_some() {
                 if se_resintoniza {
                     vigia.actividad("estaba en una señal fija");
                     // Cada señal fija se escucha con la ganancia del plan que la cubre.
@@ -1139,6 +1230,7 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                     if parar.load(Ordering::SeqCst) {
                         break 'vueltas;
                     }
+                    atender_escucha(f.as_mut(), cfg, tablero, &equipo, se_resintoniza, parar, vigia)?;
                 } else {
                     tablero.fijar(None);
                     let aviso = "no se puede fijar una señal: la fuente es una captura y no se resintoniza".to_string();
@@ -1146,6 +1238,7 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                     tablero.avisos(ahora(), &[aviso]);
                 }
             }
+            let Some((n_plan, plan)) = paso else { continue };
             vigia.actividad(format!("barría el plan {}", plan.nombre));
             // La ganancia del plan se pone aquí y no se toca hasta que termine su barrido.
             control.aplicar(f.as_mut(), &plan.nombre)?;
@@ -1250,12 +1343,12 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
             }
         }
         if con_turnos {
-            for turno in cfg.turnos_de(vuelta) {
+            for turno in dogma::seleccion::turnos_que_tocan(cfg, &seleccion, vuelta, sin_planes) {
                 if parar.load(Ordering::SeqCst) {
                     break 'vueltas;
                 }
                 // Con una señal pedida no se cede el radio: se atiende al empezar la vuelta siguiente.
-                if tablero.objetivo().is_some() {
+                if tablero.objetivo().is_some() || tablero.escucha_pendiente() {
                     break;
                 }
                 // Un turno que dejó caído el receptor varias veces seguidas ya no se corre.
@@ -1271,10 +1364,17 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                 let mut r = if es_adsb {
                     // Las mismas líneas que cuenta el turno pasan, con su hora, al rastreador.
                     rastreador.deck(sondas.posicion.vigente());
-                    tablero.aviones_escucha(true, false, ahora());
-                    let escucha = dogma::turnos::Escucha { segundos: Some(turno.segundos), acumular: true, oyente: &mut |linea| drop(linea.and_then(|l| rastreador.linea(l, reloj()))) };
-                    let r = dogma::turnos::correr_escuchando(turno, &parar, escucha);
-                    tablero.aviones_escucha(false, false, ahora());
+                    tablero.aviones_escucha(true, sin_planes, ahora());
+                    // «SOLO AVIONES» en marcha continua: tramos más largos (menos relevos del SDR), que
+                    // se cortan en cuanto hay otra cosa que atender. En cualquier otro caso, lo de siempre.
+                    let continuo = sin_planes && args.vueltas == 0;
+                    let segundos = if continuo { turno.segundos.max(TRAMO_CONTINUO_S) } else { turno.segundos };
+                    let mut correr = |alto: &AtomicBool| {
+                        let escucha = dogma::turnos::Escucha { segundos: Some(segundos), acumular: true, oyente: &mut |linea| drop(linea.and_then(|l| rastreador.linea(l, reloj()))) };
+                        dogma::turnos::correr_escuchando(turno, alto, escucha)
+                    };
+                    let r = if continuo { atento(tablero, parar, &seleccion, |alto| correr(alto)) } else { correr(parar) };
+                    tablero.aviones_escucha(false, sin_planes, ahora());
                     r?
                 } else {
                     dogma::turnos::correr_hasta(turno, &parar)?
@@ -1335,6 +1435,9 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
                 if let Some(p) = &problema {
                     eprintln!("dogma: TURNO FALLIDO: {p}");
                 }
+                // Un decodificador que muere recién lanzado no se relanza a toda prisa (ver la espera al final).
+                corrio_algo = true;
+                fallos_rapidos = if problema.is_some() && r.segundos < 5.0 { fallos_rapidos + 1 } else { 0 };
                 tablero.turno(&turno.nombre, ahora(), r.mensajes.len(), problema);
                 tablero.sondas(cfg, &sondas);
                 if let Some(reg) = &registro {
@@ -1352,7 +1455,11 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
         }
         // Turno de alerta temprana: unos segundos en los siete canales. Con una señal pedida no se
         // atiende: toca en la siguiente vuelta que le corresponda.
-        if let Some(oyente) = oyente.as_mut().filter(|_| cfg.alerta.toca(vuelta) && tablero.objetivo().is_none()) {
+        // Sin planes que barrer la alerta no espera su turno: se escucha en todas las vueltas.
+        let toca_alerta = seleccion.alerta() && (sin_planes || cfg.alerta.toca_ahora(vuelta, ultima_alerta.map(|t| t.elapsed())));
+        if let Some(oyente) = oyente.as_mut().filter(|_| toca_alerta && tablero.objetivo().is_none() && !(sin_planes && tablero.escucha_pendiente())) {
+            ultima_alerta = Some(Instant::now());
+            corrio_algo = true;
             if parar.load(Ordering::SeqCst) {
                 break 'vueltas;
             }
@@ -1360,15 +1467,22 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
             vigia.actividad("escuchaba los canales de alerta temprana");
             tablero.fase(Fase::Turno("alerta".into()));
             ganancia_en(control, f.as_mut(), dogma::bandas::CANALES_ALERTA_MHZ[3] * 1e6, registro.as_ref(), tablero)?;
-            let r = oyente.escuchar(f.as_mut(), Some(cfg.alerta.segundos), false, parar, &|| sondas.posicion.vigente(), &mut |_| ())?;
+            // «SOLO ALERTAS» (ni planes ni decodificadores): escucha de corrido, sin partir los
+            // boletines en tramos; un hilo la corta cuando cambia la selección, se pide una señal
+            // fija o una escucha, o se cierra. En cualquier otro caso, los segundos de siempre
+            // (también con vueltas contadas: ahí alguien espera a que el programa termine).
+            let de_corrido = sin_planes && args.vueltas == 0 && turnos_que_corren(con_turnos, cfg, &seleccion, vigia) == 0;
+            let mut escuchar = |limite: Option<f64>, alto: &AtomicBool| oyente.escuchar(f.as_mut(), limite, sin_planes, alto, &|| sondas.posicion.vigente(), &mut |_| ());
+            let r = if de_corrido { atento(tablero, parar, &seleccion, |alto| escuchar(None, alto))? } else { escuchar(Some(cfg.alerta.segundos), parar)? };
             let (mhz, db) = r.mas_fuerte();
             println!(
-                "[{}] turno {:14} {:>5.1} s  boletines {}  más fuerte {mhz:.3} MHz {db:+.1} dB{}",
+                "[{}] turno {:14} {:>5.1} s  boletines {}  más fuerte {mhz:.3} MHz {db:+.1} dB{}{}",
                 vuelta,
                 "alerta",
                 r.segundos,
                 r.boletines.len(),
-                if db < cfg.alerta.umbral_db { "  (sin señal)" } else { "" }
+                if db < cfg.alerta.umbral_db { "  (sin señal)" } else { "" },
+                if r.alargada_s > 0.0 { format!("  (alargada {:.0} s para no cortar la emisión)", r.alargada_s) } else { String::new() }
             );
             println!("      {}", dogma::alerta::Resumen::niveles(&r.maximos));
             tablero.turno("alerta", ahora(), r.boletines.len(), None);
@@ -1382,6 +1496,34 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
         if args.vueltas != 0 && vuelta >= args.vueltas {
             break;
         }
+        // Sin planes que barrer una vuelta puede durar nada (el turno está suspendido, la fuente
+        // no es el radio, el decodificador muere al instante): se espera para no girar en vacío,
+        // cada vez más si el decodificador sigue muriendo. La espera se corta si hay algo que atender.
+        if sin_planes {
+            let minima = ESPERA_SIN_PLANES * (1u32 << fallos_rapidos.min(4));
+            if !corrio_algo && !ocio_avisado {
+                ocio_avisado = true;
+                let aviso = format!(
+                    "NADA QUE BARRER: con la selección actual ({}) no hay plan marcado y sus turnos no pueden correr aquí (fuente sin radio, --sin-turnos o turno suspendido). Cámbiala en AJUSTES (tecla C) o con: dogma --ctl solo todo",
+                    tablero.resumen_seleccion().unwrap_or_else(|| "todo".into())
+                );
+                eprintln!("dogma: {aviso}");
+                tablero.avisos(ahora(), &[aviso]);
+            }
+            if !corrio_algo {
+                tablero.fase(Fase::Turno("en espera".into()));
+            }
+            while inicio_vuelta.elapsed() < minima
+                && !parar.load(Ordering::SeqCst)
+                && tablero.seleccion_vigente() == seleccion
+                && tablero.objetivo().is_none()
+                && !tablero.escucha_pendiente()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        } else {
+            (fallos_rapidos, ocio_avisado) = (0, false);
+        }
     }
     drop(fuente);
     if let Some(reg) = &registro {
@@ -1392,6 +1534,41 @@ fn motor(args: &Args, cfg: &Config, atribuciones: &Atribuciones, capturas: &Path
         println!("sondas al cerrar  {}", sondas.detener());
     }
     Ok(())
+}
+
+/// Lo mínimo que dura una vuelta en la que no se barre ningún plan (se duplica, hasta 16 veces,
+/// mientras el decodificador siga muriendo recién lanzado).
+const ESPERA_SIN_PLANES: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Lo menos que dura cada tramo del decodificador de aviones en «SOLO AVIONES» de marcha continua.
+const TRAMO_CONTINUO_S: f64 = 60.0;
+
+/// Corre `f` con una bandera que se enciende cuando hay algo más que atender: se cierra dogma,
+/// cambió la selección de bandas o se pidió una señal fija o una escucha. Es para lo que corre de
+/// continuo cuando no se barre ningún plan: así un cambio en AJUSTES no espera al final del tramo.
+fn atento<R>(tablero: &Tablero, parar: &AtomicBool, seleccion: &dogma::seleccion::Seleccion, f: impl FnOnce(&AtomicBool) -> R) -> R {
+    let cortar = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !cortar.load(Ordering::SeqCst) {
+                if parar.load(Ordering::SeqCst) || tablero.seleccion_vigente() != *seleccion || tablero.objetivo().is_some() || tablero.escucha_pendiente() {
+                    cortar.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        let r = f(&cortar);
+        cortar.store(true, Ordering::SeqCst);
+        r
+    })
+}
+
+/// Cuántos decodificadores de la selección pueden correr ahora (ni apagados ni suspendidos).
+fn turnos_que_corren(con_turnos: bool, cfg: &Config, seleccion: &dogma::seleccion::Seleccion, vigia: &Vigia) -> usize {
+    if !con_turnos {
+        return 0;
+    }
+    dogma::seleccion::turnos_que_tocan(cfg, seleccion, 0, true).iter().filter(|t| !vigia.suspendido(&t.nombre)).count()
 }
 
 /// La ganancia de cada plan en la sesión. Fuera del motor para que sobreviva a sus reinicios.
@@ -1492,6 +1669,38 @@ fn reabrir_radio(cfg: &Config) -> Result<Box<dyn FuenteIq>> {
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
     Err(ultimo.expect("hubo al menos un intento"))
+}
+
+/// Graba la escucha que esté esperando (`deck escuchar`): el receptor se queda en la frecuencia
+/// pedida unos segundos y guarda el IQ en la carpeta de escuchas. Un fallo que no sea del radio
+/// (disco lleno, carpeta sin permiso) se le dice a quien la pidió y el barrido sigue.
+fn atender_escucha(f: &mut dyn FuenteIq, cfg: &Config, tablero: &Tablero, equipo: &str, se_resintoniza: bool, parar: &AtomicBool, vigia: &Arc<Vigia>) -> Result<()> {
+    use dogma::explorar::{carpeta_deck, carpeta_escuchas, carpeta_informes, grabar};
+    let Some(pedido) = tablero.escucha_tomar() else { return Ok(()) };
+    if !se_resintoniza {
+        tablero.escucha_terminar(pedido.id, Err("la fuente es una captura y no se resintoniza: no se puede escuchar otra frecuencia".into()));
+        return Ok(());
+    }
+    vigia.actividad(format!("grababa una escucha en {} MHz", pedido.mhz));
+    tablero.fase(Fase::Turno(format!("escucha {:.4}", pedido.mhz)));
+    match grabar(f, &pedido, cfg, &carpeta_escuchas(&cfg.explorar), &carpeta_informes(&carpeta_deck()), equipo, ahora(), parar) {
+        Ok(hecha) => {
+            println!("escucha: {:.4} MHz  {:.1} s  {:.0} kS/s  {}", hecha.mhz, hecha.segundos, hecha.tasa_hz / 1e3, hecha.archivo);
+            tablero.escucha_terminar(pedido.id, Ok(hecha));
+            Ok(())
+        }
+        Err(e) => {
+            let texto = format!("{e:#}");
+            eprintln!("dogma: no se pudo grabar la escucha en {} MHz: {texto}", pedido.mhz);
+            tablero.escucha_terminar(pedido.id, Err(texto.clone()));
+            // Un fallo del radio lo atiende la recuperación; lo demás no detiene el barrido.
+            if texto.contains("SIN RADIO") {
+                Err(e)
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 fn abrir_fuente(args: &Args, cfg: &Config) -> Result<(Box<dyn FuenteIq>, Vec<Plan>, bool)> {

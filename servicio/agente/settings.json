@@ -5,7 +5,13 @@
       "Bash(deck buscar:*)",
       "Bash(deck recientes:*)",
       "Bash(deck recordar:*)",
-      "Bash(deck indexar)"
+      "Bash(deck indexar)",
+      "Bash(deck escuchar:*)",
+      "Bash(deck analizar:*)",
+      "Bash(deck contactos:*)",
+      "Bash(deck hallazgo:*)",
+      "Bash(deck informe:*)",
+      "Bash(deck reloj)"
     ]
   },
   "hooks": {

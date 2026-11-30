@@ -39,6 +39,8 @@ struct EstadoGps {
     satelites: u32,
     /// Última vez que el GPS dijo algo, con o sin fix.
     oido: Option<Instant>,
+    /// Lo demás que manda el receptor: satélites, tipo de fix, hora, módulo y tramas crudas.
+    detalle: DetalleGps,
 }
 
 /// La posición vigente del deck, compartida entre la sonda de GPS y quien registra.
@@ -83,6 +85,391 @@ impl Posicion {
             Some(t) if instante.saturating_duration_since(t) < Self::CADUCA => format!("sin posición ({} satélites)", e.satelites),
             _ => "sin posición (el GPS no responde)".into(),
         }
+    }
+
+    /// Una línea del puerto del GPS, para lo que se muestra aunque no haya fix.
+    pub fn trama(&self, linea: &str, cuando: Instant) {
+        candado(&self.0).detalle.trama(linea, cuando);
+    }
+
+    /// Lee lo que dice el receptor sin copiarlo: `f` corre con el candado tomado, así que debe ser breve.
+    pub fn detalle<R>(&self, f: impl FnOnce(&DetalleGps) -> R) -> R {
+        f(&candado(&self.0).detalle)
+    }
+
+    pub fn anotar_puerto(&self, puerto: Option<String>) {
+        candado(&self.0).detalle.puerto = puerto;
+    }
+
+    pub fn anotar_pps(&self, pps: Pps) {
+        candado(&self.0).detalle.pps = pps;
+    }
+}
+
+// ------------------------------------------------------- lo que dice el receptor
+//
+// Con o sin fix, el GPS manda cada segundo qué satélites oye (`GSV`), cuáles usa y con qué
+// precisión (`GSA`), su hora (`RMC`) y, si se le pregunta, qué módulo es (`PMTK705`). Aquí se
+// conserva eso para la pantalla POSICIÓN. Todo viene del receptor propio, no del aire de terceros.
+
+/// Cuánto se da por vigente lo último que dijo el receptor sobre satélites y tipo de fix.
+pub const GPS_VIGENTE: Duration = Duration::from_secs(10);
+/// Cuántas tramas crudas se guardan para la consola de POSICIÓN, y de qué largo como mucho.
+pub const TRAMAS_CRUDAS: usize = 16;
+const LARGO_CRUDA: usize = 96;
+/// Satélites que se guardan por constelación (un receptor anuncia 16 como mucho; el resto es ruido).
+const MAX_SATELITES: usize = 24;
+/// Un GPS recién encendido y sin pila cree que es 1980 (o la fecha de su firmware): antes de
+/// este año la fecha no se toma en serio.
+pub const ANIO_CREIBLE: u16 = 2024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Constelacion {
+    Gps,
+    Glonass,
+    Galileo,
+    Beidou,
+    Qzss,
+}
+
+impl Constelacion {
+    pub const TODAS: [Constelacion; 5] = [Constelacion::Gps, Constelacion::Glonass, Constelacion::Galileo, Constelacion::Beidou, Constelacion::Qzss];
+
+    /// Por las dos letras con que empieza la trama (`GP`, `GL`…). `GN` es «varias»: no es ninguna.
+    fn de_emisor(emisor: &str) -> Option<Self> {
+        match emisor {
+            "GP" => Some(Self::Gps),
+            "GL" => Some(Self::Glonass),
+            "GA" => Some(Self::Galileo),
+            "GB" | "BD" => Some(Self::Beidou),
+            "GQ" | "QZ" => Some(Self::Qzss),
+            _ => None,
+        }
+    }
+
+    /// Por el número de sistema de NMEA 4.10 (último campo de `GSA`).
+    fn de_sistema(n: &str) -> Option<Self> {
+        match n {
+            "1" => Some(Self::Gps),
+            "2" => Some(Self::Glonass),
+            "3" => Some(Self::Galileo),
+            "4" => Some(Self::Beidou),
+            "5" => Some(Self::Qzss),
+            _ => None,
+        }
+    }
+
+    fn indice(self) -> usize {
+        self as usize
+    }
+
+    pub fn corto(self) -> &'static str {
+        match self {
+            Self::Gps => "GPS",
+            Self::Glonass => "GLO",
+            Self::Galileo => "GAL",
+            Self::Beidou => "BDS",
+            Self::Qzss => "QZS",
+        }
+    }
+}
+
+/// Un satélite a la vista, según la última ronda de `GSV` de su constelación.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Satelite {
+    pub constelacion: Constelacion,
+    pub numero: u16,
+    /// Grados sobre el horizonte (0–90) y desde el norte (0–359). `None` = el receptor aún no lo sabe.
+    pub elevacion: Option<u8>,
+    pub azimut: Option<u16>,
+    /// Nivel de señal en dB-Hz. `None` = lo tiene en la lista pero no lo oye.
+    pub senal_db: Option<u8>,
+}
+
+/// Lo que dijo una `GSA`: tipo de fix y qué satélites entran en la solución.
+#[derive(Debug, Clone, PartialEq)]
+struct Solucion {
+    /// De qué constelación habla (`None` = `GN` sin número de sistema: vale para cualquiera).
+    constelacion: Option<Constelacion>,
+    /// 1 = sin fix, 2 = 2D, 3 = 3D.
+    modo: u8,
+    usados: Vec<u16>,
+    cuando: Instant,
+}
+
+/// Si hay pulso por segundo (PPS) del GPS. Lo decide [`VigiaPps`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pps {
+    /// No existe `/dev/pps0`: el pulso no está cableado o falta el `dtoverlay=pps-gpio`.
+    #[default]
+    SinDispositivo,
+    /// Existe, pero su cuenta no avanza (un MediaTek solo da pulso cuando tiene fix).
+    SinPulso,
+    Pulso,
+}
+
+/// Dónde cuenta Linux los pulsos de `/dev/pps0`: `segundos.nanos#cuenta`.
+pub const RUTA_PPS: &str = "/sys/class/pps/pps0/assert";
+
+/// Decide si hay pulso mirando cada segundo el contador del núcleo: hay pulso si avanzó hace poco.
+#[derive(Default)]
+pub struct VigiaPps {
+    cuenta: Option<u64>,
+    avance: Option<Instant>,
+}
+
+impl VigiaPps {
+    /// `contenido` es lo que hay en [`RUTA_PPS`], o `None` si no existe.
+    pub fn observar(&mut self, contenido: Option<&str>, cuando: Instant) -> Pps {
+        let Some(texto) = contenido else {
+            *self = VigiaPps::default();
+            return Pps::SinDispositivo;
+        };
+        // Vacío o ilegible = todavía no hubo ningún pulso.
+        let cuenta = texto.trim().rsplit_once('#').and_then(|p| p.1.parse::<u64>().ok()).unwrap_or(0);
+        if self.cuenta.is_some_and(|c| c != cuenta) {
+            self.avance = Some(cuando);
+        }
+        self.cuenta = Some(cuenta);
+        match self.avance {
+            Some(t) if cuando.saturating_duration_since(t) < Duration::from_secs(3) => Pps::Pulso,
+            _ => Pps::SinPulso,
+        }
+    }
+}
+
+/// Todo lo que el receptor dice de sí mismo, tenga o no posición. Lo llena [`DetalleGps::trama`]
+/// con cada línea que llega del puerto y lo lee la pantalla con [`Posicion::detalle`].
+#[derive(Default)]
+pub struct DetalleGps {
+    /// Tramas con la suma correcta, y líneas que no la traían bien (o no eran una trama).
+    pub tramas: u64,
+    pub errores: u64,
+    pub primera: Option<Instant>,
+    pub ultima: Option<Instant>,
+    /// Tramas por segundo, medidas en ventanas de dos segundos.
+    pub por_segundo: Option<f32>,
+    ventana: Option<(Instant, u32)>,
+    /// Los de la última ronda completa de cada constelación, del más fuerte al más débil.
+    satelites: Vec<Satelite>,
+    /// Por constelación: cuántos dice tener a la vista y cuándo lo dijo.
+    vistas: [Option<(u16, Instant)>; 5],
+    /// La ronda de `GSV` que se está recibiendo: (constelación, trama que toca, satélites).
+    ronda: Option<(Constelacion, u16, Vec<Satelite>)>,
+    soluciones: Vec<Solucion>,
+    /// La última trama fue una `GSA`: la siguiente `GSA` es de la misma ronda.
+    en_ronda_gsa: bool,
+    pub pdop: Option<f32>,
+    pub hdop: Option<f32>,
+    pub vdop: Option<f32>,
+    /// Hora (h, m, s) y fecha (día, mes, año) UTC según el receptor.
+    pub hora_utc: Option<(u8, u8, u8)>,
+    pub fecha: Option<(u8, u8, u16)>,
+    /// Modelo y firmware, si el receptor los dijo (`PMTK705` de MediaTek, `TXT` de u-blox).
+    pub modelo: Option<String>,
+    pub firmware: Option<String>,
+    pub puerto: Option<String>,
+    pub pps: Pps,
+    /// Las últimas líneas tal como llegaron (sin caracteres raros) y si su suma cuadra.
+    crudas: VecDeque<(String, bool)>,
+}
+
+/// `$cuerpo*SS` con la suma correcta. Para armar tramas de ejemplo y de prueba.
+pub fn trama_nmea(cuerpo: &str) -> String {
+    format!("${cuerpo}*{:02X}", cuerpo.bytes().fold(0, |a, b| a ^ b))
+}
+
+/// Un nombre de modelo o de firmware: letras, dígitos y poco más, corto.
+fn etiqueta(texto: &str) -> Option<String> {
+    let t: String = texto.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ')).take(32).collect();
+    (!t.is_empty()).then_some(t)
+}
+
+fn dos(texto: &str, desde: usize) -> Option<u8> {
+    texto.get(desde..desde + 2)?.parse().ok()
+}
+
+impl DetalleGps {
+    /// Una línea del puerto. Una trama mal formada o con la suma mal se cuenta como error y se
+    /// guarda en la consola; nunca cambia lo demás.
+    pub fn trama(&mut self, linea: &str, cuando: Instant) {
+        let linea = linea.trim();
+        if linea.is_empty() {
+            return;
+        }
+        let datos = linea.strip_prefix('$').and_then(|c| c.rsplit_once('*')).and_then(|(datos, suma)| {
+            (suma.len() == 2 && u8::from_str_radix(suma, 16).ok()? == datos.bytes().fold(0, |a, b| a ^ b)).then_some(datos)
+        });
+        if self.crudas.len() == TRAMAS_CRUDAS {
+            self.crudas.pop_front();
+        }
+        self.crudas.push_back((linea.chars().take(LARGO_CRUDA).map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect(), datos.is_some()));
+        let Some(datos) = datos else {
+            self.errores += 1;
+            return;
+        };
+        self.tramas += 1;
+        self.primera.get_or_insert(cuando);
+        self.ultima = Some(cuando);
+        match self.ventana {
+            Some((desde, n)) if cuando.saturating_duration_since(desde) >= Duration::from_secs(2) => {
+                self.por_segundo = Some(n as f32 / cuando.saturating_duration_since(desde).as_secs_f32());
+                self.ventana = Some((cuando, 1));
+            }
+            Some((desde, n)) => self.ventana = Some((desde, n + 1)),
+            None => self.ventana = Some((cuando, 1)),
+        }
+        let c: Vec<&str> = datos.split(',').collect();
+        if c[0] == "PMTK705" {
+            // $PMTK705,<firmware>,<compilación>,<modelo>,<versión>
+            self.firmware = c.get(1).and_then(|t| etiqueta(t)).or(self.firmware.take());
+            self.modelo = c.get(3).and_then(|t| etiqueta(t)).or(self.modelo.take());
+            return;
+        }
+        let (Some(emisor), Some(tipo)) = (c[0].get(..2), c[0].get(2..)) else { return };
+        if tipo != "GSA" {
+            self.en_ronda_gsa = false;
+        }
+        match tipo {
+            "GSV" => self.gsv(emisor, &c, cuando),
+            "GSA" => self.gsa(emisor, &c, cuando),
+            "RMC" => {
+                self.hora(c.get(1).copied().unwrap_or(""));
+                if let Some(f) = c.get(9).filter(|f| f.len() == 6) {
+                    if let (Some(d), Some(m), Some(a)) = (dos(f, 0), dos(f, 2), dos(f, 4)) {
+                        if (1..=31).contains(&d) && (1..=12).contains(&m) {
+                            self.fecha = Some((d, m, if a >= 80 { 1900 + a as u16 } else { 2000 + a as u16 }));
+                        }
+                    }
+                }
+            }
+            "GGA" => self.hora(c.get(1).copied().unwrap_or("")),
+            // u-blox se presenta al arrancar con líneas de texto: «MOD=…», «FWVER=…».
+            "TXT" => {
+                if let Some(t) = c.get(4) {
+                    if let Some(m) = t.strip_prefix("MOD=") {
+                        self.modelo = etiqueta(m).or(self.modelo.take());
+                    } else if let Some(f) = t.strip_prefix("FWVER=") {
+                        self.firmware = etiqueta(f).or(self.firmware.take());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hora(&mut self, campo: &str) {
+        if let (Some(h), Some(m), Some(s)) = (dos(campo, 0), dos(campo, 2), dos(campo, 4)) {
+            if h < 24 && m < 60 && s < 61 {
+                self.hora_utc = Some((h, m, s));
+            }
+        }
+    }
+
+    /// `$GPGSV,<tramas>,<esta>,<a la vista>,{número,elevación,azimut,señal}×4[,señal NMEA 4.10]`.
+    /// Una ronda son varias tramas: los satélites se publican al llegar la última.
+    fn gsv(&mut self, emisor: &str, c: &[&str], cuando: Instant) {
+        let Some(constelacion) = Constelacion::de_emisor(emisor) else { return };
+        let numero = |i: usize| c.get(i).and_then(|t| t.parse::<u16>().ok());
+        let (Some(total), Some(esta), Some(a_la_vista)) = (numero(1), numero(2), numero(3)) else { return };
+        if !(1..=9).contains(&total) || esta < 1 || esta > total {
+            return;
+        }
+        let mut lista = match self.ronda.take() {
+            Some((k, toca, lista)) if k == constelacion && toca == esta && esta > 1 => lista,
+            _ if esta == 1 => Vec::new(),
+            // Llegó a media ronda (se perdió la primera trama): se espera a la siguiente.
+            _ => return,
+        };
+        for grupo in c[4..].chunks_exact(4) {
+            let Some(numero) = grupo[0].parse::<u16>().ok() else { continue };
+            // Con varias señales por satélite (NMEA 4.10) el mismo número llega otra vez: queda el más fuerte.
+            let senal_db = grupo[3].parse::<u8>().ok().filter(|s| *s > 0);
+            if let Some(ya) = lista.iter_mut().find(|s| s.numero == numero) {
+                ya.senal_db = ya.senal_db.max(senal_db);
+            } else if lista.len() < MAX_SATELITES {
+                lista.push(Satelite {
+                    constelacion,
+                    numero,
+                    elevacion: grupo[1].parse::<u8>().ok().filter(|e| *e <= 90),
+                    azimut: grupo[2].parse::<u16>().ok().filter(|a| *a < 360),
+                    senal_db,
+                });
+            }
+        }
+        if esta < total {
+            self.ronda = Some((constelacion, esta + 1, lista));
+            return;
+        }
+        self.vistas[constelacion.indice()] = Some((a_la_vista.max(lista.len() as u16), cuando));
+        self.satelites.retain(|s| s.constelacion != constelacion);
+        self.satelites.extend(lista);
+        self.satelites.sort_by(|a, b| b.senal_db.cmp(&a.senal_db).then(a.constelacion.indice().cmp(&b.constelacion.indice())).then(a.numero.cmp(&b.numero)));
+    }
+
+    /// `$GNGSA,<A|M>,<1|2|3>,{número}×12,PDOP,HDOP,VDOP[,sistema]`: una por constelación.
+    fn gsa(&mut self, emisor: &str, c: &[&str], cuando: Instant) {
+        let Some(modo) = c.get(2).and_then(|t| t.parse::<u8>().ok()).filter(|m| (1..=3).contains(m)) else { return };
+        let constelacion = Constelacion::de_emisor(emisor).or_else(|| c.get(18).and_then(|t| Constelacion::de_sistema(t)));
+        let usados: Vec<u16> = c.iter().skip(3).take(12).filter_map(|t| t.parse().ok()).collect();
+        // Las `GSA` de un mismo segundo llegan seguidas (una por constelación): la primera tras
+        // cualquier otra trama empieza la ronda y borra la anterior.
+        if !self.en_ronda_gsa {
+            self.soluciones.clear();
+            self.en_ronda_gsa = true;
+        }
+        if self.soluciones.len() < 8 {
+            self.soluciones.push(Solucion { constelacion, modo, usados, cuando });
+        }
+        // Sin fix los receptores mandan 99.99 (o nada): eso no es una precisión.
+        let dop = |i: usize| c.get(i).and_then(|t| t.parse::<f32>().ok()).filter(|d| *d > 0.0 && *d < 99.0);
+        (self.pdop, self.hdop, self.vdop) = (dop(15), dop(16), dop(17));
+    }
+
+    /// ¿Llegó alguna trama buena hace poco?
+    pub fn hablando(&self, ahora: Instant) -> bool {
+        self.ultima.is_some_and(|t| ahora.saturating_duration_since(t) < Posicion::CADUCA)
+    }
+
+    /// Cuántos a la vista de una constelación (`None` = el receptor no habla de ella).
+    pub fn vistos_de(&self, k: Constelacion, ahora: Instant) -> Option<u16> {
+        self.vistas[k.indice()].filter(|(_, t)| ahora.saturating_duration_since(*t) < GPS_VIGENTE).map(|(n, _)| n)
+    }
+
+    /// Cuántos satélites dice tener a la vista, sumando constelaciones. `None` = no lo ha dicho.
+    pub fn a_la_vista(&self, ahora: Instant) -> Option<u32> {
+        let mut vistas = Constelacion::TODAS.iter().filter_map(|k| self.vistos_de(*k, ahora)).map(u32::from).peekable();
+        vistas.peek().is_some().then(|| vistas.sum())
+    }
+
+    /// Los satélites de las rondas vigentes, del más fuerte al más débil. No copia nada.
+    pub fn satelites(&self, ahora: Instant) -> impl Iterator<Item = &Satelite> {
+        self.satelites.iter().filter(move |s| self.vistos_de(s.constelacion, ahora).is_some())
+    }
+
+    /// ¿Entra este satélite en la solución? (Lo dicen las `GSA`.)
+    pub fn en_uso(&self, s: &Satelite, ahora: Instant) -> bool {
+        self.soluciones.iter().any(|g| ahora.saturating_duration_since(g.cuando) < GPS_VIGENTE && g.constelacion.is_none_or(|k| k == s.constelacion) && g.usados.contains(&s.numero))
+    }
+
+    /// Cuántos satélites entran en la solución.
+    pub fn en_uso_total(&self, ahora: Instant) -> usize {
+        self.satelites(ahora).filter(|s| self.en_uso(s, ahora)).count()
+    }
+
+    /// 1 = sin fix, 2 = 2D, 3 = 3D, según las últimas `GSA`. `None` = no lo ha dicho.
+    pub fn tipo_fix(&self, ahora: Instant) -> Option<u8> {
+        self.soluciones.iter().filter(|g| ahora.saturating_duration_since(g.cuando) < GPS_VIGENTE).map(|g| g.modo).max()
+    }
+
+    /// ¿La fecha del receptor es de verdad? `Some(false)` = arrancó en frío y sin pila (1980).
+    pub fn fecha_creible(&self) -> Option<bool> {
+        self.fecha.map(|(_, _, anio)| anio >= ANIO_CREIBLE)
+    }
+
+    /// Las últimas líneas del puerto, la más vieja primero, y si su suma cuadra.
+    pub fn crudas(&self) -> impl DoubleEndedIterator<Item = (&str, bool)> + ExactSizeIterator {
+        self.crudas.iter().map(|(l, bien)| (l.as_str(), *bien))
     }
 }
 
@@ -500,8 +887,20 @@ fn una_corrida(
     let arranque = Instant::now();
     let mut viva = false;
 
+    let es_gps = s.formato == FormatoSonda::Nmea;
+    if es_gps {
+        // El puerto es el argumento del guion (`sondas/gps.sh /dev/serial0`); sin él, el de fábrica.
+        let ruta = |p: &str| p.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':')).take(120).collect::<String>();
+        posicion.anotar_puerto(s.comando.split_whitespace().filter(|p| p.starts_with("/dev/")).map(ruta).find(|p| p != "/dev/null"));
+    }
+    let mut vigia_pps = VigiaPps::default();
+    let mut ultimo_pps: Option<Instant> = None;
+
     let mut atender_linea = |l: String, pendientes: &mut HashMap<String, Mensaje>, registro: &mut Option<Arc<Mutex<Registro>>>| {
         candado(cuenta).lineas += 1;
+        if es_gps {
+            posicion.trama(&l, Instant::now());
+        }
         match analizador.linea(&l) {
             Some(Evento::Emisor(m)) => {
                 if vistos.insert(m.identificador.clone()) {
@@ -555,6 +954,11 @@ fn una_corrida(
         if ultimo_volcado.elapsed() >= ritmo.volcado {
             volcar(s, registro, &mut pendientes, posicion, cuenta);
             ultimo_volcado = Instant::now();
+        }
+        // El pulso por segundo: una lectura de un archivo del núcleo, una vez por segundo.
+        if es_gps && ultimo_pps.map_or(true, |u| u.elapsed() >= Duration::from_secs(1)) {
+            ultimo_pps = Some(Instant::now());
+            posicion.anotar_pps(vigia_pps.observar(std::fs::read_to_string(RUTA_PPS).ok().as_deref(), Instant::now()));
         }
         if ultima_depuracion.map_or(true, |u| u.elapsed() >= ritmo.depuracion) {
             depurar(s, registro);

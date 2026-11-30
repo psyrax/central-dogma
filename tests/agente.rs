@@ -195,7 +195,7 @@ fn el_estado_no_trae_texto_del_aire_y_el_boletin_se_pide_a_proposito() {
     t.alerta_niveles(1_800_000_000, &[0.1, 0.2, 31.0, 0.0, 0.0, 0.0, 0.0], Some(162.45));
     t.alerta_same(1_800_000_000, 162.45, &same);
     t.alerta_boletin(
-        BoletinVisto { id: Some(7), ts: 1_800_000_000, mhz: 162.45, segundos: 12.34, nivel_db: 31.0, same: Some(crudo.clone()), tono: Some("1050".into()), estado: "pendiente".into(), texto: None, nota: None, con_audio: true },
+        BoletinVisto { id: Some(7), ts: 1_800_000_000, mhz: 162.45, segundos: 12.34, nivel_db: 31.0, same: Some(crudo.clone()), tono: Some("1050".into()), estado: "pendiente".into(), texto: None, nota: None, con_audio: true, completo: Some("si".into()) },
         Some(7),
     );
     t.alerta_transcripcion(7, "listo", Some(TEXTO), None);
@@ -233,4 +233,75 @@ fn el_estado_no_trae_texto_del_aire_y_el_boletin_se_pide_a_proposito() {
         assert_eq!(atender(&t, &c, mala)["ok"], false, "{mala}");
     }
     assert!(atender(&t, &c, "boletin 8")["error"].as_str().unwrap().contains("el 7"));
+}
+
+/// Las órdenes del modo exploración: pedir una escucha, preguntar por ella y «seguir» por un rato.
+#[test]
+fn las_ordenes_de_escucha_y_el_seguir_temporal() {
+    use dogma::tablero::EscuchaHecha;
+    let (t, c) = (tablero(), catalogo());
+    // Pedir: valida la frecuencia y los segundos, y recorta al tope (120 s; 30 con ventana ancha).
+    assert!(atender(&t, &c, "escuchar")["error"].as_str().unwrap().contains("MHz"));
+    assert!(atender(&t, &c, "escuchar 5000")["error"].as_str().unwrap().contains("fuera"));
+    assert!(atender(&t, &c, "escuchar 98.5 mucho")["error"].as_str().unwrap().contains("no entiendo"));
+    assert_eq!(atender(&t, &c, "escucha")["ok"], false, "todavía no hay ninguna");
+    let r = atender(&t, &c, "escuchar 466.85 600");
+    assert_eq!((r["ok"].clone(), r["id"].clone(), r["segundos"].clone()), (true.into(), 1.into(), 120.0.into()), "{r}");
+    assert!(t.escucha_pendiente());
+    // Una a la vez.
+    assert!(atender(&t, &c, "escuchar 98.5 5 ancha")["error"].as_str().unwrap().contains("ya hay una escucha"));
+    assert_eq!(atender(&t, &c, "escucha 1")["estado"], "pendiente");
+    assert_eq!(atender(&t, &c, "estado")["escucha"]["pendiente"], 1);
+    // El motor la toma y la termina.
+    let p = t.escucha_tomar().unwrap();
+    assert_eq!((p.id, p.mhz, p.segundos, p.ancha), (1, 466.85, 120.0, false));
+    assert!(!t.escucha_pendiente() && t.escucha_tomar().is_none());
+    assert_eq!(atender(&t, &c, "escucha")["estado"], "grabando");
+    t.escucha_terminar(1, Ok(EscuchaHecha { archivo: "/x/a.sigmf-data".into(), mhz: 466.85, segundos: 120.0, tasa_hz: 64000.0, bytes: 10, plan: Some("70cm".into()) }));
+    let e = atender(&t, &c, "escucha 1");
+    assert_eq!((e["estado"].as_str(), e["archivo"].as_str(), e["plan"].as_str()), (Some("lista"), Some("/x/a.sigmf-data"), Some("70cm")), "{e}");
+    assert_eq!(atender(&t, &c, "escucha 7")["ok"], false);
+    // La ancha se recorta a 30 s; si falla, el error llega tal cual a quien la pidió.
+    let r = atender(&t, &c, "escuchar 98.5 90 ancha");
+    assert_eq!((r["id"].clone(), r["segundos"].clone(), r["ancha"].clone()), (2.into(), 30.0.into(), true.into()), "{r}");
+    t.escucha_tomar().unwrap();
+    t.escucha_terminar(2, Err("la carpeta de escuchas llegó a su tope".into()));
+    let e = atender(&t, &c, "escucha");
+    assert!(e["ok"] == false && e["estado"] == "fallo" && e["error"].as_str().unwrap().contains("tope"), "{e}");
+
+    // Seguir por un rato: manda sobre AJUSTES sin cambiarlo, y «restaurar» lo deja como estaba.
+    assert!(!t.seguir_activo(), "de fábrica está apagado");
+    assert_eq!(atender(&t, &c, "seguir si")["seguir"], true);
+    assert!(t.seguir_activo());
+    assert!(t.leer(|e| !e.seguir), "lo guardado en AJUSTES no se tocó");
+    let s = atender(&t, &c, "estado")["seguir"].clone();
+    assert_eq!((s["activo"].clone(), s["en_ajustes"].clone(), s["temporal"].clone()), (true.into(), false.into(), true.into()));
+    assert!(t.vigente(&Config::leer(std::path::Path::new("bandas.toml")).unwrap()).seguir.activo, "el motor ve el valor temporal");
+    assert_eq!(atender(&t, &c, "seguir restaurar")["seguir"], false);
+    assert!(!t.seguir_activo() && t.leer(|e| e.seguir_temporal.is_none()));
+    assert_eq!(atender(&t, &c, "seguir no")["seguir"], false);
+    assert_eq!(atender(&t, &c, "seguir restaurar")["ok"], true);
+    assert!(atender(&t, &c, "seguir quizá")["error"].as_str().unwrap().contains("restaurar"));
+}
+
+/// El `bandas.toml` del repo trae la sección `[explorar]` y sus límites.
+#[test]
+fn la_configuracion_de_explorar() {
+    let cfg = Config::leer(std::path::Path::new("bandas.toml")).unwrap();
+    assert_eq!(cfg.explorar.transcribir, ["fm", "alerta"]);
+    assert_eq!((cfg.explorar.minutos, cfg.explorar.max_turnos), (20.0, 150));
+    // Solo las emisiones públicas se pueden pasar a texto.
+    assert!(cfg.transcribible(98.5) && cfg.transcribible(162.475));
+    for privada in [466.85, 146.52, 121.5, 462.5625, 156.8, 929.6] {
+        assert!(!cfg.transcribible(privada), "{privada} MHz no debe ser transcribible");
+    }
+    assert_eq!(cfg.plan_de(446.1).map(|p| p.nombre.as_str()), Some("70cm"));
+    assert_eq!(cfg.plan_de(98.5).map(|p| p.nombre.as_str()), Some("fm"), "el plan «todo» no le gana al más angosto");
+    // Los turnos del repo no piden ningún modo prohibido, y los permisos del agente interactivo
+    // siguen siendo solo deck.
+    assert_eq!(dogma::explorar::turno_prohibido(&cfg), None);
+    let ajustes: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("servicio/agente/settings.json").unwrap()).unwrap();
+    let permitidas: Vec<&str> = ajustes["permissions"]["allow"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(permitidas.iter().all(|r| r.starts_with("Bash(deck ")), "{permitidas:?}");
+    assert!(!permitidas.iter().any(|r| r.contains("explorar") || r.contains("guardia")), "explorar la arranca una persona, no el agente");
 }

@@ -11,7 +11,8 @@ Documentation=file://%h/Code/central-dogma/servicio/dogma-web.service
 # en web.env (el archivo manda sobre esta línea). Fuera de loopback dogma-web exige la ficha.
 Environment=DOGMA_WEB_ESCUCHA=127.0.0.1:8737
 Environment=DOGMA_WEB_BASE=%h/dogma/dogma.db
-# Opciones de más, p. ej. --sin-ficha (instalar-web.sh --red --sin-ficha). Vacío de fábrica.
+# Opciones de más, separadas por espacios: --sin-ficha, --datos-de-vuelos, --mapa. Las anota
+# instalar-web.sh en web.env. Vacío de fábrica: con ficha y sin salir a internet.
 Environment=DOGMA_WEB_EXTRA=
 EnvironmentFile=-%h/.config/central-dogma/web.env
 # Desde el repo: ahí están bandas.toml y catalogo.toml (cómo se oye cada plan y los nombres).

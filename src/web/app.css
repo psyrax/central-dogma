@@ -191,6 +191,7 @@ td.fijo { white-space: nowrap; }
 td.fuerte { color: var(--verde); font: 600 19px/1.1 var(--titulo); white-space: nowrap; }
 td.ambar { color: var(--ambar); }
 td.suave { color: var(--medio); }
+td.corto { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 tr.fila { cursor: pointer; }
 tr.fila:hover td { background: #06200e; }
 .vacio { color: var(--medio); padding: 18px 0; }
@@ -220,12 +221,34 @@ tr.fila:hover td { background: #06200e; }
 /* ------------------------------------------------------------ traza de un avión */
 .traza { display: block; width: 100%; height: auto; max-height: 520px; border: 1px solid var(--oscuro); }
 .traza .malla { stroke: var(--oscuro); stroke-width: 1; }
-.traza .camino { fill: none; stroke: var(--medio); stroke-width: 1.5; }
-.traza .paso { fill: var(--verde); }
-.traza .ultimo { fill: none; stroke: var(--ambar); stroke-width: 2; }
+/* La traza lleva debajo su propio contorno negro (.borde): se distingue sobre la malla y sobre el mapa. */
+.traza .borde { fill: none; stroke: var(--negro); stroke-width: 5; stroke-linejoin: round; stroke-linecap: round; }
+.traza .camino { fill: none; stroke: var(--verde); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.traza .paso { fill: var(--verde); stroke: var(--negro); stroke-width: 0.8; }
+.traza .ultimo { fill: none; stroke: var(--ambar); stroke-width: 2.5; }
+.traza .ultimo-centro { fill: var(--ambar); stroke: var(--negro); stroke-width: 1.5; }
 .traza .escala { stroke: var(--medio); stroke-width: 2; }
 .traza text { fill: var(--medio); font: 11px var(--dato); }
 .traza text.fin { fill: var(--ambar); }
+/* Sobre el mapa. Las teselas de OpenStreetMap son claras: se pasan a grises, se invierten y se
+   tiñen de verde para que queden como fondo oscuro y la traza resalte encima. */
+/* Ancho acotado para que el dibujo llene su caja: lo que sobre de una tesela no se asoma. */
+.traza.mapa { background: var(--fondo); max-width: 693px; overflow: hidden; }
+/* El mapa es fondo: tinte verde apagado. La traza va en blanco cálido, que no es ninguno de los
+   colores del mapa, sobre su contorno negro. */
+.traza.mapa .teselas { filter: grayscale(1) invert(1) brightness(1.7) contrast(1.05) sepia(1) hue-rotate(72deg) saturate(1.5); opacity: 0.8; }
+.traza.mapa .borde { stroke-width: 7; }
+.traza.mapa .camino { stroke: #fff4d6; stroke-width: 3; }
+.traza.mapa .paso { fill: #fff4d6; stroke: var(--negro); stroke-width: 1.2; }
+.traza.mapa .ultimo { stroke-width: 3; }
+.traza.mapa .ultimo-centro { stroke-width: 2; }
+.traza.mapa text { paint-order: stroke; stroke: var(--negro); stroke-width: 3px; }
+.traza.mapa text.rotulo { fill: var(--verde); }
+.traza.mapa .escala { stroke: var(--verde); }
+.traza.mapa path.deck { fill: none; stroke: var(--ambar); stroke-width: 2; }
+.traza.mapa text.deck { fill: var(--ambar); }
+.traza.mapa rect.credito { fill: var(--negro); opacity: 0.8; }
+.traza.mapa text.credito { fill: var(--verde); stroke: none; text-decoration: underline; }
 
 /* ------------------------------------------------------------ ayuda */
 .prosa { max-width: 72ch; color: var(--verde); }
@@ -290,3 +313,17 @@ tr.fila:hover td { background: #06200e; }
 .boletin .same { color: var(--ambar); font: 13px/1.35 var(--dato); overflow-wrap: anywhere; margin: 4px 0; }
 .boletin .transcrito { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .boletin audio { display: block; width: 100%; max-width: 520px; margin: 6px 0; }
+
+/* Análisis de señal: el resultado de ANALIZAR */
+button.principal { border-color: var(--verde); font-size: 15px; padding: 10px 18px; }
+.analisis { border-left: 3px solid var(--medio); padding: 2px 0 2px 12px; margin: 12px 0; min-width: 0; }
+.analisis.reservado { border-left-color: var(--rojo); }
+.analisis .analizado { color: var(--medio); font-size: 12px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.analisis .probable { margin: 0 0 10px; }
+.analisis .probable small { display: block; color: var(--medio); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+.analisis .probable b { display: block; color: var(--ambar); font: 600 26px/1.1 var(--titulo); overflow-wrap: anywhere; }
+.analisis .privada { display: inline-block; margin: 0 0 12px; padding: 4px 8px; border: 1px solid var(--rojo); color: var(--rojo); font-size: 12px; letter-spacing: 0.08em; }
+.analisis .datos { margin-bottom: 4px; }
+.del-aire { border: 1px dashed var(--ambar); padding: 8px 10px; margin: 10px 0; }
+.del-aire small { display: block; color: var(--ambar); font-size: 11px; letter-spacing: 0.08em; }
+.del-aire p { margin: 4px 0 0; color: var(--verde); font: 600 24px/1.2 var(--titulo); white-space: pre-wrap; overflow-wrap: anywhere; }

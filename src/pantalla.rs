@@ -6,12 +6,16 @@
 
 use crate::ajustes::{Dispositivo, Fila, Idioma, Panel, Prueba, FILAS};
 use crate::catalogo::{Catalogo, Cursor, Senal, RANGO_RECEPTOR_MHZ};
+use crate::mascota::Gesto;
 use crate::tablero::{Emisor, Estado, EstadoAlerta, Fase, Rotacion, Tablero, VistaPlan, CASCADA_DB};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod dixie;
+mod gps;
 
 pub struct Opciones {
     pub ventana: bool,
@@ -31,6 +35,8 @@ pub struct Opciones {
     /// Dibuja con el estado de ejemplo (`estado_ejemplo`) en vez de lo que diga el tablero: para
     /// revisar el diseño con todas las tablas llenas. Los datos son inventados.
     pub ejemplo: bool,
+    /// De dónde salen las memorias del sintonizador: `memorias.toml` y la base de contactos.
+    pub memorias: crate::sintonizador::Fuentes,
 }
 
 /// (título, japonés, inglés, archivo).
@@ -139,6 +145,8 @@ struct Muro {
     /// Comando de la tecla T y el proceso que lanzó, mientras siga abierto.
     agente: String,
     agente_abierto: Option<std::process::Child>,
+    /// Desde cuándo está abierto (hora Unix): la mascota se duerme si lleva rato sin señales.
+    agente_desde: Option<i64>,
     agente_panel: bool,
     /// Nombre de lo que se dibujó en el último cuadro, para contarlo por el control.
     vista_nombre: String,
@@ -146,6 +154,10 @@ struct Muro {
     ejemplo: Option<Estado>,
     /// En modo capturas con ejemplo: dibujar como si el panel del agente estuviera abierto.
     agente_forzado: bool,
+    /// Las memorias del sintonizador manual: las propias y las que salen del barrido.
+    memorias: crate::sintonizador::Lista,
+    /// Qué dice el GPS del estado de ejemplo (las capturas lo cambian para POSICIÓN sin fix).
+    gps_ejemplo: GpsEjemplo,
 }
 
 /// Parte del ancho que conserva el muro con el panel del agente abierto.
@@ -183,18 +195,23 @@ impl Muro {
         let vivo = self.agente_abierto.as_mut().is_some_and(|hijo| matches!(hijo.try_wait(), Ok(None)));
         if !vivo {
             self.agente_abierto = None;
+            self.agente_desde = None;
         }
         vivo
     }
 
     /// Abre la terminal del agente. Si ya está abierta no lanza otra. En modo panel le dice al
     /// guion en qué rectángulo de la pantalla (en píxeles) debe quedar la ventana.
-    fn abrir_agente(&mut self, ctx: &egui::Context) {
+    ///
+    /// `modo`: vacío = el agente para conversar (tecla T); `explorar` = la misma terminal corre
+    /// una exploración con el tiempo por omisión (tecla E). La terminal pide confirmar con Enter
+    /// antes de empezar: una exploración gasta uso de la cuenta y no debe arrancar por un dedazo.
+    fn abrir_agente(&mut self, ctx: &egui::Context, modo: &str) {
         if self.agente.trim().is_empty() || self.captura.is_some() || self.agente_vivo() {
             return;
         }
         let mut comando = std::process::Command::new("sh");
-        comando.arg("-c").arg(&self.agente).stdin(std::process::Stdio::null());
+        comando.arg("-c").arg(&self.agente).stdin(std::process::Stdio::null()).env("DOGMA_AGENTE_MODO", modo);
         if self.agente_panel {
             let (_, _, _, t) = zonas_agente(ctx.screen_rect());
             let px = ctx.pixels_per_point();
@@ -206,7 +223,10 @@ impl Muro {
             comando.env_remove("DOGMA_AGENTE_GEOM");
         }
         match comando.spawn() {
-            Ok(hijo) => self.agente_abierto = Some(hijo),
+            Ok(hijo) => {
+                self.agente_abierto = Some(hijo);
+                self.agente_desde = Some(crate::registro::ahora());
+            }
             Err(e) => eprintln!("dogma: no se pudo abrir el agente ({}): {e}. Revisa [agente] comando en bandas.toml.", self.agente),
         }
     }
@@ -247,6 +267,13 @@ impl Muro {
         }
         let detectadas = Arc::new(Mutex::new(None));
         buscar_salidas(&detectadas, ctx);
+        // Las memorias propias del sintonizador son un grupo más del menú de señales.
+        let memorias = crate::sintonizador::Lista::nueva(op.memorias);
+        if let Some(m) = &memorias.propias.ilegible {
+            eprintln!("dogma: SIN MEMORIAS PROPIAS: {m}. No se escribe encima: corrígelo o renómbralo.");
+        }
+        let mut catalogo = op.catalogo;
+        crate::sintonizador::catalogo_con_memorias(&mut catalogo, &memorias.propias);
         Muro {
             tablero,
             parar,
@@ -268,7 +295,7 @@ impl Muro {
             alerta_forzada: false,
             completa: !op.ventana,
             fallo,
-            catalogo: op.catalogo,
+            catalogo,
             cursor: Cursor::default(),
             menu: false,
             panel: op.ajustes,
@@ -278,10 +305,121 @@ impl Muro {
             prueba: Arc::new(Mutex::new(Prueba::Nada)),
             agente: op.agente,
             agente_abierto: None,
+            agente_desde: None,
             agente_panel: op.agente_panel,
             vista_nombre: String::new(),
             ejemplo: op.ejemplo.then(|| estado_ejemplo(false)),
             agente_forzado: false,
+            gps_ejemplo: GpsEjemplo::ConFix,
+            memorias,
+        }
+    }
+
+    /// Entra al sintonizador manual: el dial donde estaba (o en la señal fija que hubiera) y las
+    /// memorias recién consultadas. Es el único momento, con R, en que se lee la base.
+    fn abrir_sintonizador(&mut self) {
+        let t = self.tablero.clone();
+        self.memorias.refrescar(&self.catalogo, &|hz| t.excluida(hz), crate::registro::ahora());
+        crate::sintonizador::catalogo_con_memorias(&mut self.catalogo, &self.memorias.propias);
+        if let Err(e) = t.sintonizar(None) {
+            eprintln!("dogma: {e}");
+        }
+        self.memorias.seguir_dial(t.dial().mhz);
+    }
+
+    /// Las teclas del sintonizador. Aquí las flechas mueven el dial y los dígitos teclean una
+    /// frecuencia: nada de esto llega a la rotación de pantallas ni a AJUSTES.
+    fn teclas_sintonizador(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        let tecla = |k| ctx.input(|i| i.key_pressed(k));
+        let t = self.tablero.clone();
+        let ts = crate::registro::ahora();
+        let antes = t.dial().mhz;
+        for (k, pasos) in [(Key::ArrowRight, 1), (Key::ArrowLeft, -1), (Key::PageUp, 10), (Key::PageDown, -10)] {
+            if tecla(k) {
+                t.dial_con(|d| d.mover(pasos));
+            }
+        }
+        for (k, cuanto) in [(Key::ArrowUp, 1), (Key::ArrowDown, -1)] {
+            if tecla(k) {
+                t.dial_con(|d| d.cambiar_paso(cuanto));
+            }
+        }
+        let digitos = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (k, c) in digitos.into_iter().zip('0'..='9').chain([(Key::Period, '.'), (Key::Comma, ',')]) {
+            if tecla(k) {
+                t.dial_con(|d| d.teclear(c));
+            }
+        }
+        if tecla(Key::Backspace) {
+            t.dial_con(|d| d.borrar());
+        }
+        if tecla(Key::Enter) {
+            t.dial_con(|d| {
+                d.confirmar();
+            });
+        }
+        if tecla(Key::O) {
+            t.dial_con(|d| d.rotar_modo());
+        }
+        for (k, cuanto) in [(Key::K, 1), (Key::J, -1)] {
+            if tecla(k) {
+                t.dial_con(|d| d.silenciador(cuanto));
+            }
+        }
+        for (k, direccion) in [(Key::U, 1i8), (Key::D, -1)] {
+            if tecla(k) {
+                t.dial_con(|d| {
+                    d.busqueda = Some(direccion);
+                    d.aviso = Some(format!("BUSCANDO la siguiente señal hacia {}…", if direccion > 0 { "arriba" } else { "abajo" }));
+                });
+            }
+        }
+        // Memorias: N y P las recorren (y sintonizan), L muestra la lista, G guarda o fija,
+        // X borra una propia, I cambia el orden, V filtra por plan y R las vuelve a consultar.
+        for (k, pasos) in [(Key::N, 1), (Key::P, -1)] {
+            if tecla(k) {
+                match self.memorias.recorrer(pasos) {
+                    Some(r) => t.dial_con(|d| {
+                        if d.ir(r.mhz).is_ok() {
+                            d.modo = r.modo;
+                        }
+                    }),
+                    None => t.dial_con(|d| d.aviso = Some("no hay memorias: G guarda la frecuencia del dial".into())),
+                }
+            }
+        }
+        if tecla(Key::L) {
+            self.memorias.visible = !self.memorias.visible;
+        }
+        let excluida = |hz: f64| t.excluida(hz);
+        if tecla(Key::R) {
+            self.memorias.refrescar(&self.catalogo, &excluida, ts);
+        }
+        if tecla(Key::I) {
+            self.memorias.rotar_orden(&self.catalogo, &excluida, ts);
+        }
+        if tecla(Key::V) {
+            self.memorias.rotar_plan(&self.catalogo, &excluida, ts);
+        }
+        let dial = t.dial();
+        let mut resultado = None;
+        if tecla(Key::G) {
+            // El nombre sale del catálogo si la señal está en él (el grupo de memorias no cuenta).
+            let nombre = self.catalogo.grupos.iter().filter(|g| g.nombre != "memorias").flat_map(|g| &g.senales).find(|s| (s.hz() - dial.mhz * 1e6).abs() <= (s.ancho_hz() / 2.0).max(10e3)).map(|s| s.nombre.clone());
+            resultado = Some(self.memorias.guardar(dial.mhz, dial.modo, nombre.as_deref()));
+        }
+        if tecla(Key::X) {
+            resultado = Some(self.memorias.borrar(dial.mhz));
+        }
+        if let Some(r) = resultado {
+            crate::sintonizador::catalogo_con_memorias(&mut self.catalogo, &self.memorias.propias);
+            let aviso = r.unwrap_or_else(|e| format!("NO SE GUARDÓ: {e:#}"));
+            t.dial_con(|d| d.aviso = Some(aviso));
+        }
+        let ahora = t.dial().mhz;
+        if ahora != antes {
+            self.memorias.seguir_dial(ahora);
         }
     }
 
@@ -320,6 +458,11 @@ impl Muro {
             Fila::Restablecer => {
                 self.panel.restablecer();
                 self.aplicar_ajustes(ahora);
+            }
+            Fila::Bandas => self.panel.abrir_lista(),
+            Fila::Sintonizador => {
+                self.ajustes_abierto = false;
+                self.abrir_sintonizador();
             }
             _ => {
                 if self.panel.cambiar(1) {
@@ -375,10 +518,12 @@ impl Muro {
         }
         let total = PANTALLAS.len();
         // Tras las pantallas: CONTACTOS con el aviso de contacto nuevo, los ajustes, el menú y una
-        // señal fija. Con el estado de ejemplo, además, ESPECTRO con el panel del agente abierto y
-        // ESPECTRO con la franja de un encabezado SAME recién oído.
+        // señal fija. Con el estado de ejemplo, además, ESPECTRO con el panel del agente abierto,
+        // ESPECTRO con la franja de un encabezado SAME recién oído, POSICIÓN sin fix (con satélites,
+        // sin ninguno y con el GPS recién encendido) y el panel del agente con cada gesto de la mascota.
+        let extra_gps = c.siguiente.checked_sub(total + 9);
         let ultima = match (&self.ejemplo, &c.senal) {
-            (Some(_), _) => total + 5,
+            (Some(_), _) => total + 11 + Gesto::TODOS.len(),
             (None, Some(_)) => total + 3,
             (None, None) => total + 1,
         };
@@ -391,18 +536,46 @@ impl Muro {
             return false;
         }
         self.alerta_forzada = c.siguiente == total;
-        self.ajustes_abierto = c.siguiente == total + 1;
+        // Con el estado de ejemplo, al final: la lista de «BANDAS A BARRER» y el sintonizador
+        // (con la cascada y con la lista de memorias, que también son de ejemplo).
+        let extra = if self.ejemplo.is_some() { c.siguiente.saturating_sub(total) } else { 0 };
+        self.ajustes_abierto = c.siguiente == total + 1 || extra == 6;
+        match (extra == 6, self.panel.lista) {
+            (true, None) => self.panel.abrir_lista(),
+            (false, Some(_)) => self.panel.cerrar_lista(),
+            _ => {}
+        }
+        if matches!(extra, 7 | 8) && !self.tablero.dial().activo {
+            let mhz = fija_ejemplo().senal.mhz;
+            if self.tablero.sintonizar(Some(mhz)).is_ok() {
+                memorias_ejemplo(&mut self.memorias);
+                self.memorias.seguir_dial(mhz);
+            }
+        }
+        self.memorias.visible = extra == 8;
         self.menu = c.siguiente == total + 2;
         if let Some(ej) = self.ejemplo.as_mut() {
-            ej.fija = (c.siguiente == total + 3).then(fija_ejemplo);
+            ej.fija = matches!(extra, 3 | 7 | 8).then(fija_ejemplo);
             c.fija_desde = ej.fija.is_some().then_some(ahora);
-            self.agente_forzado = c.siguiente == total + 4;
-            // Es la última captura: el encabezado de ejemplo se queda «recién oído».
-            if c.siguiente == total + 5 {
-                if let Some(s) = ej.alerta.ultimo_same.as_mut() {
-                    s.ts = crate::registro::ahora() - 45;
-                }
+            let ts = crate::registro::ahora();
+            // El encabezado de ejemplo «recién oído» solo en su captura.
+            if let Some(s) = ej.alerta.ultimo_same.as_mut() {
+                s.ts = ts - if c.siguiente == total + 5 { 45 } else { 1500 };
             }
+            let variante = match extra_gps {
+                Some(0) => GpsEjemplo::SinFix,
+                Some(1) => GpsEjemplo::SinSatelites,
+                Some(2) => GpsEjemplo::Frio,
+                _ => GpsEjemplo::ConFix,
+            };
+            if variante != self.gps_ejemplo {
+                // Otro receptor: empieza de cero y `refrescar_ejemplo` lo alimenta.
+                self.gps_ejemplo = variante;
+                ej.posicion = Some(crate::sondas::Posicion::default());
+            }
+            let gesto = extra_gps.and_then(|x| x.checked_sub(3)).and_then(|i| Gesto::TODOS.get(i)).copied();
+            ej.mascota.fijada = gesto.map(|g| (g, ts));
+            self.agente_forzado = c.siguiente == total + 4 || gesto.is_some();
         } else if c.siguiente == total + 3 {
             match c.fija_desde {
                 None => {
@@ -430,7 +603,17 @@ impl Muro {
             n if n == total + 2 => (0, "09-menu.png".to_string()),
             n if n == total + 3 => (0, "10-senal.png".to_string()),
             n if n == total + 4 => (0, "12-agente.png".to_string()),
-            _ => (0, "13-same.png".to_string()),
+            n if n == total + 5 => (0, "13-same.png".to_string()),
+            n if n == total + 6 => (0, "14-bandas-a-barrer.png".to_string()),
+            n if n == total + 7 => (0, "15-sintonizador.png".to_string()),
+            n if n == total + 8 => (0, "16-memorias.png".to_string()),
+            n if n == total + 9 => (3, "17-posicion-sin-fix.png".to_string()),
+            n if n == total + 10 => (3, "18-posicion-sin-satelites.png".to_string()),
+            n if n == total + 11 => (3, "19-posicion-gps-frio.png".to_string()),
+            n => {
+                let i = (n - total - 12).min(Gesto::TODOS.len() - 1);
+                (0, format!("{}-mascota-{}.png", 20 + i, Gesto::TODOS[i].nombre()))
+            }
         };
         self.rot.ir(indice, ahora);
         c.pendiente = Some((nombre, ahora));
@@ -485,6 +668,7 @@ impl eframe::App for Muro {
         if tecla(egui::Key::C) {
             self.ajustes_abierto = !self.ajustes_abierto;
             self.menu = false;
+            self.panel.cerrar_lista();
             if self.ajustes_abierto {
                 buscar_salidas(&self.detectadas, ctx);
             }
@@ -492,6 +676,11 @@ impl eframe::App for Muro {
         if let Some(d) = candado(&self.detectadas).take() {
             self.panel.dispositivos = d;
         }
+        // S: sintonizador manual. Dentro de él las teclas son suyas (ver `teclas_sintonizador`).
+        if tecla(egui::Key::S) && !self.menu && !self.ajustes_abierto && self.captura.is_none() && !self.tablero.dial().activo {
+            self.abrir_sintonizador();
+        }
+        let sintonizando = !self.menu && !self.ajustes_abierto && self.tablero.dial().activo;
         // A: sonido de la señal fija; + y -: volumen. Solo con una señal fijada.
         if !self.menu && !self.ajustes_abierto && self.tablero.objetivo().is_some() {
             if tecla(egui::Key::A) {
@@ -513,7 +702,34 @@ impl eframe::App for Muro {
         if tecla(egui::Key::X) && !self.menu && !self.ajustes_abierto {
             self.tablero.excluir();
         }
-        if self.ajustes_abierto {
+        if self.ajustes_abierto && self.panel.lista.is_some() {
+            // La lista de «BANDAS A BARRER»: ↑↓ renglón, ←→ columna, Enter o espacio marca,
+            // 1 todas las bandas, 0 ninguna, Retroceso vuelve a los renglones de AJUSTES.
+            let mut cambio = false;
+            for (k, pasos) in [(egui::Key::ArrowDown, 1), (egui::Key::ArrowUp, -1)] {
+                if tecla(k) {
+                    self.panel.mover_lista(pasos);
+                }
+            }
+            if tecla(egui::Key::ArrowLeft) || tecla(egui::Key::ArrowRight) {
+                self.panel.saltar_columna();
+            }
+            if tecla(egui::Key::Enter) || tecla(egui::Key::Space) {
+                cambio |= self.panel.marcar();
+            }
+            if tecla(egui::Key::Num1) {
+                cambio |= self.panel.todas(true);
+            }
+            if tecla(egui::Key::Num0) {
+                cambio |= self.panel.todas(false);
+            }
+            if tecla(egui::Key::Backspace) {
+                self.panel.cerrar_lista();
+            }
+            if cambio {
+                self.aplicar_ajustes(ahora);
+            }
+        } else if self.ajustes_abierto {
             for (k, fila, valor) in [(egui::Key::ArrowDown, 1, 0), (egui::Key::ArrowUp, -1, 0), (egui::Key::ArrowRight, 0, 1), (egui::Key::ArrowLeft, 0, -1)] {
                 if tecla(k) {
                     self.panel.mover(fila);
@@ -545,6 +761,8 @@ impl eframe::App for Muro {
                     self.menu = false;
                 }
             }
+        } else if sintonizando {
+            self.teclas_sintonizador(ctx);
         } else {
             if tecla(egui::Key::ArrowRight) {
                 self.rot.mover(1, ahora);
@@ -557,7 +775,10 @@ impl eframe::App for Muro {
             }
         }
         if tecla(egui::Key::T) {
-            self.abrir_agente(ctx);
+            self.abrir_agente(ctx, "");
+        }
+        if tecla(egui::Key::E) {
+            self.abrir_agente(ctx, "explorar");
         }
         // Lo que pidió el agente por el control.
         for orden in self.tablero.tomar_ordenes() {
@@ -598,7 +819,7 @@ impl eframe::App for Muro {
             // El estado de ejemplo se saca un momento para poder prestarlo mientras se dibuja.
             match self.ejemplo.take() {
                 Some(ej) => {
-                    refrescar_ejemplo(&ej);
+                    refrescar_ejemplo(&ej, self.gps_ejemplo);
                     self.pintar(ctx, &p, rect, &ej, ahora, con_agente);
                     self.ejemplo = Some(ej);
                 }
@@ -621,6 +842,10 @@ impl eframe::App for Muro {
         if self.rot.en_alerta(ahora) {
             plazo = plazo.min(Duration::from_millis(500));
         }
+        // Con el panel del agente a la vista, la mascota se mueve dos veces por segundo.
+        if con_agente {
+            plazo = plazo.min(Duration::from_millis(500 - milis as u64 % 500));
+        }
         ctx.request_repaint_after(plazo.max(Duration::from_millis(66)));
     }
 }
@@ -640,43 +865,99 @@ impl Muro {
         l.panel(marco, "AG-01", &format!("AGENTE / {}", l.l2("エージェント", "AGENT")), AMBAR);
         let k_tarea = k.min(tarea.width() / TAREA_NATURAL.0).min(tarea.height() / TAREA_NATURAL.1);
         let l = L { k: k_tarea, ancho_u: tarea.width() / k_tarea, ..l };
-        tarea_agente(&l, tarea, e, &self.vista_nombre, self.rot.pausada);
+        // La mascota: su gesto sale del estado, y su animación avanza un cuadro cada medio segundo.
+        let ts = crate::registro::ahora();
+        let gesto = crate::mascota::gesto_de(e, self.agente_desde.or(self.agente_forzado.then_some(ts)), ts);
+        let medios = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() / 500).unwrap_or(0);
+        tarea_agente(&l, tarea, e, &self.vista_nombre, self.rot.pausada, gesto, (medios % gesto.cuadros() as u128) as u32, ts);
     }
 }
 
-/// Debajo del muro, con el agente abierto: qué dijo el agente que está haciendo y qué puso en el muro.
-fn tarea_agente(l: &L, r: Rect, e: &Estado, vista: &str, pausada: bool) {
+/// Debajo del muro, con el agente abierto: Dixie (la mascota, con el gesto de lo que el agente
+/// hace), qué dijo el agente que está haciendo, en qué frecuencia, cuánto le queda a la
+/// exploración y sus últimos hallazgos; a la derecha, qué puso en el muro. Reglas:
+/// - la mascota ocupa un cuadrado a la izquierda, tan alto como el panel (sin pasar del 30 % del ancho);
+/// - panel bajo (menos de 330 unidades): frecuencia, reloj y hallazgos van en un solo renglón al pie;
+/// - panel alto: van como datos, y debajo la lista de los últimos hallazgos que quepan;
+/// - el aviso se queda con los renglones que sobren (de uno a seis).
+fn tarea_agente(l: &L, r: Rect, e: &Estado, vista: &str, pausada: bool, gesto: Gesto, cuadro: u32, ts: i64) {
     let c = l.panel(r, "AG-02", &format!("TAREA / {}", l.l2("任務", "TASK")), VERDE_MEDIO);
-    let derecha = c.right() - l.s(360.0);
+    let (ancho_u, alto_u) = (c.width() / l.k, c.height() / l.k);
+    let lado = l.s(alto_u.min(ancho_u * 0.3).min(380.0));
+    dixie::dibujar(l, Rect::from_min_size(pos2(c.left(), c.center().y - lado / 2.0), vec2(lado, lado)), gesto, cuadro);
+    let columna = l.s(if ancho_u < 1000.0 { 215.0 } else { 250.0 });
+    let derecha = c.right() - columna;
+    let x0 = c.left() + lado + l.s(22.0);
+    let medio = (derecha - l.s(44.0) - x0).max(l.s(120.0));
+
+    l.mono_cabe(pos2(x0, c.top() + l.s(8.0)), Align2::LEFT_CENTER, &format!("{} · {}", crate::mascota::NOMBRE, gesto.rotulo()), 15.0, 13.0, dixie::color(gesto), medio);
+
+    // Frecuencia: la de la escucha en curso o pedida; si no, la señal fija; si no, barre.
+    let m = &e.mascota;
+    let frecuencia = e.escucha.en_curso.as_ref().or(e.escucha.pendiente.as_ref()).map(|p| p.mhz).or(e.objetivo.as_ref().map(|s| s.mhz)).map(|f| format!("{f:.4} MHz"));
+    let restan = m.restan_s(ts);
+    let reloj_restan = restan.map(|s| format!("{:02}:{:02}", s / 60, s % 60));
+    let color_reloj = if restan.is_some_and(|s| s <= crate::mascota::CIERRE_S) { AMBAR } else { VERDE };
+    let color_hallazgo = |h: &crate::mascota::HallazgoVisto| match h.clase_nombre() {
+        "identificado" => VERDE,
+        "sin-identificar" => AMBAR,
+        _ => VERDE_MEDIO,
+    };
+    // Lo de abajo se dibuja primero para saber cuánto alto le queda al aviso.
+    let tope_aviso = if alto_u < 330.0 {
+        let mut partes = vec![frecuencia.unwrap_or_else(|| "BARRIENDO".to_string())];
+        if let Some(t) = &reloj_restan {
+            partes.push(format!("RESTAN {t}"));
+        }
+        if m.hallazgos_total > 0 || restan.is_some() {
+            partes.push(format!("{} HALLAZGO{}", m.hallazgos_total, if m.hallazgos_total == 1 { "" } else { "S" }));
+        }
+        let caja = l.mono_cabe(pos2(x0, c.bottom()), Align2::LEFT_BOTTOM, &partes.join(" · "), 17.0, 13.0, color_reloj, medio);
+        caja.top() - l.s(6.0)
+    } else {
+        let paso = l.s(24.0);
+        let (tam_dato, pitch_aviso) = (34.0, l.s(34.0));
+        // Caben los hallazgos que dejen al menos dos renglones al aviso.
+        let libres = c.height() - l.s(26.0) - pitch_aviso * 2.0 - l.alto_dato(tam_dato) - l.s(10.0);
+        let lineas = m.hallazgos.len().min(4).min((libres / paso).floor().max(0.0) as usize);
+        let y_lista = c.bottom() - paso * lineas as f32;
+        let y_datos = y_lista - l.alto_dato(tam_dato) - l.s(2.0);
+        let tercio = medio / 3.0;
+        let ancho_dato = tercio - l.s(14.0);
+        l.dato_cabe(pos2(x0, y_datos), "FRECUENCIA", frecuencia.as_deref().unwrap_or("BARRIENDO"), tam_dato, VERDE, ancho_dato);
+        l.dato_cabe(pos2(x0 + tercio, y_datos), "RESTAN", reloj_restan.as_deref().unwrap_or("—"), tam_dato, color_reloj, ancho_dato);
+        l.dato_cabe(pos2(x0 + tercio * 2.0, y_datos), "HALLAZGOS", &format!("{}", m.hallazgos_total), tam_dato, if m.hallazgos_total > 0 { AMBAR } else { VERDE_MEDIO }, ancho_dato);
+        // Los últimos, el más nuevo arriba. Solo clase y frecuencia: el texto está en el informe.
+        for (i, h) in m.hallazgos.iter().rev().take(lineas).enumerate() {
+            let texto = format!("{}  {}  {}", reloj(h.ts), h.mhz.map_or("    —    MHz".to_string(), |f| format!("{f:>9.4} MHz")), h.clase_nombre().replace('-', " ").to_uppercase());
+            l.mono_cabe(pos2(x0, y_lista + paso * i as f32 + l.s(3.0)), Align2::LEFT_TOP, &texto, 16.0, 13.0, color_hallazgo(h), medio);
+        }
+        y_datos - l.s(8.0)
+    };
+
+    let y_aviso = c.top() + l.s(26.0);
     match &e.aviso_agente {
         Some((_, texto)) => {
-            l.mono(c.left_top() + vec2(0.0, l.s(8.0)), Align2::LEFT_CENTER, "EL AGENTE ESTÁ", 15.0, VERDE_MEDIO);
-            // Hasta cuatro renglones, partidos por palabras; lo que no quepa se corta con puntos.
-            let por_renglon = (((derecha - c.left() - l.s(40.0)) / l.s(18.6)) as usize).max(12);
-            // Los renglones que de verdad caben en el alto del panel.
-            let caben = (((c.height() - l.s(30.0)) / l.s(38.0)) as usize).clamp(1, 4);
-            let mut renglones: Vec<String> = Vec::new();
-            for palabra in texto.split_whitespace() {
-                match renglones.last_mut() {
-                    Some(r) if r.chars().count() + 1 + palabra.chars().count() <= por_renglon => {
-                        r.push(' ');
-                        r.push_str(palabra);
-                    }
-                    _ => renglones.push(palabra.chars().take(por_renglon).collect()),
-                }
-            }
+            // Renglones partidos por palabras; lo que no quepa se corta con puntos.
+            let tam = if ancho_u < 1000.0 { 24.0 } else { 28.0 };
+            let pitch = l.s(tam * 1.3);
+            let por_letra = (l.ancho("0000000000", tam, FontFamily::Monospace) / 10.0).max(1.0);
+            let por_renglon = ((medio / por_letra).floor() as usize).max(8);
+            let caben = (((tope_aviso - y_aviso) / pitch).floor() as usize).clamp(1, 6);
+            let renglones = partir(texto, por_renglon);
             let sobran = renglones.len() > caben;
             for (i, renglon) in renglones.into_iter().take(caben).enumerate() {
                 let s = if i + 1 == caben && sobran { format!("{}…", recorta(&renglon, por_renglon.saturating_sub(1)).trim_end_matches('…')) } else { renglon };
-                l.mono(c.left_top() + vec2(0.0, l.s(48.0 + 38.0 * i as f32)), Align2::LEFT_CENTER, s, 29.0, AMBAR);
+                l.mono_cabe(pos2(x0, y_aviso + pitch * i as f32), Align2::LEFT_TOP, &s, tam, tam * 0.8, AMBAR, medio);
             }
         }
         None => {
-            l.mono(c.left_top() + vec2(0.0, l.s(8.0)), Align2::LEFT_CENTER, "EL AGENTE", 15.0, VERDE_MEDIO);
-            l.tit_cabe(c.left_top() + vec2(0.0, l.s(62.0)), Align2::LEFT_CENTER, "EN ESPERA", 64.0, VERDE_TENUE, derecha - c.left() - l.s(40.0));
+            let tam = ((tope_aviso - y_aviso) / l.k * 0.7).clamp(30.0, 64.0);
+            l.tit_cabe(pos2(x0, y_aviso), Align2::LEFT_TOP, "EN ESPERA", tam, VERDE_TENUE, medio);
         }
     }
-    l.linea(pos2(derecha - l.s(24.0), c.top()), pos2(derecha - l.s(24.0), c.bottom()), 1.0, VERDE_TENUE);
+
+    l.linea(pos2(derecha - l.s(22.0), c.top()), pos2(derecha - l.s(22.0), c.bottom()), 1.0, VERDE_TENUE);
     let renglones = [
         ("EN EL MURO", if vista == "senal" { "SEÑAL FIJA".to_string() } else { vista.to_uppercase() }, VERDE),
         ("ROTACIÓN", if pausada { "DETENIDA".to_string() } else { "ANDANDO".to_string() }, if pausada { AMBAR } else { VERDE }),
@@ -684,7 +965,7 @@ fn tarea_agente(l: &L, r: Rect, e: &Estado, vista: &str, pausada: bool) {
     for (i, (rotulo, valor, color)) in renglones.iter().enumerate() {
         let y = c.top() + l.s(8.0 + 74.0 * i as f32);
         l.mono(pos2(derecha, y), Align2::LEFT_CENTER, rotulo, 15.0, VERDE_MEDIO);
-        l.tit(pos2(derecha, y + l.s(34.0)), Align2::LEFT_CENTER, valor, 40.0, *color);
+        l.tit_cabe(pos2(derecha, y + l.s(34.0)), Align2::LEFT_CENTER, valor, 40.0, *color, columna);
     }
     l.mono(pos2(derecha, c.bottom() - l.s(34.0)), Align2::LEFT_CENTER, "ALT+TAB  TECLADO AL MURO", 14.0, VERDE_MEDIO);
     l.mono(pos2(derecha, c.bottom() - l.s(12.0)), Align2::LEFT_CENTER, "/exit    CIERRA EL AGENTE", 14.0, VERDE_MEDIO);
@@ -1204,9 +1485,11 @@ impl Muro {
         } else {
             Vista::Rotacion
         };
+        let dial = vista == Vista::Fija && self.tablero.dial().activo;
         self.vista_nombre = match vista {
             Vista::Ajustes => "ajustes",
             Vista::Menu => "menu",
+            Vista::Fija if dial => "sintonizador",
             Vista::Fija => "senal",
             Vista::Rotacion => crate::control::PANTALLAS.get(self.rot.actual).copied().unwrap_or("sistema"),
         }
@@ -1235,10 +1518,11 @@ impl Muro {
         match (vista, self.rot.actual) {
             (Vista::Ajustes, _) => ajustes(&l, cuerpo, &self.panel, &candado(&self.prueba), self.hay_japones),
             (Vista::Menu, _) => menu(&l, cuerpo, e, &self.catalogo, &self.cursor),
+            (Vista::Fija, _) if dial => self.sintonizador(ctx, &l, cuerpo, e),
             (Vista::Fija, _) => self.senal_fija(ctx, &l, cuerpo, e),
             (_, 0) => self.espectro(ctx, &l, cuerpo, e, ahora, ts),
             (_, 1) => contactos(&l, cuerpo, e, ts, &self.catalogo),
-            (_, 2) => bandas(&l, cuerpo, e, ahora),
+            (_, 2) => bandas(&l, cuerpo, e, ahora, &self.tablero.seleccion_vigente()),
             (_, 3) => posicion(&l, cuerpo, e, ahora),
             (_, 4) => redes(&l, cuerpo, e, ts),
             (_, 5) => sistema(&l, cuerpo, e, ts),
@@ -1258,7 +1542,9 @@ impl Muro {
     ///   estrecha las teclas se quedan en lo indispensable;
     /// - vertical: el título toma todo el renglón y el segundo idioma y las teclas bajan a otro.
     fn cabecera(&self, l: &L, r: Rect, e: &Estado, vista: Vista, alerta: bool, fallo: bool, ts: i64) {
+        let dial = vista == Vista::Fija && self.tablero.dial().activo;
         let (numero, titulo, jp, en) = match vista {
+            Vista::Fija if dial => ("S".to_string(), "SINTONIZADOR", "手動同調", "MANUAL TUNING"),
             Vista::Ajustes => ("C".to_string(), "AJUSTES", "設定", "SETTINGS"),
             Vista::Menu => ("M".to_string(), "SEÑALES", "信号選択", "SIGNAL SELECT"),
             Vista::Fija if e.seguida => ("S".to_string(), "SEÑAL SEGUIDA", "自動追跡", "AUTO TRACKING"),
@@ -1310,6 +1596,12 @@ impl Muro {
         // Chica y estrecha (800x480): solo las teclas indispensables.
         let minimas = l.chica && l.estrecha();
         let sub = match vista {
+            Vista::Ajustes if self.panel.lista.is_some() && minimas => "↑↓ ←→ · ENTER · 1 · 0 · C".to_string(),
+            Vista::Ajustes if self.panel.lista.is_some() && l.angosta => "↑↓ ←→ · ENTER MARCA · 1 TODAS · 0 NINGUNA · C CERRAR".to_string(),
+            Vista::Ajustes if self.panel.lista.is_some() => "↑↓ RENGLÓN · ←→ COLUMNA · ENTER MARCA · 1 TODAS · 0 NINGUNA · RETROCESO VOLVER · C CERRAR".to_string(),
+            Vista::Fija if dial && minimas => "←→ DIAL · A AUDIO · B SALIR".to_string(),
+            Vista::Fija if dial && l.angosta => "←→ DIAL · ↑↓ PASO · A AUDIO · B SALIR".to_string(),
+            Vista::Fija if dial => "←→ DIAL · ↑↓ PASO · TECLEA MHz Y ENTER · A AUDIO · + − VOLUMEN · B VOLVER A BARRER".to_string(),
             Vista::Ajustes if minimas => "↑↓ ←→ · ENTER · C CERRAR".to_string(),
             Vista::Menu if minimas => "←→ ↑↓ · ENTER FIJAR · M".to_string(),
             Vista::Fija if minimas => "A AUDIO · B BARRER · M OTRA".to_string(),
@@ -1322,16 +1614,31 @@ impl Muro {
             Vista::Fija if e.seguida => "A AUDIO · + − VOLUMEN · B SALTAR · X EXCLUIR · M FIJAR OTRA · C AJUSTES".to_string(),
             Vista::Fija => "A AUDIO · + − VOLUMEN · B VOLVER A BARRER · M OTRA SEÑAL · C AJUSTES".to_string(),
             Vista::Rotacion if l.angosta => format!("{}/{} · {giro} · M SEÑALES · C AJUSTES · T AGENTE", self.rot.actual + 1, PANTALLAS.len()),
-            Vista::Rotacion => format!("PANTALLA {}/{} · {giro} · M SEÑALES · C AJUSTES · T AGENTE", self.rot.actual + 1, PANTALLAS.len()),
+            Vista::Rotacion => format!("PANTALLA {}/{} · {giro} · M SEÑALES · C AJUSTES · T AGENTE · E EXPLORAR", self.rot.actual + 1, PANTALLAS.len()),
         };
+        // Cuando no se barre todo se dice aquí, en ámbar («SOLO: AVIONES», «3 DE 10 BANDAS»): junto
+        // al segundo idioma si los dos caben; si no, en su lugar.
+        let marca = self.tablero.resumen_seleccion();
         if vertical {
             let y2 = r.top() + l.s(152.0);
-            let segundo = l.tit(pos2(r.left() + l.s(36.0), y2), Align2::LEFT_CENTER, l.l2(jp, en), 34.0, VERDE_MEDIO);
+            let segundo = match &marca {
+                Some(m) => l.tit(pos2(r.left() + l.s(36.0), y2), Align2::LEFT_CENTER, m, 34.0, AMBAR),
+                None => l.tit(pos2(r.left() + l.s(36.0), y2), Align2::LEFT_CENTER, l.l2(jp, en), 34.0, VERDE_MEDIO),
+            };
             l.mono_cabe(pos2(segundo.right() + l.s(20.0), y2 + l.s(2.0)), Align2::LEFT_CENTER, &sub, 17.0, 15.0, VERDE_MEDIO, x - segundo.right() - l.s(20.0));
         } else {
             let x_sub = t.right() + l.s(28.0 * f);
             let libre = (tope - x_sub).max(l.s(40.0));
-            l.tit_cabe(pos2(x_sub - l.s(2.0), cy - l.s(22.0 * f)), Align2::LEFT_CENTER, l.l2(jp, en), tam_l2, VERDE_MEDIO, libre);
+            let y_l2 = cy - l.s(22.0 * f);
+            let familia = || FontFamily::Name("titulo".into());
+            match &marca {
+                Some(m) if l.ancho(l.l2(jp, en), tam_l2, familia()) + l.ancho(m, tam_l2, familia()) + l.s(30.0) <= libre => {
+                    let segundo = l.tit(pos2(x_sub - l.s(2.0), y_l2), Align2::LEFT_CENTER, l.l2(jp, en), tam_l2, VERDE_MEDIO);
+                    l.tit(pos2(segundo.right() + l.s(26.0), y_l2), Align2::LEFT_CENTER, m, tam_l2, AMBAR);
+                }
+                Some(m) => drop(l.tit_cabe(pos2(x_sub - l.s(2.0), y_l2), Align2::LEFT_CENTER, m, tam_l2, AMBAR, libre)),
+                None => drop(l.tit_cabe(pos2(x_sub - l.s(2.0), y_l2), Align2::LEFT_CENTER, l.l2(jp, en), tam_l2, VERDE_MEDIO, libre)),
+            }
             l.mono_cabe(pos2(x_sub, cy + l.s(y_teclas)), Align2::LEFT_CENTER, &sub, tam_teclas, min_teclas, VERDE_MEDIO, libre);
         }
 
@@ -1498,6 +1805,250 @@ impl Muro {
     }
 }
 
+impl Muro {
+    /// El sintonizador manual: la señal fija con el dial a la vista. El espectro arriba y, abajo,
+    /// la cascada o (tecla L) la lista de memorias; si no hay alto para dos paneles, la lista
+    /// toma el lugar del espectro mientras esté abierta. A la derecha, la ficha del dial.
+    fn sintonizador(&mut self, ctx: &egui::Context, l: &L, r: Rect, e: &Estado) {
+        let dial = self.tablero.dial();
+        let oferta = self.tablero.oferta();
+        let g = graficas(l, r, 450.0, 400.0, 0.0);
+        let (espectro, cascada, lista) = match (self.memorias.visible, g.abajo) {
+            (true, Some(abajo)) => (Some(g.arriba), None, Some(abajo)),
+            (true, None) => (None, None, Some(g.arriba)),
+            (false, abajo) => (Some(g.arriba), abajo, None),
+        };
+        let dentro = espectro.map(|z| l.panel(z, "S-01", &format!("ACERCAMIENTO / {}", l.l2("拡大", "ZOOM")), VERDE_MEDIO));
+        let dentro_c = cascada.map(|z| l.panel(z, "S-02", &format!("CASCADA / {}", l.l2("時間変化", "WATERFALL")), VERDE_MEDIO));
+        let dentro_l = lista.map(|z| l.panel(z, "S-04", &format!("MEMORIAS / {}", l.l2("記憶", "MEMORIES")), VERDE_MEDIO));
+        let d = l.panel(g.info, "S-03", &format!("DIAL / {}", l.l2("同調", "TUNING")), AMBAR);
+
+        // Lo medido vale solo si el receptor ya está en la frecuencia del dial.
+        let fija = e.fija.as_ref().filter(|f| (f.senal.mhz - dial.mhz).abs() < 1e-6);
+        if let Some(dentro) = dentro {
+            match fija {
+                Some(f) if f.vista.traza.is_some() => {
+                    traza(l, dentro, &f.vista, e.umbral_db, true);
+                    if let Some(dentro_c) = dentro_c {
+                        self.cascada(ctx, l, dentro_c, &f.vista, usize::MAX, Some(crate::fija::PERIODO.as_secs_f32()));
+                    }
+                }
+                _ => l.vacio(dentro, "SINTONIZANDO", &format!("el receptor termina lo que estaba haciendo y se queda en {:.4} MHz", dial.mhz)),
+            }
+        }
+        if let Some(dentro_l) = dentro_l {
+            lista_memorias(l, dentro_l, &self.memorias);
+        }
+        // Nombre: el del catálogo si hay una señal conocida ahí; si no, el de la memoria.
+        let senal = dial.senal(&oferta);
+        let renglones = self.memorias.renglones();
+        let memoria = self.memorias.cursor.and_then(|i| renglones.get(i)).filter(|m| (m.mhz - dial.mhz).abs() < 0.002);
+        let nombre = self
+            .catalogo
+            .buscar(senal.hz())
+            .map(|s| s.nombre.clone())
+            .or_else(|| memoria.filter(|m| !m.nombre.is_empty()).map(|m| m.nombre.clone()))
+            .unwrap_or_else(|| "Frecuencia manual".to_string());
+        let plan = oferta.plan_de(dial.mhz).map(|p| p.nombre.to_uppercase());
+        // La ganancia es la del plan que cubre la frecuencia o, si ninguno, la del más cercano.
+        let ganancia = self.tablero.ganancia();
+        let ganancia = match oferta.plan_cercano(dial.mhz).and_then(|p| ganancia.de(&p.nombre).map(|g| (p, g.db))) {
+            Some((p, Some(db))) => format!("{db:.1} dB · {}", p.nombre.to_uppercase()),
+            Some((p, None)) => format!("DEL CHIP · {}", p.nombre.to_uppercase()),
+            None => "—".to_string(),
+        };
+        let propias = renglones.iter().filter(|m| m.propia).count();
+        let memorias = format!("{propias} · {}", renglones.len() - propias);
+        ficha_dial(l, d, e, fija, &FichaDial { dial: &dial, senal: &senal, nombre: &nombre, plan: plan.as_deref(), ganancia: &ganancia, memorias: &memorias, aviso_memorias: self.memorias.propias.ilegible.as_deref() });
+    }
+}
+
+/// Lo que la ficha del dial necesita además del estado.
+struct FichaDial<'a> {
+    dial: &'a crate::sintonizador::Dial,
+    senal: &'a Senal,
+    nombre: &'a str,
+    plan: Option<&'a str>,
+    ganancia: &'a str,
+    /// «propias · del barrido».
+    memorias: &'a str,
+    aviso_memorias: Option<&'a str>,
+}
+
+/// Ayuda de teclas del sintonizador, de lo más usado a lo menos: se dibujan las que quepan.
+const AYUDA_DIAL: [&str; 7] = [
+    "←→ DIAL · ↑↓ PASO · REPÁG/AVPÁG ×10",
+    "0-9 Y PUNTO, ENTER: IR A ESA FRECUENCIA",
+    "O MODO · J K SILENCIADOR · A AUDIO",
+    "U D: BUSCAR LA SIGUIENTE SEÑAL",
+    "N P MEMORIAS · L LISTA · G GUARDAR",
+    "X BORRAR · I ORDEN · V PLAN · R REFRESCAR",
+    "B VOLVER A BARRER",
+];
+
+/// La ficha del dial, en tres bloques: dónde está (nombre, frecuencia o lo que se teclea, paso,
+/// modo y sonido), cómo llega (nivel, silenciador, ganancia, memorias y el aviso) y la ayuda de
+/// teclas. Reglas, como en la ficha de la señal fija:
+/// - a la derecha (angosta y alta): un bloque bajo otro; si falta alto se encoge y se quedan
+///   fuera, en este orden, la ayuda, las memorias y el silenciador;
+/// - apaisada (pantalla vertical): los tres bloques lado a lado.
+fn ficha_dial(l: &L, d: Rect, e: &Estado, fija: Option<&crate::tablero::Fija>, x: &FichaDial) {
+    let dial = x.dial;
+    let apaisada = d.width() > l.s(700.0);
+    let fz = l.encoge(d, if apaisada { 330.0 } else { 760.0 });
+    let (ca, cb, cc) = if apaisada {
+        let w = (d.width() - l.s(60.0)) / 3.0;
+        let col = |i: usize| Rect::from_min_size(pos2(d.left() + (w + l.s(30.0)) * i as f32, d.top()), vec2(w, d.height()));
+        (col(0), col(1), col(2))
+    } else {
+        (d, d, d)
+    };
+
+    // Dónde está.
+    let x0 = ca.left();
+    let mut y = ca.top();
+    l.tit_cabe(pos2(x0, y), Align2::LEFT_TOP, &recorta(&x.nombre.to_uppercase(), 26), 40.0 * fz, AMBAR, ca.width());
+    y += l.s(44.0 * fz);
+    let (texto, color) = if dial.tecleo.is_empty() { (format!("{:.4}", dial.mhz), VERDE) } else { (format!("{}_", dial.tecleo), AMBAR) };
+    let mhz = l.tit_cabe(pos2(x0, y), Align2::LEFT_TOP, &texto, 104.0 * fz, color, ca.width() - l.s(56.0));
+    l.mono(pos2(mhz.right() + l.s(10.0), mhz.bottom() - l.s(22.0 * fz)), Align2::LEFT_BOTTOM, "MHz", 20.0, VERDE_MEDIO);
+    y = mhz.bottom() + l.s(2.0);
+    let paso = dial.paso_khz();
+    let paso = if paso >= 1000.0 { format!("{:.0} MHz", paso / 1e3) } else { format!("{paso} kHz") };
+    let modo = crate::audio::Modo::de(x.senal);
+    let escucha = match (dial.modo, modo) {
+        (crate::sintonizador::Escucha::Auto, Some(m)) => format!("AUTO: {}", m.rotulo()),
+        (crate::sintonizador::Escucha::Auto, None) => "AUTO: DIGITAL".to_string(),
+        (m, _) => m.rotulo().to_string(),
+    };
+    let linea = format!("PASO {paso} · {escucha} · {}", x.plan.map_or("FUERA DE PLAN".to_string(), |p| format!("PLAN {p}")));
+    l.mono_cabe(pos2(x0, y), Align2::LEFT_TOP, &linea, 17.0, 13.0, VERDE, ca.width());
+    y += l.s(30.0);
+    let a = &e.audio;
+    let (texto, c) = match (&a.aviso, a.activo, a.pedido, modo) {
+        (Some(m), ..) => (format!("SIN AUDIO · {}", recorta(m, 60)), AMBAR),
+        (_, true, _, Some(m)) => (format!("AUDIO ENCENDIDO · {} · VOLUMEN {}/10", m.rotulo(), a.volumen), AMBAR),
+        (_, false, true, _) => ("AUDIO · ABRIENDO…".to_string(), AMBAR),
+        (_, _, _, None) => ("SIN AUDIO · el plan es digital: O elige el modo".to_string(), VERDE_TENUE),
+        (_, _, _, Some(m)) => (format!("AUDIO APAGADO · A PARA OÍR ({})", m.rotulo()), VERDE_MEDIO),
+    };
+    let caja = Rect::from_min_max(pos2(x0, y), pos2(ca.right(), y + l.s(34.0)));
+    l.marco(caja, 8.0, if a.activo { Color32::from_rgb(20, 14, 0) } else { NEGRO }, c, 1.5);
+    if let Some(linea) = partir(&texto, 44).first() {
+        l.mono_cabe(pos2(caja.left() + l.s(12.0), caja.center().y), Align2::LEFT_CENTER, linea, 15.0, 13.0, c, caja.width() - l.s(24.0));
+    }
+    y += l.s(46.0);
+
+    // Cómo llega.
+    let (x0, mut y) = if apaisada { (cb.left(), cb.top()) } else { (x0, y) };
+    let (ancho, tope) = (cb.width(), cb.bottom());
+    let hay = fija.is_some_and(|f| f.lecturas > 0);
+    let presente = fija.is_some_and(|f| f.presente);
+    let sobre_piso = fija.map_or(f32::NAN, |f| f.sobre_piso_db);
+    let color = if presente { AMBAR } else { VERDE_MEDIO };
+    if l.cabe_dato(y, 64.0 * fz, tope) {
+        let nivel = if hay { format!("{sobre_piso:+.1} dB") } else { "—".into() };
+        if hay {
+            let estado = if dial.calla(sobre_piso) { "CALLADA" } else if presente { "PRESENTE" } else { "SIN SEÑAL" };
+            l.mono(pos2(cb.right(), y), Align2::RIGHT_TOP, estado, 17.0, color);
+        }
+        y = l.dato_cabe(pos2(x0, y), "NIVEL SOBRE EL PISO", &nivel, 64.0 * fz, color, ancho - l.s(110.0));
+    }
+    if l.cabe_dato(y, 38.0 * fz, tope) {
+        let silenciador = if dial.silenciador_db > 0.0 { format!("+{:.0} dB", dial.silenciador_db) } else { "ABIERTO".into() };
+        l.dato_cabe(pos2(x0, y), "SILENCIADOR", &silenciador, 38.0 * fz, VERDE, ancho * 0.4 - l.s(10.0));
+        y = l.dato_cabe(pos2(x0 + ancho * 0.4, y), "GANANCIA", x.ganancia, 38.0 * fz, VERDE, ancho * 0.6);
+    }
+    if l.cabe_dato(y, 38.0 * fz, tope) {
+        y = l.dato_cabe(pos2(x0, y), "MEMORIAS PROPIAS · DEL BARRIDO", x.memorias, 38.0 * fz, VERDE, ancho);
+    }
+    // El aviso del dial (tope, frecuencia mal tecleada, búsqueda, memoria guardada) o el de un
+    // archivo de memorias que no se pudo leer.
+    let aviso = dial.aviso.as_deref().or(x.aviso_memorias).or(dial.buscando.then_some("BUSCANDO…"));
+    if let Some(aviso) = aviso {
+        let letras = ((ancho / (l.s(15.0) * 0.61)) as usize).clamp(12, 60);
+        for linea in partir(aviso, letras).iter().take(3) {
+            if y + l.s(21.0) > tope {
+                break;
+            }
+            l.mono_cabe(pos2(x0, y), Align2::LEFT_TOP, linea, 15.0, 13.0, AMBAR, ancho);
+            y += l.s(21.0);
+        }
+        y += l.s(6.0);
+    }
+
+    // La ayuda de teclas: las que quepan.
+    let (x0, mut y, ancho, tope) = if apaisada { (cc.left(), cc.top(), cc.width(), cc.bottom()) } else { (x0, y + l.s(4.0), ancho, tope) };
+    for linea in AYUDA_DIAL {
+        if y + l.s(21.0) > tope {
+            break;
+        }
+        l.mono_cabe(pos2(x0, y), Align2::LEFT_TOP, linea, 14.0, 13.0, VERDE_MEDIO, ancho);
+        y += l.s(21.0);
+    }
+}
+
+/// La lista de memorias del sintonizador: las propias primero (con su cuadro lleno, en ámbar) y
+/// luego las que salieron del barrido, con su plan y las veces que se han visto.
+fn lista_memorias(l: &L, d: Rect, m: &crate::sintonizador::Lista) {
+    let renglones = m.renglones();
+    let propias = renglones.iter().filter(|r| r.propia).count();
+    // En pantalla angosta todo va abreviado para dejarle lugar al nombre.
+    let plan = m.plan.as_deref().map_or("TODOS".to_string(), str::to_uppercase);
+    let cabecera = if l.angosta {
+        format!("{propias} PROPIAS · {} DEL BARRIDO · {} · {plan}", renglones.len() - propias, m.orden.rotulo())
+    } else {
+        format!("{propias} PROPIAS · {} DEL BARRIDO · ORDEN (I) {} · PLAN (V) {plan}", renglones.len() - propias, m.orden.rotulo())
+    };
+    l.mono_cabe(pos2(d.left(), d.top()), Align2::LEFT_TOP, &cabecera, 14.0, 13.0, VERDE_MEDIO, d.width());
+    let mut y0 = d.top() + l.s(24.0);
+    if let Some(aviso) = m.propias.ilegible.as_ref().or(m.aviso.as_ref()) {
+        l.mono_cabe(pos2(d.left(), y0), Align2::LEFT_TOP, aviso, 14.0, 13.0, AMBAR, d.width());
+        y0 += l.s(22.0);
+    }
+    l.linea(pos2(d.left(), y0 - l.s(3.0)), pos2(d.right(), y0 - l.s(3.0)), 1.0, VERDE_TENUE);
+    let pie = l.s(20.0);
+    let zona = Rect::from_min_max(pos2(d.left(), y0), pos2(d.right(), d.bottom() - pie));
+    if renglones.is_empty() {
+        if zona.height() > l.s(60.0) {
+            l.vacio(zona, "SIN MEMORIAS", "G guarda la frecuencia del dial · las del barrido aparecen cuando la base tenga contactos");
+        }
+        return;
+    }
+    let (alto, tam) = l.renglon();
+    let letra = l.s(tam) * 0.61;
+    let x_mhz = d.left() + l.s(22.0);
+    let x_nombre = x_mhz + l.s(tam * 1.35) * 0.47 * 9.4;
+    let ancho_derecha = if l.angosta { (d.width() * 0.3).min(letra * 0.9 * 17.0) } else { (d.width() * 0.4).min(letra * 0.9 * 30.0) };
+    let letras_nombre = (((d.right() - ancho_derecha - x_nombre) / letra) as usize).saturating_sub(1).clamp(4, 40);
+    let caben = ((zona.height() / alto).floor() as usize).max(1);
+    let cursor = m.cursor.filter(|i| *i < renglones.len());
+    let primera = cursor.unwrap_or(0).saturating_sub(caben / 2).min(renglones.len().saturating_sub(caben));
+    for (i, r) in renglones.iter().enumerate().skip(primera).take(caben) {
+        let y = y0 + alto * (i - primera) as f32 + alto / 2.0;
+        let actual = cursor == Some(i);
+        if actual {
+            l.p.rect_filled(Rect::from_min_max(pos2(d.left() - l.s(8.0), y - alto / 2.0 + 1.0), pos2(d.right(), y + alto / 2.0 - 1.0)), 0.0, AMBAR);
+        }
+        let c = if actual { NEGRO } else if r.propia { AMBAR } else { VERDE };
+        if r.propia {
+            l.p.rect_filled(Rect::from_center_size(pos2(d.left() + l.s(7.0), y), vec2(l.s(10.0), l.s(10.0))), 0.0, c);
+        }
+        l.tit(pos2(x_mhz, y), Align2::LEFT_CENTER, format!("{:.4}", r.mhz), tam * 1.35, c);
+        let nombre = if r.nombre.is_empty() { "sin nombre" } else { r.nombre.as_str() };
+        l.mono(pos2(x_nombre, y), Align2::LEFT_CENTER, recorta(nombre, letras_nombre), tam, c);
+        let derecha = match (r.propia, l.angosta) {
+            (true, false) => format!("{} · PROPIA", r.modo.rotulo()),
+            (true, true) => r.modo.rotulo().to_string(),
+            (false, false) => format!("{} · {} · ×{}", r.modo.rotulo(), r.plan.to_uppercase(), r.veces),
+            (false, true) => format!("{} ×{}", r.plan.to_uppercase(), r.veces),
+        };
+        l.mono_cabe(pos2(d.right(), y), Align2::RIGHT_CENTER, &derecha, tam * 0.9, 13.0, c, ancho_derecha - letra);
+    }
+    let cual = cursor.map_or("—".to_string(), |i| (i + 1).to_string());
+    l.mono_cabe(pos2(d.right(), d.bottom() - pie + l.s(4.0)), Align2::RIGHT_TOP, &format!("{cual} de {} · N P recorre · cuadro lleno = propia", renglones.len()), 14.0, 13.0, VERDE_MEDIO, d.width());
+}
+
 /// La ficha de la señal fija, en tres bloques: quién es (nombre, frecuencia, sonido), cómo llega
 /// (nivel, desvío, presencia) y la historia del nivel.
 /// - a la derecha (angosta y alta): un bloque bajo otro; si falta alto se encoge todo y, en este
@@ -1615,6 +2166,10 @@ fn ajustes(l: &L, r: Rect, panel: &Panel, prueba: &Prueba, hay_japones: bool) {
         let lista = Rect::from_min_max(r.min, pos2(r.right() - ancho_d - hueco, r.bottom()));
         (lista, Rect::from_min_max(pos2(lista.right() + hueco, r.top()), r.max))
     };
+    if panel.lista.is_some() {
+        bandas_a_barrer(l, lista, detalle, panel);
+        return;
+    }
     let d = l.panel(lista, "C-01", &format!("AJUSTES / {}", l.l2("設定", "SETTINGS")), VERDE_MEDIO);
     let alto = (d.height() / FILAS.len() as f32).min(l.s(88.0));
     let actual = panel.actual();
@@ -1706,6 +2261,83 @@ fn ajustes(l: &L, r: Rect, panel: &Panel, prueba: &Prueba, hay_japones: bool) {
             }
         }
         _ => {}
+    }
+}
+
+/// Un renglón con casilla: la casilla, el nombre y, a la derecha, un texto que se recorta si no cabe.
+fn renglon_casilla(l: &L, caja: Rect, cursor: bool, marcada: bool, apagada: bool, nombre: &str, derecha: &str) {
+    if cursor {
+        l.marco(caja, 8.0, AMBAR, AMBAR, 1.0);
+    }
+    let (c, c2) = if cursor { (NEGRO, NEGRO) } else if apagada { (VERDE_MEDIO, VERDE_TENUE) } else { (VERDE, VERDE_MEDIO) };
+    let lado = (caja.height() * 0.5).min(l.s(26.0));
+    let casilla = Rect::from_center_size(pos2(caja.left() + l.s(14.0) + lado / 2.0, caja.center().y), vec2(lado, lado));
+    l.p.rect_stroke(casilla, 0.0, Stroke::new(l.s(2.0).max(1.0), c), egui::StrokeKind::Inside);
+    if marcada {
+        l.p.rect_filled(casilla.shrink(lado * 0.24), 0.0, c);
+    }
+    let tam = (caja.height() / l.k * 0.5).min(34.0);
+    let x = casilla.right() + l.s(12.0);
+    let util = caja.right() - l.s(14.0) - x;
+    let t = l.tit_cabe(pos2(x, caja.center().y), Align2::LEFT_CENTER, nombre, tam, c, util * 0.5);
+    let libre = caja.right() - l.s(14.0) - t.right() - l.s(16.0);
+    if !derecha.is_empty() && libre > l.s(90.0) {
+        l.mono_cabe(pos2(caja.right() - l.s(14.0), caja.center().y), Align2::RIGHT_CENTER, derecha, 15.0, 13.0, c2, libre);
+    }
+}
+
+/// La lista de «BANDAS A BARRER»: los planes con su casilla a la izquierda; a la derecha los
+/// modos rápidos y los turnos de decodificador, y abajo la ayuda o el aviso de un cambio que no
+/// se aceptó. Usa el mismo reparto que AJUSTES (en vertical, planes arriba y lo demás abajo).
+fn bandas_a_barrer(l: &L, lista: Rect, detalle: Rect, panel: &Panel) {
+    use crate::ajustes::Item;
+    let cursor = panel.item();
+    let sel = &panel.vigentes.seleccion;
+    let o = &panel.oferta;
+    let d = l.panel(lista, "C-03", &format!("BANDAS A BARRER / {}", l.l2("周波数帯", "BANDS")), VERDE_MEDIO);
+    if o.planes.is_empty() {
+        l.vacio(d, "SIN PLANES", "bandas.toml no trae planes que elegir");
+    }
+    let alto = (d.height() / o.planes.len().max(1) as f32).min(l.s(64.0));
+    for (i, p) in o.planes.iter().enumerate() {
+        let caja = Rect::from_min_size(pos2(d.left(), d.top() + alto * i as f32), vec2(d.width(), alto - l.s(5.0)));
+        let marcada = sel.plan(&p.nombre);
+        renglon_casilla(l, caja, cursor == Some(Item::Plan(i)), marcada, !marcada, &p.nombre.to_uppercase(), &format!("{:.3}–{:.3}", p.inicio_mhz, p.fin_mhz));
+    }
+
+    let f = l.panel(detalle, "C-04", &format!("MODOS Y TURNOS / {}", l.l2("選択", "MODES")), AMBAR);
+    // Abajo: el aviso de lo que no se aceptó, o cómo queda. Se mide primero para no encimarse.
+    let (texto, c) = match &panel.aviso_lista {
+        Some(m) => (m.clone(), ROJO),
+        None => (format!("{} · aplica en la siguiente vuelta", o.resumen(sel).unwrap_or_else(|| "SE BARRE TODO".into())), VERDE_MEDIO),
+    };
+    let letras = ((f.width() / (l.s(15.0) * 0.61)) as usize).clamp(12, 60);
+    let lineas: Vec<String> = partir(&texto, letras).into_iter().take(3).collect();
+    let abajo = l.s(21.0) * lineas.len() as f32 + l.s(6.0);
+    let rotulo = l.s(24.0);
+    let renglones = 3 + o.turnos.len();
+    let alto = ((f.height() - abajo - rotulo * 2.0) / renglones as f32).min(l.s(64.0));
+    let mut y = f.top();
+    l.mono_cabe(pos2(f.left(), y), Align2::LEFT_TOP, "MODOS RÁPIDOS", 15.0, 13.0, VERDE_MEDIO, f.width());
+    y += rotulo;
+    for modo in [crate::ajustes::Rapido::Todo, crate::ajustes::Rapido::Aviones, crate::ajustes::Rapido::Alertas] {
+        let item = Item::Modo(modo);
+        let caja = Rect::from_min_size(pos2(f.left(), y), vec2(f.width(), alto - l.s(5.0)));
+        renglon_casilla(l, caja, cursor == Some(item), panel.marcado(item), false, modo.titulo(), "");
+        y += alto;
+    }
+    l.mono_cabe(pos2(f.left(), y + l.s(2.0)), Align2::LEFT_TOP, "TURNOS DE DECODIFICADOR", 15.0, 13.0, VERDE_MEDIO, f.width());
+    y += rotulo;
+    for (i, t) in o.turnos.iter().enumerate() {
+        let caja = Rect::from_min_size(pos2(f.left(), y), vec2(f.width(), alto - l.s(5.0)));
+        let marcada = sel.turno(&t.nombre, t.de_fabrica);
+        renglon_casilla(l, caja, cursor == Some(Item::Turno(i)), marcada, !marcada, &t.nombre.to_uppercase(), &t.titulo);
+        y += alto;
+    }
+    let mut yb = f.bottom() - l.s(21.0) * lineas.len() as f32;
+    for linea in &lineas {
+        l.mono(pos2(f.left(), yb), Align2::LEFT_TOP, linea, 15.0, c);
+        yb += l.s(21.0);
     }
 }
 
@@ -2097,7 +2729,7 @@ const CELDA_ALTO_MINIMO: f32 = 188.0;
 ///   `CELDA_MINIMA` de ancho; ancha: los planes en dos renglones;
 /// - si las celdas quedarían más bajas que `CELDA_ALTO_MINIMO` (chica), se cambia a una lista: un
 ///   renglón por plan con nombre, rango, estado y la traza al final si sobra ancho.
-fn bandas(l: &L, r: Rect, e: &Estado, ahora: Instant) {
+fn bandas(l: &L, r: Rect, e: &Estado, ahora: Instant, sel: &crate::seleccion::Seleccion) {
     let n = e.planes.len();
     if n == 0 {
         l.vacio(r, "SIN PLANES", "el motor todavía no arranca");
@@ -2115,21 +2747,24 @@ fn bandas(l: &L, r: Rect, e: &Estado, ahora: Instant) {
     let filas = n.div_ceil(columnas);
     let (w, h) = ((r.width() - hueco * (columnas - 1) as f32) / columnas as f32, (r.height() - hueco * (filas - 1) as f32) / filas as f32);
     if h < l.s(CELDA_ALTO_MINIMO) {
-        lista_bandas(l, r, e, ahora);
+        lista_bandas(l, r, e, ahora, sel);
         return;
     }
     for (i, v) in e.planes.iter().enumerate() {
         let celda = Rect::from_min_size(pos2(r.left() + (w + hueco) * (i % columnas) as f32, r.top() + (h + hueco) * (i / columnas) as f32), vec2(w, h));
-        let en_curso = e.plan_actual == Some(i) && matches!(e.fase, Fase::Barriendo);
-        let color = if en_curso { AMBAR } else { VERDE_MEDIO };
+        // Un plan que no está marcado en «BANDAS A BARRER» va atenuado, con lo último que se le vio.
+        let apagado = !sel.plan(&v.nombre);
+        let en_curso = e.plan_actual == Some(i) && matches!(e.fase, Fase::Barriendo) && !apagado;
+        let color = if en_curso { AMBAR } else if apagado { VERDE_TENUE } else { VERDE_MEDIO };
         let d = l.panel(celda, &format!("C-{:02}", i + 1), &recorta(&v.titulo, ((w / l.s(11.0)) as usize).saturating_sub(8).max(4)), color);
         // En una celda angosta el rango va sin unidad y más chico, para dejarle lugar al nombre.
         let angosta = d.width() < l.s(330.0);
         let (rango, tam_rango) = if angosta { (format!("{:.3}–{:.3}", v.inicio_mhz, v.fin_mhz), 14.0) } else { (format!("{:.3}–{:.3} MHz", v.inicio_mhz, v.fin_mhz), 16.0) };
         let ancho_rango = l.ancho(&rango, tam_rango, FontFamily::Monospace);
-        let nombre = l.tit_cabe(d.left_top(), Align2::LEFT_TOP, &v.nombre.to_uppercase(), 58.0, if v.contactos > 0 { AMBAR } else { VERDE }, (d.width() * 0.5).min(d.width() - ancho_rango - l.s(14.0)));
-        l.mono(pos2(d.right(), d.top() + l.s(4.0)), Align2::RIGHT_TOP, rango, tam_rango, VERDE);
+        let nombre = l.tit_cabe(d.left_top(), Align2::LEFT_TOP, &v.nombre.to_uppercase(), 58.0, if apagado { VERDE_TENUE } else if v.contactos > 0 { AMBAR } else { VERDE }, (d.width() * 0.5).min(d.width() - ancho_rango - l.s(14.0)));
+        l.mono(pos2(d.right(), d.top() + l.s(4.0)), Align2::RIGHT_TOP, rango, tam_rango, if apagado { VERDE_MEDIO } else { VERDE });
         let estado = match v.ultimo {
+            _ if apagado => "apagada en AJUSTES".into(),
             // En una celda angosta el estado va abreviado para no tener que recortarlo.
             Some(t) if angosta => format!("piso {:.1} dB · {} cont. · {}", v.piso_db, v.contactos, hace(ahora.duration_since(t).as_secs() as i64)),
             Some(t) => format!("piso {:.1} dB · {} contactos · hace {}", v.piso_db, v.contactos, hace(ahora.duration_since(t).as_secs() as i64)),
@@ -2153,7 +2788,7 @@ fn bandas(l: &L, r: Rect, e: &Estado, ahora: Instant) {
 }
 
 /// BANDAS en lista, para cuando no hay alto para celdas.
-fn lista_bandas(l: &L, r: Rect, e: &Estado, ahora: Instant) {
+fn lista_bandas(l: &L, r: Rect, e: &Estado, ahora: Instant, sel: &crate::seleccion::Seleccion) {
     let d = l.panel(r, "C-01", &format!("PLANES / {}", l.l2("周波数帯", "BANDS")), VERDE_MEDIO);
     let alto = (d.height() / e.planes.len() as f32).clamp(l.s(30.0), l.s(64.0));
     let tam = (alto / l.k * 0.72).min(40.0);
@@ -2166,14 +2801,16 @@ fn lista_bandas(l: &L, r: Rect, e: &Estado, ahora: Instant) {
         if y + alto / 2.0 > d.bottom() + 1.0 {
             break;
         }
-        let en_curso = e.plan_actual == Some(i) && matches!(e.fase, Fase::Barriendo);
+        let apagado = !sel.plan(&v.nombre);
+        let en_curso = e.plan_actual == Some(i) && matches!(e.fase, Fase::Barriendo) && !apagado;
         if en_curso {
             l.p.rect_filled(Rect::from_min_max(pos2(d.left() - l.s(8.0), y - alto / 2.0 + 1.0), pos2(d.left() - l.s(2.0), y + alto / 2.0 - 1.0)), 0.0, AMBAR);
         }
-        let color = if en_curso || v.contactos > 0 { AMBAR } else { VERDE };
+        let color = if apagado { VERDE_TENUE } else if en_curso || v.contactos > 0 { AMBAR } else { VERDE };
         l.tit_cabe(pos2(d.left(), y), Align2::LEFT_CENTER, &v.nombre.to_uppercase(), tam, color, l.s(196.0));
-        l.mono(pos2(x_rango, y), Align2::LEFT_CENTER, format!("{:.3}–{:.3}", v.inicio_mhz, v.fin_mhz), 16.0, VERDE);
+        l.mono(pos2(x_rango, y), Align2::LEFT_CENTER, format!("{:.3}–{:.3}", v.inicio_mhz, v.fin_mhz), 16.0, if apagado { VERDE_MEDIO } else { VERDE });
         let estado = match v.ultimo {
+            _ if apagado => "apagada en AJUSTES".into(),
             Some(t) => format!("piso {:.1} dB · {} cont. · {}", v.piso_db, v.contactos, hace(ahora.duration_since(t).as_secs() as i64)),
             None => "sin barrer todavía".into(),
         };
@@ -2188,10 +2825,17 @@ fn lista_bandas(l: &L, r: Rect, e: &Estado, ahora: Instant) {
     }
 }
 
-/// POSICIÓN: el GPS y el recorrido. Reglas:
+/// POSICIÓN: el GPS y el recorrido. Sin fix se dibuja `gps::sin_fix` (receptor, satélites y
+/// recorrido). Reglas con fix:
 /// - apaisada: GPS a la izquierda (56 %) y recorrido a la derecha; vertical: uno sobre otro;
 /// - las cifras grandes se achican según el alto del panel para que quepan los tres renglones.
 fn posicion(l: &L, r: Rect, e: &Estado, ahora: Instant) {
+    let fix = e.posicion.as_ref().and_then(|p| p.vigente_en(ahora));
+    // Sin fix la pantalla es otra: lo que el receptor dice de sí mismo (`gps::sin_fix`).
+    if let (None, Some(p)) = (&fix, &e.posicion) {
+        gps::sin_fix(l, r, e, p, ahora);
+        return;
+    }
     let (izq, der) = if l.forma == Forma::Vertical {
         let corte = r.top() + r.height() * 0.48;
         (Rect::from_min_max(r.min, pos2(r.right(), corte)), Rect::from_min_max(pos2(r.left(), corte + l.s(20.0)), r.max))
@@ -2202,12 +2846,10 @@ fn posicion(l: &L, r: Rect, e: &Estado, ahora: Instant) {
     let d = l.panel(izq, "D-01", &format!("GPS / {}", l.l2("現在位置", "CURRENT FIX")), VERDE_MEDIO);
     let dd = l.panel(der, "D-02", &format!("RECORRIDO / {}", l.l2("航跡", "TRACK")), VERDE_MEDIO);
 
-    let fix = e.posicion.as_ref().and_then(|p| p.vigente_en(ahora));
-    let texto = e.posicion.as_ref().map(|p| p.texto_en(ahora));
     let alto_u = d.height() / l.k;
     let mut y = d.top() + l.s(10.0);
-    match (&fix, &texto) {
-        (Some(f), _) => {
+    match &fix {
+        Some(f) => {
             // Dos renglones grandes y uno de 0.43 de ese tamaño: (alto − rótulos) / 2.92.
             let tam = ((alto_u - 82.0) / 2.92).clamp(40.0, 150.0);
             y = l.dato_cabe(pos2(d.left(), y), "LATITUD", &format!("{:+.5}°", f.lat), tam, VERDE, d.width());
@@ -2220,21 +2862,16 @@ fn posicion(l: &L, r: Rect, e: &Estado, ahora: Instant) {
             l.dato_cabe(pos2(d.left() + d.width() * 0.33, y), "ALTITUD", &alt, tam, VERDE, tercio);
             l.dato_cabe(pos2(d.left() + d.width() * 0.66, y), "HDOP", &hdop, tam, VERDE, tercio);
         }
-        (None, Some(t)) => {
-            let tam = (alto_u * 0.3).min(170.0);
-            let f = tam / 170.0;
-            y = l.tit_cabe(pos2(d.left(), y), Align2::LEFT_TOP, "SIN POSICIÓN", tam, AMBAR, d.width()).bottom() + l.s(10.0 * f);
-            l.tit(pos2(d.left(), y), Align2::LEFT_TOP, l.l2("位置不明", "NO FIX"), 60.0 * f, VERDE_MEDIO);
-            y += l.s(90.0 * f);
-            y = l.parrafo(pos2(d.left(), y), &format!("gps: {t}"), 22.0, VERDE, d.width()) + l.s(12.0);
-            l.parrafo(pos2(d.left(), y), "Lo que se registre ahora queda sin coordenadas: nunca se usa una posición vieja.", 17.0, VERDE_MEDIO, d.width());
-        }
-        (None, None) => {
+        None => {
             let t = l.tit_cabe(pos2(d.left(), y), Align2::LEFT_TOP, "GPS APAGADO", (alto_u * 0.3).min(170.0), VERDE_TENUE, d.width());
             l.parrafo(pos2(d.left(), t.bottom() + l.s(14.0)), "la sonda de GPS no está corriendo (fuente sin radio o --sin-sondas)", 20.0, VERDE_MEDIO, d.width());
         }
     }
+    recorrido(l, dd, e);
+}
 
+/// El recorrido guardado en la base, dentro de `dd`: la línea, dónde quedó el deck y la escala.
+fn recorrido(l: &L, dd: Rect, e: &Estado) {
     l.mono_cabe(pos2(dd.left(), dd.bottom()), Align2::LEFT_BOTTOM, &format!("{} posiciones guardadas en la base", e.posiciones), 17.0, 13.0, VERDE_MEDIO, dd.width());
     let zona = Rect::from_min_max(dd.min, pos2(dd.right(), dd.bottom() - l.s(34.0)));
     if e.recorrido.len() < 2 {
@@ -2547,10 +3184,14 @@ fn escucha_alerta(l: &L, d: Rect, a: &EstadoAlerta, ts: i64) {
     } else if a.continuo {
         l.parrafo_hasta(pos2(d.left(), y), "escucha continua (dogma --alerta): no se barre", 15.0, VERDE_MEDIO, ancho, d.bottom(), 3)
     } else {
+        let cada = match a.cada_min {
+            Some(min) => format!("cada {min:.0} min"),
+            None => format!("cada {} vueltas", a.cada),
+        };
         let aviso = if l.angosta {
-            format!("Se oye {:.0} s cada {} vueltas: una alerta real casi seguro se pierde. Vigilar: dogma --alerta", a.segundos, a.cada)
+            format!("Se oye {:.0} s {cada}: una alerta real casi seguro se pierde. Vigilar: dogma --alerta", a.segundos)
         } else {
-            format!("UN SOLO RECEPTOR: se oye {:.0} s cada {} vueltas y una alerta real casi seguro se pierde. Para vigilar: dogma --alerta", a.segundos, a.cada)
+            format!("UN SOLO RECEPTOR: se oye {:.0} s {cada} y una alerta real casi seguro se pierde. Para vigilar: dogma --alerta", a.segundos)
         };
         l.parrafo_hasta(pos2(d.left(), y), &aviso, 15.0, AMBAR, ancho, d.bottom(), 5)
     } + l.s(6.0);
@@ -3093,7 +3734,78 @@ pub fn estado_ejemplo(con_fija: bool) -> Estado {
         radio: Default::default(),
         alerta: alerta_ejemplo(ts),
         aviones: Default::default(),
+        escucha: Default::default(),
+        seguir_temporal: None,
+        // Una exploración a medias con tres hallazgos de hace rato (sin su texto: el muro no lo conoce).
+        mascota: crate::mascota::EstadoMascota {
+            fijada: None,
+            fin_exploracion: Some(ts + 754),
+            hallazgos: [(ts - 640, 0, Some(466.85)), (ts - 410, 2, Some(480.0)), (ts - 190, 1, None)].into_iter().map(|(ts, clase, mhz)| crate::mascota::HallazgoVisto { ts, clase, mhz }).collect(),
+            hallazgos_total: 3,
+        },
     }
+}
+
+/// Qué dice el GPS del estado de ejemplo.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GpsEjemplo {
+    /// Con posición (la del ejemplo de siempre).
+    ConFix,
+    /// Sin fix, oyendo satélites de tres constelaciones.
+    SinFix,
+    /// Sin fix y sin oír ninguno: lo que manda un PA1616D bajo techo.
+    SinSatelites,
+    /// Recién encendido, sin pila: cree que es 1980 y todavía no dice qué módulo es.
+    Frio,
+}
+
+/// Una posición alimentada con tramas de ejemplo (el cielo es inventado).
+pub fn posicion_ejemplo(variante: GpsEjemplo) -> crate::sondas::Posicion {
+    let p = crate::sondas::Posicion::default();
+    alimentar_gps_ejemplo(&p, variante);
+    p
+}
+
+/// Le da a `p` una ronda fresca de tramas: lo que diga el GPS caduca como en un receptor de verdad.
+fn alimentar_gps_ejemplo(p: &crate::sondas::Posicion, variante: GpsEjemplo) {
+    let ahora = Instant::now();
+    let sin_satelites = ["GPGSA,A,1,,,,,,,,,,,,,,,", "GLGSA,A,1,,,,,,,,,,,,,,,", "GPGSV,1,1,00", "GLGSV,1,1,00", "GNVTG,0.00,T,,M,0.00,N,0.00,K,N"];
+    let (tramas, puerto): (Vec<&str>, &str) = match variante {
+        GpsEjemplo::ConFix => {
+            p.fijar(crate::sondas::Fix { lat: FIX_EJEMPLO.0, lon: FIX_EJEMPLO.1, alt_m: Some(2240.0), satelites: 9, hdop: Some(1.2) }, ahora);
+            return;
+        }
+        GpsEjemplo::SinFix => (
+            vec![
+                "GNGGA,072806.000,,,,,0,0,,,M,,M,,",
+                "GPGSA,A,1,,,,,,,,,,,,,,,",
+                "GLGSA,A,1,,,,,,,,,,,,,,,",
+                "GPGSV,3,1,11,02,65,123,31,05,40,045,27,12,22,300,19,13,08,210,",
+                "GPGSV,3,2,11,17,51,010,35,19,33,180,22,24,05,095,,25,14,255,15",
+                "GPGSV,3,3,11,29,72,330,38,31,27,150,,32,44,075,24",
+                "GLGSV,2,1,07,66,48,270,29,75,15,330,,82,71,060,33,67,20,200,18",
+                "GLGSV,2,2,07,68,09,120,,76,37,020,21,83,55,165,26",
+                "GAGSV,1,1,03,04,35,290,23,11,60,100,30,19,12,040,",
+                "GNRMC,072806.000,V,,,,,0.00,0.00,301126,,,N",
+                "GNVTG,0.00,T,,M,0.00,N,0.00,K,N",
+                "PMTK705,AXN_5.1.6_3333_18041700,0005,1616D,1.0",
+            ],
+            "/dev/serial/by-id/usb-GPS_de_ejemplo_con_un_nombre_de_puerto_muy_largo-if00",
+        ),
+        GpsEjemplo::SinSatelites => (
+            [&["GNGGA,072805.759,,,,,0,0,,,M,,M,,"][..], &sin_satelites[..], &["GNRMC,072805.759,V,,,,,0.00,0.00,301126,,,N", "PMTK705,AXN_5.1.6_3333_18041700,0005,1616D,1.0"][..]].concat(),
+            "/dev/serial0",
+        ),
+        GpsEjemplo::Frio => ([&["GNGGA,000012.800,,,,,0,0,,,M,,M,,"][..], &sin_satelites[..], &["GNRMC,000012.800,V,,,,,0.00,0.00,060180,,,N"][..]].concat(), "/dev/serial0"),
+    };
+    // Dos rondas separadas dos segundos, para que también haya una tasa de tramas que mostrar.
+    for cuando in [ahora.checked_sub(Duration::from_millis(2100)).unwrap_or(ahora), ahora] {
+        for cuerpo in &tramas {
+            p.trama(&crate::sondas::trama_nmea(cuerpo), cuando);
+        }
+    }
+    p.sin_fix(0, ahora);
+    p.anotar_puerto(Some(puerto.to_string()));
 }
 
 /// La alerta temprana del estado de ejemplo: una práctica (DMO) y su boletín, inventados. El
@@ -3118,6 +3830,7 @@ pub fn alerta_ejemplo(ts: i64) -> EstadoAlerta {
         canal_abierto: None,
         segundos: 20.0,
         cada: 6,
+        cada_min: None,
         ultima_escucha: Some(ts - 40),
         ultima_portadora: Some(ts - 40),
         ultimo_same: crate::same::desglosar(crudo).map(|same| crate::tablero::SameVisto { ts: ts - 1500, mhz: 162.55, same }),
@@ -3140,6 +3853,7 @@ pub fn alerta_ejemplo(ts: i64) -> EstadoAlerta {
             ),
             nota: None,
             con_audio: true,
+            completo: Some("si".into()),
         }),
         boletines: 3,
         boletines_en_base: Some(42),
@@ -3149,10 +3863,39 @@ pub fn alerta_ejemplo(ts: i64) -> EstadoAlerta {
     }
 }
 
-/// La posición del ejemplo caduca como cualquier otra: se renueva en cada cuadro.
-fn refrescar_ejemplo(e: &Estado) {
+/// Memorias de ejemplo para el sintonizador: tres propias y una docena «del barrido». Inventadas.
+pub fn memorias_ejemplo(lista: &mut crate::sintonizador::Lista) {
+    use crate::sintonizador::{Automatica, Escucha, Memoria};
+    let ts = crate::registro::ahora();
+    lista.propias.ilegible = None;
+    lista.propias.lista = vec![
+        Memoria { mhz: 96.1, modo: Escucha::Wfm, nombre: "Estación de ejemplo con un nombre largo".into() },
+        Memoria { mhz: 121.5, modo: Escucha::Am, nombre: String::new() },
+        Memoria { mhz: 462.5625, modo: Escucha::Nfm, nombre: "Canal de ejemplo".into() },
+    ];
+    let planes = [("fm", 88.1, 0.4, Escucha::Wfm), ("aerea", 118.1, 0.75, Escucha::Am), ("2m", 144.39, 0.12, Escucha::Nfm), ("frs", 462.6375, 0.025, Escucha::Nfm), ("915", 902.3, 1.7, Escucha::Auto)];
+    lista.automaticas = (0..14usize)
+        .map(|i| {
+            let (plan, base, paso, modo) = planes[i % planes.len()];
+            Automatica {
+                mhz: base + paso * (i / planes.len()) as f64,
+                plan: plan.into(),
+                modo,
+                nombre: if i % 3 == 0 { format!("Señal de ejemplo {:02} del catálogo inventado", i + 1) } else { String::new() },
+                clase: "emisión de ejemplo con una clase de nombre largo".into(),
+                veces: (9000 / (i + 1)) as i64,
+                ultima_vez: ts - 600 * i as i64,
+                snr_max_db: 30.0 - i as f64,
+            }
+        })
+        .collect();
+    lista.aviso = None;
+}
+
+/// La posición del ejemplo (o lo que diga su GPS) caduca como cualquier otra: se renueva en cada cuadro.
+fn refrescar_ejemplo(e: &Estado, variante: GpsEjemplo) {
     if let Some(p) = &e.posicion {
-        p.fijar(crate::sondas::Fix { lat: FIX_EJEMPLO.0, lon: FIX_EJEMPLO.1, alt_m: Some(2240.0), satelites: 9, hdop: Some(1.2) }, Instant::now());
+        alimentar_gps_ejemplo(p, variante);
     }
 }
 
@@ -3200,9 +3943,26 @@ impl Banco {
             agente: String::new(),
             agente_panel: true,
             ejemplo: false,
+            // Sin archivo de memorias ni base: las pruebas ponen las suyas con `memorias()`.
+            memorias: crate::sintonizador::Fuentes { propias: PathBuf::from("memorias-del-banco-que-no-existen.toml"), base: None, cfg: cfg.clone() },
         };
         let muro = Muro::nuevo(&ctx, Tablero::nuevo(cfg), Arc::new(AtomicBool::new(false)), opciones, Arc::new(Mutex::new(None)));
         Banco { ctx, muro }
+    }
+
+    /// El panel de AJUSTES del muro, para dejarlo como la prueba lo necesite.
+    pub fn panel(&mut self) -> &mut Panel {
+        &mut self.muro.panel
+    }
+
+    /// Las memorias del sintonizador, para dejarlas como la prueba las necesite.
+    pub fn memorias(&mut self) -> &mut crate::sintonizador::Lista {
+        &mut self.muro.memorias
+    }
+
+    /// El tablero del muro (lo que no viaja en `Estado`: la selección de bandas, el dial).
+    pub fn tablero(&self) -> &Tablero {
+        &self.muro.tablero
     }
 
     /// Dibuja `vista` (una de `VISTAS`) con el estado `e` en una pantalla de `ancho` x `alto`.
@@ -3213,6 +3973,8 @@ impl Banco {
         self.muro.alerta_forzada = vista == "contacto-nuevo";
         self.muro.ajustes_abierto = vista == "ajustes";
         self.muro.menu = vista == "menu";
+        // Con el panel del agente, como si se acabara de abrir: la mascota está despierta.
+        self.muro.agente_forzado = agente;
         let pantalla = Rect::from_min_size(Pos2::ZERO, vec2(ancho, alto));
         PANELES.with(|p| *p.borrow_mut() = Some(Vec::new()));
         let mut salida = None;

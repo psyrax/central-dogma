@@ -22,6 +22,11 @@ struct Args {
     #[arg(long, value_name = "CARPETA")]
     capturas: Option<PathBuf>,
 
+    /// Carpeta de las escuchas a pedido (las de `deck escuchar`), para el botón ANALIZAR. Sin
+    /// esto: la de `[explorar] directorio` en bandas.toml (de fábrica ~/dogma/escucha).
+    #[arg(long, value_name = "CARPETA")]
+    escuchas: Option<PathBuf>,
+
     /// Dirección y puerto donde escucha. Para entrar desde otro equipo: 0.0.0.0:8737 (pide ficha).
     #[arg(long, default_value = web::ESCUCHA_DEFECTO, value_name = "IP:PUERTO")]
     escucha: String,
@@ -47,6 +52,18 @@ struct Args {
     /// solo si el cortafuegos limita quién llega (la red de casa).
     #[arg(long)]
     sin_ficha: bool,
+
+    /// Pregunta a un servicio público (adsbdb.com) la matrícula, el tipo, el operador y la ruta
+    /// de los aviones oídos. Apagado de fábrica: encendido, ese servicio ve la dirección IP
+    /// pública de donde esté el deck y qué aviones se le preguntan (los que pasan por encima).
+    #[arg(long)]
+    datos_de_vuelos: bool,
+
+    /// Pone un mapa de OpenStreetMap debajo de la traza de cada avión. Las teselas las baja el
+    /// deck (no el navegador) y las guarda. Apagado de fábrica: encendido, OpenStreetMap ve la
+    /// dirección IP pública de donde esté el deck y qué zona se está mirando.
+    #[arg(long)]
+    mapa: bool,
 
     /// Tope de conexiones atendidas a la vez.
     #[arg(long, default_value_t = web::MAX_CONEXIONES_DEFECTO)]
@@ -92,13 +109,41 @@ fn main() -> Result<()> {
         Default::default()
     });
     let capturas = args.capturas.clone().unwrap_or_else(|| args.base.parent().unwrap_or(std::path::Path::new("")).join("capturas"));
+    // La misma carpeta donde dogma deja las escuchas: DOGMA_ESCUCHAS o [explorar] directorio.
+    let escuchas = args.escuchas.clone().unwrap_or_else(|| dogma::explorar::carpeta_escuchas(&config.as_ref().map(|c| c.explorar.clone()).unwrap_or_default()));
     if !args.base.exists() {
         eprintln!("dogma-web: todavía no existe la base {}; la página lo dirá hasta que aparezca", args.base.display());
+    }
+
+    let datos_de_vuelos = args.datos_de_vuelos.then(|| dogma::datos_vuelos::Ajustes::de_fabrica(&args.base));
+    if let Some(d) = &datos_de_vuelos {
+        eprintln!(
+            "dogma-web: datos de vuelos ENCENDIDOS: se pregunta a {} por los aviones oídos (ese servicio ve la IP pública del deck y qué aviones se le preguntan). Caché en {}",
+            dogma::datos_vuelos::ANFITRION,
+            d.cache.display()
+        );
+        if !dogma::datos_vuelos::hay_curl(&d.programa) {
+            eprintln!("dogma-web: falta el programa curl: sin él no hay datos de vuelos (lo demás sigue igual). Instálalo: sudo apt install curl");
+        }
+    }
+
+    let mapa = args.mapa.then(|| dogma::mapa::Ajustes::de_fabrica(&args.base));
+    if let Some(m) = &mapa {
+        eprintln!(
+            "dogma-web: mapa ENCENDIDO: las teselas se bajan de {} (ese servicio ve la IP pública del deck y qué zona se mira). Caché en {} (tope {} MB)",
+            dogma::mapa::ANFITRION,
+            m.cache.display(),
+            m.tope_bytes >> 20
+        );
+        if !dogma::datos_vuelos::hay_curl(&m.programa) {
+            eprintln!("dogma-web: falta el programa curl: sin él no hay mapa (la traza se dibuja sola). Instálalo: sudo apt install curl");
+        }
     }
 
     let servidor = web::servir(web::Opciones {
         base: args.base.clone(),
         capturas,
+        escuchas,
         escucha,
         ficha: ficha.clone(),
         abierta: args.sin_ficha,
@@ -106,6 +151,8 @@ fn main() -> Result<()> {
         catalogo,
         socket: dogma::control::ruta(),
         max_conexiones: args.max_conexiones,
+        datos_de_vuelos,
+        mapa,
     })?;
     match ficha {
         None if args.sin_ficha && !escucha.ip().is_loopback() => {

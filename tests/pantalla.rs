@@ -34,7 +34,7 @@ fn banco() -> Banco {
     let cfg = Config::de_texto(include_str!("../bandas.toml")).expect("bandas.toml del repo debe ser válido");
     let catalogo = Catalogo::de_texto(include_str!("../catalogo.toml")).expect("catalogo.toml del repo debe ser válido");
     let vigentes = Vigentes::de(&cfg, 12.0);
-    let panel = Panel::nuevo("/home/ejemplo/.config/dogma/ajustes.toml".into(), Ajustes::default(), vigentes.clone(), vigentes, String::new());
+    let panel = Panel::nuevo("/home/ejemplo/.config/dogma/ajustes.toml".into(), Ajustes::default(), vigentes.clone(), vigentes, String::new()).con_oferta(dogma::seleccion::Oferta::de(&cfg));
     Banco::nuevo(&cfg, catalogo, panel)
 }
 
@@ -285,6 +285,294 @@ fn una_prueba_se_dice_como_prueba_y_el_fallo_manda() {
         let c = banco.cuadro(ancho, alto, "sistema", false, &e);
         assert!(dice(&c, "FALLO · REINTENTANDO") && !dice(&c, "SAME · PRUEBA"), "{ancho}x{alto}: el fallo debe mandar sobre la franja SAME");
     }
+}
+
+/// La lista de «BANDAS A BARRER» de AJUSTES con los diez planes y los cinco turnos del repo: con
+/// todo marcado, en SOLO AVIONES, con el aviso de un cambio rechazado y con el cursor en cada
+/// columna. La ruta de ajustes no existe: los cambios valen aunque no se guarden.
+#[test]
+fn la_lista_de_bandas_de_ajustes_cabe_en_todos_los_tamanos() {
+    use dogma::ajustes::Rapido;
+    let mut banco = banco();
+    let mut malas = Vec::new();
+    assert_eq!((banco.panel().oferta.planes.len(), banco.panel().oferta.turnos.len()), (10, 5));
+    for (ancho, alto) in TAMANOS {
+        for caso in ["todo", "aviones", "rechazo", "turnos"] {
+            let p = banco.panel();
+            p.abrir_lista();
+            p.modo_rapido(Rapido::Todo);
+            match caso {
+                "aviones" => {
+                    p.modo_rapido(Rapido::Aviones);
+                    p.lista = Some(11);
+                }
+                "rechazo" => {
+                    // Solo alertas y luego apagar la alerta: no se acepta y sale el aviso.
+                    p.modo_rapido(Rapido::Alertas);
+                    p.lista = Some(17);
+                    assert!(!p.marcar() && p.aviso_lista.is_some());
+                }
+                "turnos" => p.lista = Some(15),
+                _ => {}
+            }
+            for agente in [false, true] {
+                let e = estado_ejemplo(false);
+                let c = banco.cuadro(ancho, alto, "ajustes", agente, &e);
+                let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
+                for esperado in ["FM", "AEREA", "SENSORES-915", "ALERTA", "SOLO AVIONES", "SOLO ALERTAS", "TODO", "MODOS RÁPIDOS"] {
+                    assert!(c.textos.iter().any(|t| t.texto == esperado), "{ancho}x{alto} {caso}: falta «{esperado}»");
+                }
+                let nombres = c.textos.iter().filter(|t| ["FM", "AEREA", "2M", "MARINO", "ALERTA", "70CM", "433", "FRS", "915", "ADSB"].contains(&t.texto.as_str())).count();
+                // Los diez planes y los turnos adsb y alerta (el pie puede repetir el plan en curso).
+                assert!(nombres >= 12, "{ancho}x{alto} {caso}: faltan planes en la lista ({nombres})");
+                match caso {
+                    "rechazo" => assert!(dice("TODO APAGADO"), "{ancho}x{alto}: falta el aviso del cambio rechazado"),
+                    "aviones" => assert!(dice("SOLO: AVIONES"), "{ancho}x{alto}: falta cómo queda la selección"),
+                    _ => assert!(dice("SE BARRE TODO"), "{ancho}x{alto} {caso}: falta cómo queda la selección"),
+                }
+                for falla in fallas(&c, true) {
+                    malas.push(format!("{ancho}x{alto} lista de bandas ({caso}){}: {falla}", if agente { " (con agente)" } else { "" }));
+                }
+            }
+        }
+    }
+    banco.panel().cerrar_lista();
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
+/// Cuando no se barre todo, la cabecera lo dice en todas las vistas sin encimarse con nada, y
+/// BANDAS atenúa los planes apagados.
+#[test]
+fn la_cabecera_marca_la_seleccion_y_bandas_atenua_lo_apagado() {
+    use dogma::seleccion::{Oferta, Seleccion};
+    let mut banco = banco();
+    let cfg = Config::de_texto(include_str!("../bandas.toml")).unwrap();
+    let oferta = Oferta::de(&cfg);
+    let tres = Seleccion { planes: Some(vec!["fm".into(), "aerea".into(), "2m".into()]), turnos: None };
+    let mut malas = Vec::new();
+    for (ancho, alto) in TAMANOS {
+        for (sel, marca) in [(oferta.solo_aviones().unwrap(), "SOLO: AVIONES"), (oferta.solo_alertas().unwrap(), "SOLO: ALERTAS"), (tres.clone(), "3 DE 10 BANDAS")] {
+            banco.tablero().seleccion_temporal(Some(sel)).unwrap();
+            for vista in VISTAS {
+                let e = estado_ejemplo(vista == "senal");
+                let c = banco.cuadro(ancho, alto, vista, false, &e);
+                assert!(c.textos.iter().any(|t| t.texto == marca), "{ancho}x{alto} {vista}: la cabecera no dice «{marca}»");
+                if vista == "bandas" {
+                    let apagadas = c.textos.iter().filter(|t| t.texto == "apagada en AJUSTES").count();
+                    assert_eq!(apagadas, if marca == "3 DE 10 BANDAS" { 7 } else { 10 }, "{ancho}x{alto} {marca}");
+                }
+                for falla in fallas(&c, true) {
+                    malas.push(format!("{ancho}x{alto} {vista} con «{marca}»: {falla}"));
+                }
+            }
+        }
+        // Con todo, ni marca ni planes apagados.
+        banco.tablero().seleccion_temporal(None).unwrap();
+        let c = banco.cuadro(ancho, alto, "bandas", false, &estado_ejemplo(false));
+        assert!(!c.textos.iter().any(|t| t.texto.starts_with("SOLO:") || t.texto.contains("BANDAS ·") || t.texto == "apagada en AJUSTES"), "{ancho}x{alto}: con todo no va marca");
+    }
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
+/// El sintonizador manual a los once tamaños: con la cascada, con la lista de memorias (propias y
+/// del barrido, de ejemplo), tecleando una frecuencia, con un aviso largo, con el archivo de
+/// memorias ilegible y sin lectura todavía.
+#[test]
+fn el_sintonizador_cabe_en_todos_los_tamanos() {
+    use dogma::pantalla::{fija_ejemplo, memorias_ejemplo};
+    let mut banco = banco();
+    let mhz = fija_ejemplo().senal.mhz;
+    let mut malas = Vec::new();
+    for (ancho, alto) in TAMANOS {
+        for caso in ["cascada", "memorias", "tecleo", "aviso", "ilegible", "sin-lectura", "sin-memorias"] {
+            banco.tablero().sintonizar(Some(mhz)).unwrap();
+            banco.tablero().dial_con(|d| {
+                d.tecleo = if caso == "tecleo" { "1090.12345".into() } else { String::new() };
+                d.aviso = (caso == "aviso").then(|| "no hay otra señal sobre el umbral hacia arriba en el plan sensores-915: el dial se queda donde estaba y puedes probar hacia abajo".into());
+            });
+            let m = banco.memorias();
+            memorias_ejemplo(m);
+            m.visible = matches!(caso, "memorias" | "ilegible" | "sin-memorias");
+            m.seguir_dial(mhz);
+            if caso == "ilegible" {
+                m.propias.ilegible = Some("/home/ejemplo/dogma/memorias.toml no es válido: se esperaba un número en la línea 3".into());
+                m.aviso = Some("sin base (se corre con --sin-registro o con una fuente de prueba): no hay memorias del barrido".into());
+            }
+            if caso == "sin-memorias" {
+                m.propias.lista.clear();
+                m.automaticas.clear();
+            }
+            if caso == "sin-lectura" {
+                banco.tablero().dial_con(|d| d.mover(40));
+            }
+            for agente in [false, true] {
+                let e = estado_ejemplo(true);
+                let c = banco.cuadro(ancho, alto, "senal", agente, &e);
+                let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
+                assert!(c.textos.iter().any(|t| t.texto == "SINTONIZADOR"), "{ancho}x{alto} {caso}: no es la vista del sintonizador");
+                assert!(dice("PASO 25 kHz") && dice("MHz"), "{ancho}x{alto} {caso}: falta el paso o la frecuencia");
+                match caso {
+                    "tecleo" => assert!(dice("1090.12345_"), "{ancho}x{alto}: no se ve lo que se teclea"),
+                    "sin-lectura" => assert!(dice("463.5625") && dice("SINTONIZANDO"), "{ancho}x{alto}: el dial debe verse aunque el receptor no haya llegado"),
+                    "sin-memorias" => assert!(dice("0 PROPIAS"), "{ancho}x{alto}: falta la lista vacía"),
+                    "memorias" | "ilegible" => assert!(dice("3 PROPIAS · 13 DEL BARRIDO") || dice("3 PROPIAS"), "{ancho}x{alto} {caso}: falta la lista de memorias"),
+                    _ => assert!(dice("462.5625"), "{ancho}x{alto} {caso}: falta la frecuencia del dial"),
+                }
+                for falla in fallas(&c, true) {
+                    malas.push(format!("{ancho}x{alto} sintonizador ({caso}){}: {falla}", if agente { " (con agente)" } else { "" }));
+                }
+            }
+        }
+    }
+    // Al soltar vuelve a ser la señal fija de siempre.
+    banco.tablero().fijar(None);
+    let c = banco.cuadro(1920.0, 1080.0, "senal", false, &estado_ejemplo(true));
+    assert!(c.textos.iter().any(|t| t.texto == "SEÑAL FIJA") && !c.textos.iter().any(|t| t.texto == "SINTONIZADOR"));
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
+/// POSICIÓN sin fix: con satélites a la vista, sin ninguno, con el GPS recién encendido (1980),
+/// con tramas rotas en la consola y con la sonda muda. Con y sin el panel del agente.
+#[test]
+fn posicion_sin_fix_cabe_y_dice_lo_que_sabe_el_receptor() {
+    use dogma::pantalla::{posicion_ejemplo, GpsEjemplo};
+    let mut banco = banco();
+    let mut malas = Vec::new();
+    for (ancho, alto) in TAMANOS {
+        for caso in ["satelites", "ninguno", "frio", "rotas", "muda"] {
+            for agente in [false, true] {
+                let mut e = estado_ejemplo(false);
+                let p = posicion_ejemplo(match caso {
+                    "satelites" | "rotas" => GpsEjemplo::SinFix,
+                    "ninguno" => GpsEjemplo::SinSatelites,
+                    "frio" => GpsEjemplo::Frio,
+                    _ => GpsEjemplo::ConFix,
+                });
+                if caso == "rotas" {
+                    for l in ["$GPGSV,3,1,11,02,65,123,31*00", "\u{1b}[31mruido de ejemplo con caracteres raros \u{0}\u{7f} y una línea larguísima que no cabe en ninguna consola del muro"] {
+                        p.trama(l, std::time::Instant::now());
+                    }
+                }
+                e.posicion = Some(if caso == "muda" { dogma::sondas::Posicion::default() } else { p });
+                // La sonda muda: en unos tamaños corre sin decir nada; en otros (600 y 1080 de alto) ni está en bandas.toml.
+                let sin_sonda = caso == "muda" && (alto as u32 / 8) % 2 == 1;
+                if sin_sonda {
+                    e.sondas.retain(|s| s.protocolo != "gps");
+                }
+                if caso != "satelites" {
+                    e.recorrido.clear();
+                }
+                let c = banco.cuadro(ancho, alto, "posicion", agente, &e);
+                let donde = format!("{ancho}x{alto} posición sin fix ({caso}){}", if agente { " con agente" } else { "" });
+                let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
+                assert!(dice("SIN POSICIÓN") && dice("TRAMAS") && dice("TIPO DE FIX"), "{donde}: falta el titular o los datos del enlace");
+                assert!(!dice("LATITUD"), "{donde}: sin fix no se enseña ninguna coordenada");
+                match caso {
+                    "satelites" | "rotas" => {
+                        assert!(dice("A LA VISTA 21") && dice("EN USO 0"), "{donde}: falta el resumen de satélites");
+                        assert!(dice("SIS  N.") && dice("GPS  29"), "{donde}: falta la tabla (el más fuerte primero)");
+                        assert!(dice("Oye 15 de 21"), "{donde}: falta el diagnóstico");
+                    }
+                    "ninguno" | "frio" => {
+                        assert!(dice("0 A LA VISTA"), "{donde}: «0 satélites» debe decirse claro");
+                        assert!(dice("antena"), "{donde}: debe decir que es la antena");
+                    }
+                    _ => assert!(dice("SIN TRAMAS") && dice(if sin_sonda { "No hay sonda" } else { "ninguna trama" }) && dice("SIN DATOS"), "{donde}: una sonda muda debe decirse"),
+                }
+                // Lo que solo cabe donde hay lugar: la consola de tramas crudas y los datos de abajo.
+                if !agente && alto >= 720.0 {
+                    assert!(dice("TRAMAS DEL RECEPTOR"), "{donde}: falta la consola de tramas crudas");
+                    match caso {
+                        "satelites" => assert!(dice("$GNRMC,072806.000,V") || dice("$PMTK705,AXN"), "{donde}: la consola no trae las últimas tramas"),
+                        "frio" => assert!(dice("06/01/1980") && dice("NO ES DE HOY") && dice("otra época"), "{donde}: falta el aviso de la fecha de 1980"),
+                        "ninguno" => {
+                            assert!(dice("30/11/2026") && dice("07:28:05"), "{donde}: faltan la fecha y la hora del GPS");
+                            // En la vertical chica el panel del GPS es bajo: módulo y firmware ceden su lugar a la consola.
+                            if alto < ancho || alto >= 1400.0 {
+                                assert!(dice("1616D") && dice("AXN_5.1.6_3333_18041700") && dice("SIN /dev/pps0"), "{donde}: faltan módulo, firmware o PPS");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for falla in fallas(&c, true) {
+                    malas.push(format!("{donde}: {falla}"));
+                }
+            }
+        }
+    }
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
+/// El panel del agente con cada gesto de la mascota (en sus cuatro cuadros no cambia ningún
+/// texto), con y sin aviso, con y sin exploración, y con una escucha en curso.
+#[test]
+fn el_panel_del_agente_cabe_con_cada_gesto_de_la_mascota() {
+    use dogma::mascota::{Gesto, NOMBRE};
+    use dogma::tablero::{EstadoEscucha, PedidoEscucha};
+    let mut banco = banco();
+    let mut malas = Vec::new();
+    for (ancho, alto) in TAMANOS {
+        // El gesto fijado dura dos minutos: la hora se toma en cada tamaño, no al empezar la prueba.
+        let ts = dogma::registro::ahora();
+        for gesto in Gesto::TODOS {
+            // Los cuatro casos con el rótulo más corto y el más largo; con los demás gestos, uno.
+            let casos: &[&str] = if matches!(gesto, Gesto::Reposo | Gesto::Informe) { &["explorando", "conversando", "callado", "escucha"] } else { &["explorando"] };
+            for caso in casos.iter().copied() {
+                let mut e = estado_ejemplo(false);
+                e.mascota.fijada = Some((gesto, ts));
+                match caso {
+                    "conversando" => e.mascota = dogma::mascota::EstadoMascota { fijada: e.mascota.fijada, ..Default::default() },
+                    "callado" => {
+                        e.mascota = dogma::mascota::EstadoMascota { fijada: e.mascota.fijada, ..Default::default() };
+                        e.aviso_agente = None;
+                    }
+                    "escucha" => {
+                        e.escucha = EstadoEscucha { en_curso: Some(PedidoEscucha { id: 7, mhz: 1296.2005, segundos: 30.0, ancha: false }), ..Default::default() };
+                        e.mascota.fin_exploracion = Some(ts + 95);
+                        for i in 0..6 {
+                            e.mascota.anotar(i % 3, Some(1000.0 + 37.123 * i as f64), ts - 9 * i as i64);
+                        }
+                        e.aviso_agente = Some((ts, "x".repeat(160)));
+                    }
+                    _ => {}
+                }
+                let c = banco.cuadro(ancho, alto, "espectro", true, &e);
+                let donde = format!("{ancho}x{alto} agente con mascota {} ({caso})", gesto.nombre());
+                let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
+                assert!(dice(&format!("{NOMBRE} · {}", gesto.rotulo())), "{donde}: falta el rótulo de la mascota");
+                assert!(dice("EN EL MURO") && dice("ROTACIÓN"), "{donde}: falta lo que el agente puso en el muro");
+                match caso {
+                    "explorando" => assert!(dice("12:3") || dice("RESTAN"), "{donde}: falta el reloj de la exploración"),
+                    "callado" => assert!(dice("EN ESPERA") && dice("BARRIENDO"), "{donde}: sin aviso debe decir EN ESPERA"),
+                    "escucha" => assert!(dice("1296.2005 MHz"), "{donde}: falta la frecuencia de la escucha"),
+                    _ => {}
+                }
+                for falla in fallas(&c, true) {
+                    malas.push(format!("{donde}: {falla}"));
+                }
+            }
+        }
+    }
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
+/// Sin gesto fijado, el panel enseña el que sale del estado: alarma con el receptor caído.
+#[test]
+fn la_mascota_del_panel_reacciona_sola() {
+    let mut banco = banco();
+    let mut e = estado_ejemplo(false);
+    let rotulo = |banco: &mut Banco, e: &dogma::tablero::Estado| {
+        let c = banco.cuadro(1920.0, 1080.0, "espectro", true, e);
+        c.textos.iter().find(|t| t.texto.starts_with(dogma::mascota::NOMBRE)).map(|t| t.texto.clone()).unwrap_or_default()
+    };
+    assert_eq!(rotulo(&mut banco, &e), "DIXIE · ANALIZANDO", "el ejemplo trae una exploración y un aviso de que revisa");
+    e.fase = Fase::Fallo("SIN RADIO: receptor de ejemplo desconectado.".into());
+    assert_eq!(rotulo(&mut banco, &e), "DIXIE · ALARMA");
+    e.fase = Fase::Barriendo;
+    e.mascota = Default::default();
+    e.aviso_agente = None;
+    assert_eq!(rotulo(&mut banco, &e), "DIXIE · EN REPOSO", "el banco dibuja como si el agente acabara de abrirse");
 }
 
 #[test]

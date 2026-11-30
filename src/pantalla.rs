@@ -148,6 +148,9 @@ struct Muro {
     /// Desde cuándo está abierto (hora Unix): la mascota se duerme si lleva rato sin señales.
     agente_desde: Option<i64>,
     agente_panel: bool,
+    /// Lo que fue diciendo el agente (`deck muro aviso`) en la exploración en curso: el muro lo
+    /// junta para enseñarlo cuando la exploración no tiene terminal a la vista (se lanzó por ssh).
+    bitacora: std::collections::VecDeque<(i64, String)>,
     /// Nombre de lo que se dibujó en el último cuadro, para contarlo por el control.
     vista_nombre: String,
     /// Estado inventado que se dibuja en lugar del tablero (`--ejemplo` y las pruebas).
@@ -305,6 +308,7 @@ impl Muro {
             prueba: Arc::new(Mutex::new(Prueba::Nada)),
             agente: op.agente,
             agente_abierto: None,
+            bitacora: Default::default(),
             agente_desde: None,
             agente_panel: op.agente_panel,
             vista_nombre: String::new(),
@@ -812,7 +816,23 @@ impl eframe::App for Muro {
         let capturar = self.avanzar_captura(ctx, ahora);
 
         let tablero = self.tablero.clone();
-        let con_agente = (agente_vivo && self.agente_panel) || self.agente_forzado;
+        // Una exploración en curso enseña el panel aunque el muro no haya abierto la terminal (se
+        // lanzó con `deck explorar` por ssh o desde otra terminal): sin ella, el hueco del agente
+        // se llena con la bitácora de lo que va diciendo.
+        let ts_ahora = crate::registro::ahora();
+        let (explorando, aviso) = self.tablero.leer(|e| (e.mascota.restan_s(ts_ahora).is_some(), e.aviso_agente.clone()));
+        if explorando {
+            if let Some((t, texto)) = aviso.filter(|a| self.bitacora.back() != Some(a)) {
+                self.bitacora.push_back((t, texto));
+                while self.bitacora.len() > 40 {
+                    self.bitacora.pop_front();
+                }
+            }
+        } else if !agente_vivo {
+            self.bitacora.clear();
+        }
+        let sin_terminal = explorando && !agente_vivo && !self.agente_forzado;
+        let con_agente = (agente_vivo && self.agente_panel) || self.agente_forzado || sin_terminal;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(NEGRO)).show(ctx, |ui| {
             let rect = ui.max_rect();
             let p = ui.painter_at(rect);
@@ -820,10 +840,10 @@ impl eframe::App for Muro {
             match self.ejemplo.take() {
                 Some(ej) => {
                     refrescar_ejemplo(&ej, self.gps_ejemplo);
-                    self.pintar(ctx, &p, rect, &ej, ahora, con_agente);
+                    self.pintar(ctx, &p, rect, &ej, ahora, con_agente, sin_terminal);
                     self.ejemplo = Some(ej);
                 }
-                None => tablero.leer(|e| self.pintar(ctx, &p, rect, e, ahora, con_agente)),
+                None => tablero.leer(|e| self.pintar(ctx, &p, rect, e, ahora, con_agente, sin_terminal)),
             }
         });
         if self.captura.is_none() {
@@ -852,17 +872,20 @@ impl eframe::App for Muro {
 
 impl Muro {
     /// Todo lo que va en la pantalla en un cuadro: el muro solo, o el muro con el panel del agente.
-    fn pintar(&mut self, ctx: &egui::Context, p: &Painter, rect: Rect, e: &Estado, ahora: Instant, con_agente: bool) {
+    fn pintar(&mut self, ctx: &egui::Context, p: &Painter, rect: Rect, e: &Estado, ahora: Instant, con_agente: bool, sin_terminal: bool) {
         if !con_agente {
             self.dibujar(ctx, p, rect, e, ahora);
             return;
         }
-        let (muro, tarea, marco, _) = zonas_agente(rect);
+        let (muro, tarea, marco, hueco) = zonas_agente(rect);
         self.dibujar(ctx, &p.with_clip_rect(muro), muro, e, ahora);
         // El marco del agente va a la escala de la pantalla; la tarea, a la que le deje su panel.
         let k = rect.height() / 1080.0;
         let l = L { p, k, japones: self.japones, forma: Forma::Normal, chica: false, angosta: false, ancho_u: rect.width() / k };
         l.panel(marco, "AG-01", &format!("AGENTE / {}", l.l2("エージェント", "AGENT")), AMBAR);
+        if sin_terminal {
+            bitacora_agente(&l, hueco, &self.bitacora);
+        }
         let k_tarea = k.min(tarea.width() / TAREA_NATURAL.0).min(tarea.height() / TAREA_NATURAL.1);
         let l = L { k: k_tarea, ancho_u: tarea.width() / k_tarea, ..l };
         // La mascota: su gesto sale del estado, y su animación avanza un cuadro cada medio segundo.
@@ -870,6 +893,39 @@ impl Muro {
         let gesto = crate::mascota::gesto_de(e, self.agente_desde.or(self.agente_forzado.then_some(ts)), ts);
         let medios = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() / 500).unwrap_or(0);
         tarea_agente(&l, tarea, e, &self.vista_nombre, self.rot.pausada, gesto, (medios % gesto.cuadros() as u128) as u32, ts);
+    }
+}
+
+/// En el hueco de la terminal, cuando la exploración corre sin ella: lo que el agente fue diciendo,
+/// lo más nuevo abajo, en el color de siempre. Texto del agente, no del aire: aun así va recortado
+/// a lo que cabe y sin caracteres de control (`partir` y `recorta`).
+fn bitacora_agente(l: &L, r: Rect, lineas: &std::collections::VecDeque<(i64, String)>) {
+    let tam = 22.0;
+    let pitch = l.s(tam * 1.35);
+    l.mono_cabe(pos2(r.left(), r.top()), Align2::LEFT_TOP, "EXPLORACIÓN SIN TERMINAL · LO QUE VA DICIENDO EL AGENTE", 16.0, 12.0, VERDE_MEDIO, r.width());
+    let por_letra = (l.ancho("0000000000", tam, FontFamily::Monospace) / 10.0).max(1.0);
+    let sangria = l.ancho("00:00:00  ", tam, FontFamily::Monospace);
+    let por_renglon = (((r.width() - sangria) / por_letra).floor() as usize).max(8);
+    // De lo más nuevo hacia atrás, mientras quepa.
+    let mut y = r.bottom();
+    let tope = r.top() + l.s(34.0);
+    for (i, (ts, texto)) in lineas.iter().rev().enumerate() {
+        let limpio: String = texto.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let renglones = partir(&limpio, por_renglon);
+        let alto = pitch * renglones.len() as f32;
+        if y - alto < tope {
+            break;
+        }
+        y -= alto;
+        let color = if i == 0 { AMBAR } else { VERDE };
+        l.mono_cabe(pos2(r.left(), y), Align2::LEFT_TOP, &reloj(*ts), tam, tam * 0.8, VERDE_MEDIO, sangria);
+        for (j, renglon) in renglones.iter().enumerate() {
+            l.mono_cabe(pos2(r.left() + sangria, y + pitch * j as f32), Align2::LEFT_TOP, renglon, tam, tam * 0.8, color, r.width() - sangria);
+        }
+        y -= l.s(6.0);
+    }
+    if lineas.is_empty() {
+        l.mono_cabe(pos2(r.left(), r.bottom()), Align2::LEFT_BOTTOM, "todavía no dice nada", tam, tam * 0.8, VERDE_TENUE, r.width());
     }
 }
 
@@ -3928,6 +3984,7 @@ pub struct Cuadro {
 pub struct Banco {
     ctx: egui::Context,
     muro: Muro,
+    sin_terminal: bool,
 }
 
 impl Banco {
@@ -3947,7 +4004,7 @@ impl Banco {
             memorias: crate::sintonizador::Fuentes { propias: PathBuf::from("memorias-del-banco-que-no-existen.toml"), base: None, cfg: cfg.clone() },
         };
         let muro = Muro::nuevo(&ctx, Tablero::nuevo(cfg), Arc::new(AtomicBool::new(false)), opciones, Arc::new(Mutex::new(None)));
-        Banco { ctx, muro }
+        Banco { ctx, muro, sin_terminal: false }
     }
 
     /// El panel de AJUSTES del muro, para dejarlo como la prueba lo necesite.
@@ -3966,6 +4023,15 @@ impl Banco {
     }
 
     /// Dibuja `vista` (una de `VISTAS`) con el estado `e` en una pantalla de `ancho` x `alto`.
+    /// Como una exploración lanzada por ssh: panel del agente sin terminal, con esta bitácora.
+    pub fn cuadro_sin_terminal(&mut self, ancho: f32, alto: f32, e: &Estado, bitacora: &[(i64, &str)]) -> Cuadro {
+        self.muro.bitacora = bitacora.iter().map(|(t, s)| (*t, s.to_string())).collect();
+        self.sin_terminal = true;
+        let c = self.cuadro(ancho, alto, "espectro", false, e);
+        self.sin_terminal = false;
+        c
+    }
+
     pub fn cuadro(&mut self, ancho: f32, alto: f32, vista: &str, agente: bool, e: &Estado) -> Cuadro {
         let ahora = Instant::now();
         let indice = PANTALLAS.iter().position(|p| p.3 == vista).unwrap_or(if vista == "contacto-nuevo" { CONTACTOS } else { 0 });
@@ -3983,11 +4049,12 @@ impl Banco {
             PANELES.with(|p| p.borrow_mut().as_mut().expect("recién puesto").clear());
             let entrada = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
             let muro = &mut self.muro;
+            let sin_terminal = self.sin_terminal;
             salida = Some(self.ctx.run(entrada, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE.fill(NEGRO)).show(ctx, |ui| {
                     let rect = ui.max_rect();
                     let p = ui.painter_at(rect);
-                    muro.pintar(ctx, &p, rect, e, ahora, agente);
+                    muro.pintar(ctx, &p, rect, e, ahora, agente || sin_terminal, sin_terminal);
                 });
             }));
         }
@@ -4010,6 +4077,6 @@ impl Banco {
         for c in &salida.expect("se dibujó al menos un cuadro").shapes {
             juntar(&c.shape, c.clip_rect, &mut textos);
         }
-        Cuadro { pantalla, textos, paneles, escala_legible: clase_de(ancho, alto).legible && !agente }
+        Cuadro { pantalla, textos, paneles, escala_legible: clase_de(ancho, alto).legible && !agente && !self.sin_terminal }
     }
 }

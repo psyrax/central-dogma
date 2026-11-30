@@ -597,3 +597,29 @@ fn la_clase_de_pantalla_de_cada_tamano() {
     // En pantallas chicas la escala no baja de la letra legible.
     assert!(clase_de(800.0, 480.0).k > 0.7);
 }
+
+/// Una exploración lanzada por ssh no tiene terminal en el muro: el panel del agente aparece
+/// igual, con Dixie, la tarea y la bitácora de lo que el agente fue diciendo, sin encimarse.
+#[test]
+fn la_exploracion_sin_terminal_enseña_la_bitacora_del_agente() {
+    let mut banco = banco();
+    let mut malas = Vec::new();
+    let ts = dogma::registro::ahora();
+    let largo = "Revisando ADS-B: AMX509 a 8.2 km al noreste, 7500 ft, en aproximación; voy a escuchar 118.475 MHz para ver si es la torre (solo metadatos) y después la 129.650 que se vio cuatro veces sin estar en el catálogo";
+    let lineas: Vec<(i64, &str)> = (0..12).map(|i| (ts - 600 + i * 50, if i % 3 == 0 { largo } else { "Escuchando banda aérea 118.475 MHz (solo metadatos)" })).collect();
+    for (ancho, alto) in TAMANOS {
+        let mut e = estado_ejemplo(false);
+        e.mascota.explorar(ts + 1200, ts);
+        let c = banco.cuadro_sin_terminal(ancho, alto, &e, &lineas);
+        let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
+        assert!(dice("SIN TERMINAL"), "{ancho}x{alto}: falta el rótulo de la bitácora");
+        assert!(dice("Escuchando banda aérea"), "{ancho}x{alto}: falta lo último que dijo el agente");
+        assert!(dice("DIXIE"), "{ancho}x{alto}: falta la mascota");
+        for falla in fallas(&c, true) {
+            malas.push(format!("{ancho}x{alto} exploración sin terminal: {falla}"));
+        }
+    }
+    let c = banco.cuadro_sin_terminal(1920.0, 1080.0, &estado_ejemplo(false), &[]);
+    assert!(c.textos.iter().any(|t| t.texto.contains("todavía no dice nada")));
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}

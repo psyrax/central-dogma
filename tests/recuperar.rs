@@ -648,3 +648,31 @@ fn estado_trae_el_receptor_y_sus_caidas() {
     assert!(r["instruccion"].as_str().unwrap().starts_with("DESCONÉCTALO Y VUELVE A CONECTARLO"));
     assert_eq!(r["tope_reinicios_usb_hora"], 6);
 }
+
+/// Un receptor que se cuelga al soltarse no congela a quien lo suelta (2026-11-30: el motor quedó
+/// 40 min en `deactivateStream`). El que sí suelta, avisa que soltó.
+#[test]
+fn soltar_un_receptor_colgado_no_congela_al_motor() {
+    use dogma::fuente::soltar_con_tope;
+    use std::time::{Duration, Instant};
+    struct Colgado;
+    impl Drop for Colgado {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+    let t0 = Instant::now();
+    assert!(!soltar_con_tope(Colgado, Duration::from_millis(300)), "uno colgado no suelta a tiempo");
+    assert!(t0.elapsed() < Duration::from_secs(2), "no debe esperar más que el tope: {:?}", t0.elapsed());
+
+    struct Lento(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Lento {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(50));
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let soltado = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    assert!(soltar_con_tope(Lento(soltado.clone()), Duration::from_secs(5)));
+    assert!(soltado.load(std::sync::atomic::Ordering::SeqCst), "al volver ya debe estar suelto");
+}

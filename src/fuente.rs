@@ -238,6 +238,29 @@ impl FuenteIq for ArchivoIq {
     }
 }
 
+// ------------------------------------------------------------ soltar con tope
+
+/// Cuánto se espera a que el receptor suelte el USB al cerrarse.
+pub const TOPE_SOLTAR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Suelta `cosa` en un hilo aparte y espera a lo más `tope`. Devuelve `true` si soltó a tiempo.
+/// Si no, el hilo se abandona (con `cosa` dentro) y quien llamó sigue: es mejor dejar un hilo
+/// colgado que un motor congelado. Visto el 2026-11-30 en la Pi 4: `SoapySDRDevice_deactivateStream`
+/// esperó para siempre al hilo de `rtlsdr_read_async`, atorado en libusb, y el escáner se quedó
+/// 40 min quieto. Lo que queda atorado lo destraba el reinicio USB de la escala de recuperación.
+pub fn soltar_con_tope<T: Send + 'static>(cosa: T, tope: std::time::Duration) -> bool {
+    let (listo, espera) = std::sync::mpsc::channel::<()>();
+    let hilo = std::thread::Builder::new().name("dogma:soltar".into()).spawn(move || {
+        drop(cosa);
+        let _ = listo.send(());
+    });
+    match hilo {
+        Ok(_) => espera.recv_timeout(tope).is_ok(),
+        // Sin hilo no hay cómo poner tope: se suelta aquí, como antes.
+        Err(_) => true,
+    }
+}
+
 // -------------------------------------------------------------------- radio
 
 #[cfg(feature = "soapy")]
@@ -253,8 +276,9 @@ mod radio {
     /// Receptor por SoapySDR. Solo abre flujo de recepción.
     pub struct Soapy {
         // El flujo va primero: Rust suelta los campos en orden y debe cerrarse antes que el equipo.
-        flujo: soapysdr::RxStream<Complex32>,
-        dev: soapysdr::Device,
+        // Los dos se sueltan a mano, con tope (ver `Drop` y `soltar_con_tope`).
+        flujo: std::mem::ManuallyDrop<soapysdr::RxStream<Complex32>>,
+        dev: std::mem::ManuallyDrop<soapysdr::Device>,
         tasa: f64,
         descarte: Vec<Complex32>,
         etiqueta: String,
@@ -295,7 +319,7 @@ mod radio {
                 dev.hardware_key().unwrap_or_default()
             );
             let n_descarte = ((asentamiento_ms / 1000.0) * tasa) as usize;
-            Ok(Soapy { dev, flujo, tasa, descarte: vec![Complex32::default(); n_descarte], etiqueta, ganancia_db })
+            Ok(Soapy { dev: std::mem::ManuallyDrop::new(dev), flujo: std::mem::ManuallyDrop::new(flujo), tasa, descarte: vec![Complex32::default(); n_descarte], etiqueta, ganancia_db })
         }
 
         /// Cuántos dB sube el ruido al pasar de la ganancia mínima a la máxima, en `hz`.
@@ -370,6 +394,20 @@ mod radio {
                 }
             }
             Ok(())
+        }
+    }
+
+    impl Drop for Soapy {
+        fn drop(&mut self) {
+            // SAFETY: es el único lugar que los saca, y después `self` ya no se usa.
+            let (flujo, dev) = unsafe { (std::mem::ManuallyDrop::take(&mut self.flujo), std::mem::ManuallyDrop::take(&mut self.dev)) };
+            // La tupla suelta en orden: primero el flujo, luego el equipo.
+            if !super::soltar_con_tope((flujo, dev), super::TOPE_SOLTAR) {
+                eprintln!(
+                    "dogma: el receptor no soltó el USB en {} s (deactivateStream colgado): se abandona y se sigue; si no reabre, la escala de recuperación lo reinicia",
+                    super::TOPE_SOLTAR.as_secs()
+                );
+            }
         }
     }
 

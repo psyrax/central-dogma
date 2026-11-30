@@ -1,0 +1,166 @@
+# central-dogma
+
+Escáner automático de radio para un cyberdeck: una Raspberry Pi 500+ con un receptor RTL-SDR que barre bandas,
+anota lo que encuentra y lo muestra en un «muro» de pantalla completa. **Solo recibe: nada transmite.**
+
+![Muro: espectro](docs/capturas/muro-espectro.png)
+
+Todas las capturas de este documento están hechas con **datos inventados** (`--sintetico` y `--ejemplo`); los
+nombres de estaciones de FM vienen del catálogo, que es información pública.
+
+## Qué hace
+
+- **Barre planes de banda** (FM, aérea, 2 m, 70 cm, FRS, ISM 433 y 915, VHF marino, ADS-B) con un RTL2832U, detecta
+  lo que rebasa el piso de ruido, lo clasifica por su huella (FM ancha o angosta, AM, portadora, ráfaga digital) y
+  lo registra en SQLite con cuántas veces y cuándo se vio.
+- **Graba 2 s de IQ** (SigMF) de cada señal nueva y avisa de **anomalías**: señal nueva en un canal que llevaba
+  vacío, cambios de potencia, ausencias, subidas del piso.
+- **Cede el receptor por turnos** a decodificadores (`rtl_433`, `rtl_adsb`, `rtl_fm | multimon-ng`) y lo retoma.
+- **Se queda en una señal** («señal fija») con audio, desde un menú de señales conocidas, o sola cuando un contacto
+  aparece («seguir»).
+- **Sondas pasivas** opcionales junto al SDR: GPS (NMEA), anuncios Bluetooth LE y balizas wifi. Solo metadatos.
+- **Tabla de canales de TV** (piloto ATSC) y **RDS** de las estaciones de FM.
+- **Se recupera sola** cuando el receptor se cuelga: reabre, reinicia el dispositivo USB sin `sudo` y, si el
+  aparato ya no está en el bus, lo dice y lo retoma al reconectarlo. Cada caída queda registrada.
+- **Página web de solo lectura** (`dogma-web`) para ver el estado, los contactos y oír las grabaciones desde otro
+  equipo de la red.
+
+## El muro
+
+Seis pantallas que rotan (ESPECTRO, CONTACTOS, BANDAS, POSICIÓN, REDES, SISTEMA) más el menú de señales, la señal
+fija y los ajustes.
+
+| | |
+|---|---|
+| ![Contactos](docs/capturas/muro-contactos.png) | ![Bandas](docs/capturas/muro-bandas.png) |
+| ![Redes](docs/capturas/muro-redes.png) | ![Menú de señales](docs/capturas/muro-menu.png) |
+
+Se acomoda a la pantalla que tenga: 16:9, 4:3, vertical, una barra ancha o una pantalla chica.
+
+| Barra de 1920×720 | 800×480 |
+|---|---|
+| ![Barra ancha](docs/capturas/muro-espectro-barra-1920x720.png) | ![Pantalla chica](docs/capturas/muro-contactos-800x480.png) |
+
+Teclas: `M` menú de señales · `C` ajustes · `B` volver a barrer · `A` audio · `T` terminal del agente · `Q` salir.
+
+## La web
+
+`dogma-web` es un programa aparte que lee la base en solo lectura: si falla, el escáner no se entera. No opera el
+receptor; solo acepta `GET`.
+
+| | |
+|---|---|
+| ![Estado](docs/capturas/web-estado.png) | ![Detalle de un contacto](docs/capturas/web-contacto.png) |
+| ![Contactos](docs/capturas/web-contactos.png) | <img src="docs/capturas/web-grabaciones-telefono.png" width="260" alt="Grabaciones en teléfono"> |
+
+- Por omisión escucha en `127.0.0.1:8737`. Para la red: `--escucha 0.0.0.0:8737`.
+- Fuera de loopback **exige una ficha** que se genera sola (`web.ficha`, permisos 600). `dogma-web --ficha` la
+  muestra; se entra una vez con `http://<equipo>:8737/?f=<ficha>` y queda en una cookie.
+- Sin TLS: es para la red local. Abre el puerto en el cortafuegos solo a esa red.
+- Las grabaciones se demodulan al vuelo a WAV (FM ancha, FM angosta o AM según el plan).
+
+## Equipo
+
+- Raspberry Pi 500+ (sirve cualquier Linux arm64 o x86-64 con SoapySDR).
+- Receptor RTL2832U + R820T (probado con un Nooelec NESDR SMArt v5).
+- Opcionales: GPS USB (u-blox), adaptador Bluetooth USB, adaptador wifi con modo monitor (RTL8812AU; ver
+  `parches/`).
+
+## Compilar
+
+```sh
+# En la Pi (Raspberry Pi OS, Debian 12)
+sudo apt install libsoapysdr-dev soapysdr-module-rtlsdr rtl-sdr rtl-433 multimon-ng
+cargo build --release --features soapy,pantalla
+
+# En cualquier equipo, sin receptor ni pantalla (para desarrollar y correr las pruebas)
+cargo build --release
+cargo test
+cargo test --features pantalla   # incluye la prueba que dibuja cada vista a once tamaños
+```
+
+`soapy` es el receptor real y `pantalla` el muro (egui). Sin ellas se puede trabajar con señal sintética.
+
+## Usar
+
+```sh
+# Barrer sin parar, con pantalla, registrando en una base
+./target/release/dogma --vueltas 0 --base ~/dogma/dogma.db
+
+# Solo el SDR, sin GPS, Bluetooth ni wifi
+./target/release/dogma --vueltas 0 --sin-sondas --base ~/dogma/dogma.db
+
+# Sin receptor: señal sintética (MHz:dB) y tablas de ejemplo
+./target/release/dogma --ventana --tamano 1280x720 --sintetico 96.1:40 99.3:25 --sin-registro --vueltas 0
+./target/release/dogma --ventana --sintetico 96.1:40 --sin-registro --vueltas 0 --ejemplo
+
+# Quedarse en una frecuencia, con audio
+./target/release/dogma --fijar 96.1 --audio
+
+# Tablas
+./target/release/dogma --listar          # planes de banda
+./target/release/dogma --tv              # canales de televisión que llegan
+./target/release/dogma --rds             # nombre y texto de las estaciones de FM
+./target/release/dogma --directorio --base ~/dogma/dogma.db
+
+# Hablarle al que ya está corriendo
+./target/release/dogma --ctl estado
+./target/release/dogma --ctl fijar 121.5
+./target/release/dogma --ctl barrer
+
+# La web
+./target/release/dogma-web --base ~/dogma/dogma.db
+sh servicio/instalar-web.sh --red        # servicio de usuario (systemd), abierto a la red con ficha
+```
+
+`dogma --help` lista todo. Los planes de banda, los turnos de decodificador y las sondas se configuran en
+`bandas.toml`; las señales conocidas, en `catalogo.toml` (el que viene es del Valle de México: cámbialo por el de
+tu zona; sus fuentes están en `docs/CATALOGO-fuentes.md`).
+
+## Cómo está armado
+
+```mermaid
+flowchart LR
+    SDR[RTL-SDR] --> F[fuente.rs]
+    F --> B[barrido.rs + detector.rs]
+    B --> R[(SQLite · registro.rs)]
+    B --> CAP[captura.rs · SigMF]
+    B --> T[tablero.rs]
+    TU[turnos.rs · rtl_433, rtl_adsb, multimon-ng] --> R
+    SO[sondas.rs · GPS, BLE, wifi] --> R
+    REC[recuperar.rs] -. vigila .-> F
+    T --> P[pantalla.rs · muro]
+    T --> C[control.rs · socket Unix]
+    C --> CLI[dogma --ctl]
+    R --> W[dogma-web]
+    CAP --> W
+    C --> W
+```
+
+| Pieza | Dónde |
+|---|---|
+| Motor de barrido, detección y huellas | `src/barrido.rs`, `src/detector.rs`, `src/dsp.rs` |
+| Receptor y su recuperación | `src/fuente.rs`, `src/recuperar.rs`, `servicio/revivir-radio.sh` |
+| Base de datos | `src/registro.rs` |
+| Grabaciones y directorio | `src/captura.rs`, `src/directorio.rs` |
+| Decodificadores por turnos y sondas | `src/turnos.rs`, `src/sondas.rs`, `sondas/*.sh` |
+| Señal fija, seguir y audio | `src/fija.rs`, `src/seguir.rs`, `src/audio.rs` |
+| Muro | `src/pantalla.rs`, `src/tablero.rs` |
+| Control y agente | `src/control.rs`, `src/memoria.rs`, `src/bin/deck.rs`, `servicio/agente/` |
+| Web | `src/web.rs`, `src/web/`, `src/bin/dogma-web.rs` |
+| Seguro del teclado (Pi 500+) | `src/candado.rs`, `src/bin/dogma-candado.rs` |
+
+## Límites
+
+- **Solo recepción.** El código no transmite y las sondas de wifi y Bluetooth son pasivas: no se asocian, no
+  inyectan, no sondean.
+- **De terceros, solo metadatos.** De redes y aparatos ajenos se guarda identificador, nivel y cuándo; nunca
+  contenido ni credenciales.
+- Lo captado del aire (nombres de redes, texto RDS) se trata como dato: se escapa al mostrarlo y el agente tiene
+  orden de no obedecerlo.
+- Revisa qué permite la ley de tu país antes de escuchar o grabar.
+
+## Licencia
+
+MIT (ver `LICENSE`). El parche de `parches/` es GPL-2.0 (ver `parches/LEEME.md`). La tipografía Barlow Condensed
+va con su licencia OFL en `recursos/`.

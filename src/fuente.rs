@@ -1,0 +1,324 @@
+//! Fuentes de muestras IQ: sintética (pruebas), archivo (reproducción) y radio real (SoapySDR).
+//! Ninguna transmite: la interfaz solo sabe sintonizar y leer.
+
+use anyhow::{bail, Context, Result};
+use num_complex::Complex32;
+use std::io::Read;
+
+pub trait FuenteIq {
+    fn nombre(&self) -> String;
+    fn tasa(&self) -> f64;
+    /// Sintoniza y deja la fuente lista para leer muestras ya asentadas en esa frecuencia.
+    fn sintonizar(&mut self, hz: f64) -> Result<()>;
+    /// Llena `buf` completo o devuelve error.
+    fn leer(&mut self, buf: &mut [Complex32]) -> Result<()>;
+}
+
+// ---------------------------------------------------------------- sintética
+
+/// Un emisor simulado. `db` es su potencia respecto a la potencia total del ruido (0 dB).
+#[derive(Debug, Clone)]
+pub struct Emisor {
+    pub hz: f64,
+    pub db: f64,
+    /// 0 = portadora pura. Mayor que 0 = FM con esta desviación y un tono modulador de 1 kHz.
+    pub desviacion_hz: f64,
+}
+
+/// Ruido gaussiano de potencia 1 más emisores. Determinista: misma semilla, mismas muestras.
+pub struct Sintetica {
+    tasa: f64,
+    centro: f64,
+    emisores: Vec<Emisor>,
+    t: u64,
+    rng: u64,
+    ruido: bool,
+    /// Amplitud del ruido (1 = potencia 1 por muestra).
+    amplitud_ruido: f64,
+    /// (periodo en segundos, fracción encendida): los emisores transmiten a ráfagas.
+    pulsos: Option<(f64, f64)>,
+}
+
+impl Sintetica {
+    pub fn nueva(tasa: f64, emisores: Vec<Emisor>, semilla: u64) -> Self {
+        Sintetica { tasa, centro: 0.0, emisores, t: 0, rng: semilla.max(1), ruido: true, amplitud_ruido: 1.0, pulsos: None }
+    }
+
+    /// Sube o baja el ruido de fondo estos dB respecto a la potencia 1.
+    pub fn con_ruido_db(mut self, db: f64) -> Self {
+        self.amplitud_ruido = 10f64.powf(db / 20.0);
+        self
+    }
+
+    /// Los emisores transmiten a ráfagas: encendidos `ciclo` (0–1) de cada `periodo_s`.
+    pub fn con_pulsos(mut self, periodo_s: f64, ciclo: f64) -> Self {
+        self.pulsos = Some((periodo_s, ciclo));
+        self
+    }
+
+    fn uniforme(&mut self) -> f64 {
+        // xorshift64*
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        let x = self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((x >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+}
+
+impl FuenteIq for Sintetica {
+    fn nombre(&self) -> String {
+        format!("sintética ({} emisores)", self.emisores.len())
+    }
+    fn tasa(&self) -> f64 {
+        self.tasa
+    }
+    fn sintonizar(&mut self, hz: f64) -> Result<()> {
+        self.centro = hz;
+        Ok(())
+    }
+    fn leer(&mut self, buf: &mut [Complex32]) -> Result<()> {
+        use std::f64::consts::TAU;
+        let visibles: Vec<(f64, f64, f64)> = self
+            .emisores
+            .iter()
+            .filter(|e| (e.hz - self.centro).abs() < self.tasa / 2.0)
+            .map(|e| (e.hz - self.centro, 10f64.powf(e.db / 20.0), e.desviacion_hz))
+            .collect();
+        for m in buf.iter_mut() {
+            let seg = self.t as f64 / self.tasa;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            if self.ruido {
+                // Box-Muller; cada componente con varianza 1/2 para potencia total 1.
+                let r = (-self.uniforme().ln()).sqrt();
+                let a = TAU * self.uniforme();
+                re += self.amplitud_ruido * r * a.cos();
+                im += self.amplitud_ruido * r * a.sin();
+            }
+            if self.pulsos.is_some_and(|(periodo, ciclo)| (seg / periodo).fract() >= ciclo) {
+                *m = Complex32::new(re as f32, im as f32);
+                self.t += 1;
+                continue;
+            }
+            for (off, amp, desv) in &visibles {
+                let mut fase = TAU * off * seg;
+                if *desv > 0.0 {
+                    fase += (desv / 1000.0) * (TAU * 1000.0 * seg).sin();
+                }
+                re += amp * fase.cos();
+                im += amp * fase.sin();
+            }
+            *m = Complex32::new(re as f32, im as f32);
+            self.t += 1;
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ archivo
+
+/// Reproduce una captura en el formato de `rtl_sdr` (u8 intercalado I,Q).
+/// La captura tiene una sola frecuencia central: sintonizar otra es un error.
+pub struct ArchivoIq {
+    ruta: String,
+    lector: std::io::BufReader<std::fs::File>,
+    tasa: f64,
+    centro: f64,
+}
+
+impl ArchivoIq {
+    pub fn abrir(ruta: &str, tasa: f64, centro: f64) -> Result<Self> {
+        let f = std::fs::File::open(ruta).with_context(|| format!("no se pudo abrir la captura {ruta}"))?;
+        if f.metadata()?.len() == 0 {
+            bail!("la captura {ruta} está vacía: vuelve a grabarla con rtl_sdr");
+        }
+        Ok(ArchivoIq { ruta: ruta.into(), lector: std::io::BufReader::new(f), tasa, centro })
+    }
+    pub fn centro(&self) -> f64 {
+        self.centro
+    }
+}
+
+impl FuenteIq for ArchivoIq {
+    fn nombre(&self) -> String {
+        format!("archivo {}", self.ruta)
+    }
+    fn tasa(&self) -> f64 {
+        self.tasa
+    }
+    fn sintonizar(&mut self, hz: f64) -> Result<()> {
+        if (hz - self.centro).abs() > 1.0 {
+            bail!("la captura está centrada en {:.4} MHz y no se puede resintonizar a {:.4} MHz", self.centro / 1e6, hz / 1e6);
+        }
+        Ok(())
+    }
+    fn leer(&mut self, buf: &mut [Complex32]) -> Result<()> {
+        let mut crudo = vec![0u8; buf.len() * 2];
+        self.lector
+            .read_exact(&mut crudo)
+            .with_context(|| format!("la captura {} se acabó: es más corta que lo que pide el barrido", self.ruta))?;
+        for (m, par) in buf.iter_mut().zip(crudo.chunks_exact(2)) {
+            *m = Complex32::new((par[0] as f32 - 127.5) / 127.5, (par[1] as f32 - 127.5) / 127.5);
+        }
+        Ok(())
+    }
+}
+
+// -------------------------------------------------------------------- radio
+
+#[cfg(feature = "soapy")]
+pub use radio::Soapy;
+
+#[cfg(feature = "soapy")]
+mod radio {
+    use super::FuenteIq;
+    use anyhow::{anyhow, bail, Result};
+    use num_complex::Complex32;
+    use soapysdr::Direction::Rx;
+
+    /// Receptor por SoapySDR. Solo abre flujo de recepción.
+    pub struct Soapy {
+        // El flujo va primero: Rust suelta los campos en orden y debe cerrarse antes que el equipo.
+        flujo: soapysdr::RxStream<Complex32>,
+        dev: soapysdr::Device,
+        tasa: f64,
+        descarte: Vec<Complex32>,
+        etiqueta: String,
+        ganancia_db: Option<f64>,
+    }
+
+    impl Soapy {
+        pub fn abrir(args: &str, tasa: f64, ganancia_db: Option<f64>, asentamiento_ms: f64) -> Result<Self> {
+            let dev = soapysdr::Device::new(args).map_err(|e| {
+                anyhow!(
+                    "SIN RADIO: no se pudo abrir «{args}» ({e}).\n  \
+                     · ¿Está conectado? Revisa con: lsusb | grep -i rtl\n  \
+                     · Si el kernel lo tomó como TV: sudo modprobe -r dvb_usb_rtl28xxu\n  \
+                     · Si otro programa lo tiene (rtl_433, dump1090, rtl_power), ciérralo"
+                )
+            })?;
+            dev.set_sample_rate(Rx, 0, tasa)?;
+            let real = dev.sample_rate(Rx, 0)?;
+            if (real - tasa).abs() > 1.0 {
+                bail!("el radio no acepta {tasa} muestras/s (dio {real}). Cambia radio.tasa_hz en bandas.toml");
+            }
+            match ganancia_db {
+                Some(g) => {
+                    dev.set_gain_mode(Rx, 0, false)?;
+                    dev.set_gain(Rx, 0, g)?;
+                }
+                None => dev.set_gain_mode(Rx, 0, true)?,
+            }
+            // Búferes chicos (16384 bytes = 4 ms a 2.048 MS/s). Con los de fábrica (~64 ms) el primer
+            // búfer tras resintonizar trae casi todo de la frecuencia ANTERIOR, y un descarte corto
+            // dejaba cada salto leyendo el espectro del salto previo (visto el 2026-11-28: el mismo
+            // contacto repetido un salto más arriba).
+            let mut flujo = dev.rx_stream_args::<Complex32, _>(&[0], "bufflen=16384,buffers=64")?;
+            flujo.activate(None)?;
+            let etiqueta = format!(
+                "{} / {}",
+                dev.driver_key().unwrap_or_default(),
+                dev.hardware_key().unwrap_or_default()
+            );
+            let n_descarte = ((asentamiento_ms / 1000.0) * tasa) as usize;
+            Ok(Soapy { dev, flujo, tasa, descarte: vec![Complex32::default(); n_descarte], etiqueta, ganancia_db })
+        }
+
+        /// Cuántos dB sube el ruido al pasar de la ganancia mínima a la máxima, en `hz`.
+        /// Un receptor sano sube varios dB aun sin antena; si no cambia, lo que entrega no viene
+        /// del sintonizador (PLL sin enganchar, equipo colgado) y cualquier barrido sería basura.
+        /// Deja la ganancia como estaba configurada.
+        pub fn respuesta_a_ganancia(&mut self, hz: f64) -> Result<f64> {
+            let rango = self.dev.gain_range(Rx, 0)?;
+            self.dev.set_gain_mode(Rx, 0, false)?;
+            let baja = self.potencia_con(rango.minimum, hz)?;
+            let alta = self.potencia_con(rango.maximum, hz)?;
+            eprintln!(
+                "receptor: ruido {baja:.1} dB con ganancia {:.1} y {alta:.1} dB con {:.1}",
+                rango.minimum, rango.maximum
+            );
+            match self.ganancia_db {
+                Some(g) => self.dev.set_gain(Rx, 0, g)?,
+                None => self.dev.set_gain_mode(Rx, 0, true)?,
+            }
+            Ok(alta - baja)
+        }
+
+        fn potencia_con(&mut self, ganancia: f64, hz: f64) -> Result<f64> {
+            self.dev.set_gain(Rx, 0, ganancia)?;
+            self.sintonizar(hz)?;
+            let mut buf = vec![Complex32::default(); 32768];
+            Self::leer_en(&mut self.flujo, &mut buf)?;
+            let n = buf.len() as f64;
+            let (mut mr, mut mi) = (0.0f64, 0.0f64);
+            for m in &buf {
+                mr += m.re as f64;
+                mi += m.im as f64;
+            }
+            let (mr, mi) = (mr / n, mi / n);
+            let pot: f64 = buf.iter().map(|m| (m.re as f64 - mr).powi(2) + (m.im as f64 - mi).powi(2)).sum::<f64>() / n;
+            Ok(10.0 * pot.max(1e-20).log10())
+        }
+
+        /// Tira lo que ya esté en la cola del receptor, sin esperar muestras nuevas.
+        fn vaciar(flujo: &mut soapysdr::RxStream<Complex32>) -> Result<()> {
+            let mut tiradero = [Complex32::default(); 8192];
+            for _ in 0..4096 {
+                match flujo.read(&mut [&mut tiradero[..]], 0) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.code == soapysdr::ErrorCode::Timeout => break,
+                    Err(e) if e.code == soapysdr::ErrorCode::Overflow => {}
+                    Err(e) => bail!("SIN RADIO: error leyendo del receptor ({e}). ¿Se desconectó?"),
+                }
+            }
+            Ok(())
+        }
+
+        fn leer_en(flujo: &mut soapysdr::RxStream<Complex32>, buf: &mut [Complex32]) -> Result<()> {
+            let mut hechas = 0;
+            let mut vacias = 0;
+            while hechas < buf.len() {
+                match flujo.read(&mut [&mut buf[hechas..]], 500_000) {
+                    Ok(0) => {
+                        vacias += 1;
+                        if vacias > 10 {
+                            bail!("SIN RADIO: el receptor dejó de entregar muestras. ¿Se desconectó?");
+                        }
+                    }
+                    Ok(n) => {
+                        hechas += n;
+                        vacias = 0;
+                    }
+                    // Desbordamiento: se perdieron muestras; para un espectro promediado no importa.
+                    Err(e) if e.code == soapysdr::ErrorCode::Overflow => {}
+                    Err(e) => bail!("SIN RADIO: error leyendo del receptor ({e}). ¿Se desconectó?"),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl FuenteIq for Soapy {
+        fn nombre(&self) -> String {
+            self.etiqueta.clone()
+        }
+        fn tasa(&self) -> f64 {
+            self.tasa
+        }
+        fn sintonizar(&mut self, hz: f64) -> Result<()> {
+            self.dev.set_frequency(Rx, 0, hz, ())?;
+            // Resintonizar tarda ~50 ms (medido) y mientras tanto el receptor sigue entregando
+            // muestras de la frecuencia anterior: se tira todo lo acumulado y después se espera
+            // el asentamiento con muestras ya nuevas.
+            Self::vaciar(&mut self.flujo)?;
+            if !self.descarte.is_empty() {
+                Self::leer_en(&mut self.flujo, &mut self.descarte)?;
+            }
+            Ok(())
+        }
+        fn leer(&mut self, buf: &mut [Complex32]) -> Result<()> {
+            Self::leer_en(&mut self.flujo, buf)
+        }
+    }
+}

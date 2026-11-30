@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>CENTRAL DOGMA</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="cabeza">
+  <div class="hex"><span id="numero">01</span></div>
+  <div class="titulos">
+    <h1 id="titulo">ESTADO</h1>
+    <span class="kanji" id="kanji" aria-hidden="true">状態</span>
+  </div>
+  <div class="marca">
+    <div class="nombre">CENTRAL DOGMA</div>
+    <div class="reloj"><span id="reloj">--:--:--</span> · SOLO LECTURA</div>
+  </div>
+</header>
+<div class="franja" id="franja"><span id="franja-texto"></span></div>
+<nav class="menu" id="menu" aria-label="Secciones">
+  <a href="#estado" data-vista="estado">01 ESTADO</a>
+  <a href="#contactos" data-vista="contactos">02 CONTACTOS</a>
+  <a href="#grabaciones" data-vista="grabaciones">03 GRABACIONES</a>
+  <a href="#anomalias" data-vista="anomalias">04 ANOMALÍAS</a>
+  <a href="#emisores" data-vista="emisores">05 EMISORES</a>
+  <a href="#ayuda" data-vista="ayuda">06 AYUDA</a>
+</nav>
+<main id="vista"><p class="tenue">cargando…</p></main>
+<noscript><p class="aviso">Esta página necesita JavaScript (se sirve desde el propio deck; no carga nada de internet).</p></noscript>
+<footer class="barra">
+  <div class="celda c-hora"><span class="rotulo">HORA</span><span class="valor" id="b-hora">—</span></div>
+  <div class="celda"><span class="rotulo">ESTADO</span><span class="valor" id="b-estado">—</span></div>
+  <div class="celda"><span class="rotulo">PLAN</span><span class="valor" id="b-plan">—</span></div>
+  <div class="celda"><span class="rotulo">FRECUENCIA</span><span class="valor" id="b-frecuencia">—</span></div>
+  <div class="celda"><span class="rotulo">VUELTA</span><span class="valor" id="b-vuelta">—</span></div>
+  <div class="celda"><span class="rotulo">SEÑALES</span><span class="valor" id="b-senales">—</span></div>
+  <div class="celda"><span class="rotulo">NUEVAS</span><span class="valor" id="b-nuevas">—</span></div>
+  <div class="celda"><span class="rotulo">GPS</span><span class="valor" id="b-gps">—</span></div>
+</footer>
+</body>
+</html>

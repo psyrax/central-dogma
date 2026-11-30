@@ -1,0 +1,17 @@
+# Seguro del teclado del cyberdeck (modo portátil). Servicio del usuario, sin root.
+# Instalar:   sh servicio/instalar-candado.sh
+# Quitar:     systemctl --user disable --now central-dogma-candado && rm ~/.config/systemd/user/central-dogma-candado.service
+[Unit]
+Description=central-dogma: seguro del teclado (Shift+Shift+Esc sostenidas 1.5 s)
+Documentation=file://%h/Code/central-dogma/servicio/central-dogma-candado.service
+
+[Service]
+ExecStart=%h/Code/central-dogma/target/release/dogma-candado correr \
+    --al-bloquear "%h/Code/central-dogma/servicio/luces_candado.py bloqueado" \
+    --al-desbloquear "%h/Code/central-dogma/servicio/luces_candado.py libre"
+# Si se cae, vuelve a arrancar LIBRE: un fallo nunca deja el teclado encerrado.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

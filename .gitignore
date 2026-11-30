@@ -1,0 +1,19 @@
+/target
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.iq
+*.env
+/capturas
+ajustes.toml
+ajustes.toml.tmp
+# Estado de las sesiones de agentes y sus worktrees
+/.claude/worktrees/
+# Salida de radio y de pruebas: nunca se versiona (puede traer datos captados del aire)
+*.sigmf-data
+*.sigmf-meta
+*.wav
+/capturas-prueba/
+/memoria/
+web.ficha

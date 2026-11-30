@@ -1,0 +1,264 @@
+# Planes de banda de central-dogma. Solo recepción.
+# Límites en MHz; paso (rejilla de canales) y resolución (ancho de bin deseado) en kHz.
+
+[radio]
+args = "driver=rtlsdr"
+tasa_hz = 2048000
+# Ganancia fija en dB. Con ganancia automática el piso de ruido se mueve entre saltos
+# y la detección pierde referencia; por eso va fija. Comentar la línea para automática.
+ganancia_db = 32.8
+# Tras resintonizar se vacía la cola del receptor y además se descarta este tiempo de muestras
+# nuevas. Medido el 2026-11-28 con el NESDR: los resultados no cambian entre 0 y 40 ms.
+asentamiento_ms = 5
+# Cristal del receptor: una portadora fija en un múltiplo de 14.4 MHz se anota como espuria suya.
+cristal_mhz = 28.8
+# Id USB del receptor, como lo muestra lsusb. Si el receptor se cae, dogma lo busca en el bus con
+# este id: si sigue ahí lo reinicia por USB (sin sudo); si ya no está, pide reconectarlo.
+# Sin la clave vale 0bda:2838 (RTL2832U). Vacío ("") = no mirar el bus, solo reabrir.
+usb_id = "0bda:2838"
+
+[deteccion]
+umbral_db = 10.0       # dB sobre el piso para abrir un contacto
+histeresis_db = 4.0    # el contacto se extiende mientras siga sobre (umbral - histeresis)
+percentil_piso = 25    # piso = este percentil de los bins del salto (25 aguanta bandas llenas)
+hueco_bins = 1         # bins bajo el umbral que se toleran dentro de un contacto
+promedios = 16         # mínimo de espectros promediados por salto
+integracion_ms = 10    # tiempo de escucha por salto; más tiempo = menos parpadeo, barrido más lento
+anular_dc = true       # tapa el pico de continua en el centro de cada salto
+
+# Al aparecer una señal en un canal sin grabación, dogma resintoniza, graba unos segundos de IQ,
+# mide su ancho real y guarda solo esa banda en SigMF (capturas/<plan>/<MHz>/). No demodula nada.
+# Para excluir un plan: grabar = false dentro de su [[plan]].
+[grabacion]
+activo = true
+segundos = 2.0         # duración de cada grabación
+max_por_vuelta = 3     # para que grabar no frene el barrido
+max_mb = 500           # tope de todo lo grabado; al llegar se deja de grabar y se avisa
+intentos = 3           # vueltas que se reintenta un canal cuya señal ya no estaba al resintonizar
+# directorio = "/ruta"  # por defecto: carpeta «capturas» junto a la base
+
+# Sonido de la señal fija (menú M, Enter; luego A). Siempre arranca apagado. No se graba.
+[audio]
+comando = "aplay -q -t raw -f S16_LE -r 48000 -c 1 -"   # recibe PCM de 16 bits, mono, 48 kHz
+volumen = 7            # de 0 a 10; en la pantalla se cambia con + y -
+# salida = ""          # vacío = la del sistema (el comando de arriba). Se elige en la pantalla AJUSTES
+#                      # (tecla C), que lo guarda en ajustes.toml; `dogma --salidas` lista las que hay.
+
+# Seguir sola (etapa 3 de «seguir»): tras barrer un plan con `seguir = true`, el receptor se queda en
+# el contacto más fuerte mientras haya señal y vuelve a barrer cuando calla. Apagado de fábrica: se
+# enciende en la pantalla (C, «SEGUIR CONTACTOS»), aquí, o con `dogma --seguir`.
+[seguir]
+activo = false
+confirmar_s = 1.5      # si no aparece en este tiempo tras resintonizar, era fugaz
+espera_s = 3.0         # silencio para darla por callada y volver a barrer
+max_s = 60             # tope de una estancia; lo que llega aquí sin callar se excluye por la sesión
+reposo_s = 120         # tras una fugaz, un tope o un salto (B), tiempo sin volver a ese canal
+max_por_plan = 2       # contactos que se atienden por barrido de un plan
+margen_db = 3.0        # solo se detiene en lo que rebasa el umbral por esto: a ras del umbral el ruido parpadea
+constante = 0.95       # fracción del tiempo presente para dar una señal por portadora constante
+
+# Anomalías: todo se compara contra la historia del propio plan.
+[anomalias]
+activo = true
+aprendizaje = 5        # barridos de un plan antes de dar por conocido lo que hay en él
+potencia_db = 10.0     # una señal conocida llega esto más fuerte que su máximo
+piso_db = 6.0          # el piso de ruido de un salto sube esto sobre su media
+presencia = 0.8        # fracción de barridos para considerar habitual una señal
+ausencia = 5           # barridos seguidos sin una señal habitual para avisar que falta
+margen_db = 3.0        # una señal nueva a ras del umbral se graba pero no se anuncia como anomalía
+
+# Frecuencias que nunca se reportan: portadoras fijas y espurias del propio receptor.
+# [[ignorada]]
+# mhz = 28.8
+# tolerancia_khz = 20
+# nota = "armónico del cristal del RTL2832U"
+
+[[plan]]
+nombre = "fm"
+titulo = "FM comercial"
+inicio_mhz = 88.0
+fin_mhz = 108.0
+paso_khz = 100
+resolucion_khz = 12.5
+modulacion = "wfm"
+prioridad = 5
+
+[[plan]]
+nombre = "aerea"
+titulo = "Banda aérea (AM)"
+inicio_mhz = 118.0
+fin_mhz = 137.0
+paso_khz = 25
+resolucion_khz = 6.25
+modulacion = "am"
+prioridad = 8
+seguir = true          # con «seguir» encendido, el escáner se detiene en sus contactos
+
+[[plan]]
+nombre = "2m"
+titulo = "Radioaficionados 2 m"
+inicio_mhz = 144.0
+fin_mhz = 148.0
+paso_khz = 12.5
+resolucion_khz = 3.125
+modulacion = "nfm"
+prioridad = 7
+seguir = true          # con «seguir» encendido, el escáner se detiene en sus contactos
+
+[[plan]]
+nombre = "marino"
+titulo = "VHF marino"
+inicio_mhz = 156.0
+fin_mhz = 162.05
+paso_khz = 25
+resolucion_khz = 6.25
+modulacion = "nfm"
+prioridad = 4
+seguir = true          # con «seguir» encendido, el escáner se detiene en sus contactos
+
+[[plan]]
+nombre = "70cm"
+titulo = "Radioaficionados 70 cm"
+inicio_mhz = 430.0
+fin_mhz = 450.0
+paso_khz = 12.5
+resolucion_khz = 3.125
+modulacion = "nfm"
+prioridad = 6
+seguir = true          # con «seguir» encendido, el escáner se detiene en sus contactos
+
+[[plan]]
+nombre = "433"
+titulo = "ISM 433 (sensores y controles)"
+inicio_mhz = 433.05
+fin_mhz = 434.79
+paso_khz = 25
+resolucion_khz = 6.25
+modulacion = "digital"
+prioridad = 9
+
+[[plan]]
+nombre = "frs"
+titulo = "FRS / GMRS"
+inicio_mhz = 462.5
+fin_mhz = 467.75
+paso_khz = 12.5
+resolucion_khz = 3.125
+modulacion = "nfm"
+prioridad = 7
+seguir = true          # con «seguir» encendido, el escáner se detiene en sus contactos
+
+[[plan]]
+nombre = "915"
+titulo = "ISM 902-928"
+inicio_mhz = 902.0
+fin_mhz = 928.0
+paso_khz = 100
+resolucion_khz = 25
+modulacion = "digital"
+prioridad = 5
+
+[[plan]]
+nombre = "adsb"
+titulo = "ADS-B 1090"
+inicio_mhz = 1089.0
+fin_mhz = 1091.0
+paso_khz = 1000
+resolucion_khz = 25
+modulacion = "digital"
+prioridad = 3
+
+[[plan]]
+nombre = "todo"
+titulo = "Todo el alcance (lento, de fondo)"
+inicio_mhz = 24.0
+fin_mhz = 1700.0
+paso_khz = 100
+resolucion_khz = 25
+modulacion = "desconocida"
+prioridad = 1
+fondo = true           # solo corre si se pide por nombre
+
+# ---------------------------------------------------------------------------------------------
+# Turnos de decodificador: cada tantas vueltas de barrido, dogma suelta el SDR y se lo presta a un
+# decodificador por un tiempo fijo. Solo se registra quién emitió, nunca el contenido.
+# formato: rtl433 | adsb | aprs
+
+[[turno]]
+nombre = "sensores-433"
+titulo = "Sensores y controles ISM 433.92"
+protocolo = "ism433"
+formato = "rtl433"
+comando = "rtl_433 -f 433.92M -M level -F json"
+frecuencia_mhz = 433.92
+segundos = 20
+cada = 2
+
+[[turno]]
+nombre = "sensores-915"
+titulo = "Sensores y medidores ISM 915"
+protocolo = "ism915"
+formato = "rtl433"
+comando = "rtl_433 -f 915M -M level -F json"
+frecuencia_mhz = 915.0
+segundos = 20
+cada = 4
+
+[[turno]]
+nombre = "adsb"
+titulo = "Aviones ADS-B 1090"
+protocolo = "adsb"
+formato = "adsb"
+comando = "rtl_adsb"
+frecuencia_mhz = 1090.0
+segundos = 20
+cada = 3
+
+[[turno]]
+nombre = "aprs"
+titulo = "APRS 144.390 (radioaficionados)"
+protocolo = "aprs"
+formato = "aprs"
+comando = "rtl_fm -f 144.39M -M fm -s 22050 -g 40 - | multimon-ng -q -t raw -a AFSK1200 -"
+frecuencia_mhz = 144.39
+segundos = 20
+cada = 5
+
+# ---------------------------------------------------------------------------------------------
+# Agente: la tecla T de la pantalla abre una terminal con Claude Code encima del muro (el barrido
+# sigue por debajo). Vacío = la tecla no hace nada.
+
+[agente]
+comando = "sh servicio/agente/abrir.sh"
+# panel = el muro se encoge y la terminal queda dentro de un marco suyo; completa = tapa el muro.
+modo = "panel"
+
+# ---------------------------------------------------------------------------------------------
+# Sondas: los radios que no son el SDR. Corren todo el tiempo, a la vez que el barrido, y se apagan
+# solas cuando dogma termina. Solo recepción y solo metadatos. Las rutas son relativas a donde se
+# corre dogma. formato: nmea | btmon | tcpdump
+
+[[sonda]]
+nombre = "gps"
+titulo = "GPS u-blox 8"
+protocolo = "gps"
+formato = "nmea"
+comando = "sondas/gps.sh"
+
+[[sonda]]
+nombre = "ble"
+titulo = "Bluetooth LE (escaneo pasivo, adaptador USB Actions)"
+protocolo = "ble"
+formato = "btmon"
+comando = "sudo -n sondas/ble.sh 10d7:b012"
+# Un teléfono cambia de dirección cada ~15 min y cada una es una fila que no vuelve. Las que rotan
+# y llevan estas horas sin verse salen de la base; queda su cuenta por día en la tabla depurados.
+# Las públicas y las aleatorias fijas no se borran nunca. 0 o sin la clave = no borrar nada.
+caduca_rotativas_h = 24
+
+[[sonda]]
+nombre = "wifi"
+titulo = "Wifi (balizas en modo monitor, RTL8812AU)"
+protocolo = "wifi"
+formato = "tcpdump"
+comando = "sudo -n sondas/wifi.sh wlan1"

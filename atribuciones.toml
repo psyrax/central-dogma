@@ -1,0 +1,284 @@
+# Atribución del espectro entre 24 y 1750 MHz (lo que alcanza el SDR), México / Región 2 de la UIT.
+# Es la referencia de «qué debería haber» en cada segmento para el directorio y las anomalías.
+#
+# OJO: escrito de conocimiento general del cuadro de atribución, redondeado y simplificado. Hay que
+# cotejarlo con el Cuadro Nacional de Atribución de Frecuencias (CNAF) vigente del IFT antes de
+# sacar conclusiones fuertes de una anomalía de «perfil».
+#
+# ancho_min_khz / ancho_max_khz: ancho de señal esperado. Si se traslapan segmentos gana el más angosto.
+
+[[segmento]]
+inicio_mhz = 24.0
+fin_mhz = 26.96
+servicio = "HF alta: fijo, móvil y radioaficionados (12 m)"
+
+[[segmento]]
+inicio_mhz = 26.96
+fin_mhz = 27.41
+servicio = "Banda ciudadana (CB)"
+ancho_max_khz = 10
+
+[[segmento]]
+inicio_mhz = 27.41
+fin_mhz = 28.0
+servicio = "Fijo y móvil"
+
+[[segmento]]
+inicio_mhz = 28.0
+fin_mhz = 29.7
+servicio = "Radioaficionados 10 m"
+ancho_max_khz = 20
+
+[[segmento]]
+inicio_mhz = 29.7
+fin_mhz = 50.0
+servicio = "Fijo y móvil VHF baja"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 50.0
+fin_mhz = 54.0
+servicio = "Radioaficionados 6 m"
+ancho_max_khz = 20
+
+[[segmento]]
+inicio_mhz = 54.0
+fin_mhz = 88.0
+servicio = "Televisión VHF baja (canales 2 a 6)"
+nota = "Entre 72 y 76 MHz hay fijo/móvil y radiobalizas aeronáuticas (75 MHz)"
+
+[[segmento]]
+inicio_mhz = 88.0
+fin_mhz = 108.0
+servicio = "Radiodifusión FM"
+ancho_min_khz = 100
+ancho_max_khz = 260
+
+[[segmento]]
+inicio_mhz = 108.0
+fin_mhz = 117.975
+servicio = "Radionavegación aeronáutica (VOR, ILS)"
+ancho_max_khz = 50
+
+[[segmento]]
+inicio_mhz = 117.975
+fin_mhz = 137.0
+servicio = "Móvil aeronáutico (voz AM)"
+nota = "121.5 MHz es la frecuencia de emergencia"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 137.0
+fin_mhz = 138.0
+servicio = "Satélites meteorológicos y de órbita baja (bajada)"
+ancho_max_khz = 60
+
+[[segmento]]
+inicio_mhz = 138.0
+fin_mhz = 144.0
+servicio = "Fijo y móvil"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 144.0
+fin_mhz = 148.0
+servicio = "Radioaficionados 2 m"
+nota = "144.390 MHz es APRS; 145.8–146 satélites"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 148.0
+fin_mhz = 156.0
+servicio = "Fijo y móvil terrestre VHF"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 156.0
+fin_mhz = 162.05
+servicio = "Móvil marítimo VHF"
+nota = "156.8 MHz es el canal 16 (socorro); 161.975 y 162.025 son AIS"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 162.05
+fin_mhz = 174.0
+servicio = "Fijo y móvil terrestre VHF"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 174.0
+fin_mhz = 216.0
+servicio = "Televisión VHF alta (canales 7 a 13)"
+nota = "TV digital ATSC: canales de 6 MHz, más anchos que la vista del receptor"
+
+[[segmento]]
+inicio_mhz = 216.0
+fin_mhz = 225.0
+servicio = "Fijo, móvil y radioaficionados 1.25 m"
+
+[[segmento]]
+inicio_mhz = 225.0
+fin_mhz = 400.0
+servicio = "Fijo y móvil, aeronáutico UHF (uso gubernamental)"
+nota = "243 MHz es emergencia aeronáutica militar"
+
+[[segmento]]
+inicio_mhz = 400.0
+fin_mhz = 406.0
+servicio = "Ayudas a la meteorología (radiosondas) y satélites"
+
+[[segmento]]
+inicio_mhz = 406.0
+fin_mhz = 406.1
+servicio = "Radiobalizas de emergencia por satélite (406 MHz)"
+nota = "Una señal aquí es una baliza de socorro activa o en prueba"
+ancho_max_khz = 10
+
+[[segmento]]
+inicio_mhz = 406.1
+fin_mhz = 430.0
+servicio = "Fijo y móvil terrestre UHF"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 430.0
+fin_mhz = 440.0
+servicio = "Radioaficionados 70 cm"
+nota = "433.05–434.79 MHz también es ISM: sensores y controles remotos"
+ancho_max_khz = 600
+
+[[segmento]]
+inicio_mhz = 440.0
+fin_mhz = 470.0
+servicio = "Fijo y móvil terrestre UHF"
+nota = "462–467 MHz: FRS/GMRS (radios de uso libre)"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 470.0
+fin_mhz = 608.0
+servicio = "Televisión digital UHF (canales 14 a 36)"
+nota = "ATSC: canales de 6 MHz, más anchos que la vista del receptor"
+
+[[segmento]]
+inicio_mhz = 608.0
+fin_mhz = 614.0
+servicio = "Radioastronomía (canal 37)"
+nota = "Debe estar vacío: cualquier señal aquí es rara"
+
+[[segmento]]
+inicio_mhz = 614.0
+fin_mhz = 698.0
+servicio = "Banda de 600 MHz (móvil de banda ancha)"
+
+[[segmento]]
+inicio_mhz = 698.0
+fin_mhz = 806.0
+servicio = "Banda de 700 MHz (LTE)"
+
+[[segmento]]
+inicio_mhz = 806.0
+fin_mhz = 824.0
+servicio = "Radio troncalizado y seguridad pública 800 MHz (subida)"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 824.0
+fin_mhz = 849.0
+servicio = "Celular 850 MHz (subida, de los teléfonos)"
+
+[[segmento]]
+inicio_mhz = 849.0
+fin_mhz = 851.0
+servicio = "Fijo y móvil"
+
+[[segmento]]
+inicio_mhz = 851.0
+fin_mhz = 869.0
+servicio = "Radio troncalizado y seguridad pública 800 MHz (bajada)"
+ancho_max_khz = 25
+
+[[segmento]]
+inicio_mhz = 869.0
+fin_mhz = 894.0
+servicio = "Celular 850 MHz (bajada, de las torres)"
+
+[[segmento]]
+inicio_mhz = 894.0
+fin_mhz = 902.0
+servicio = "Fijo y móvil"
+
+[[segmento]]
+inicio_mhz = 902.0
+fin_mhz = 928.0
+servicio = "ISM 915 MHz (sensores, medidores, LoRa, RFID)"
+ancho_max_khz = 600
+
+[[segmento]]
+inicio_mhz = 928.0
+fin_mhz = 960.0
+servicio = "Fijo, móvil y radiolocalizadores"
+nota = "929–932 MHz: localizadores (POCSAG/FLEX)"
+
+[[segmento]]
+inicio_mhz = 960.0
+fin_mhz = 1215.0
+servicio = "Radionavegación aeronáutica (DME, TACAN, radar secundario)"
+nota = "1030 MHz interrogación y 1090 MHz respuesta: transpondedores y ADS-B"
+
+[[segmento]]
+inicio_mhz = 1215.0
+fin_mhz = 1240.0
+servicio = "Radionavegación por satélite (GPS L2, GLONASS) y radar"
+
+[[segmento]]
+inicio_mhz = 1240.0
+fin_mhz = 1300.0
+servicio = "Radar y radioaficionados 23 cm"
+
+[[segmento]]
+inicio_mhz = 1300.0
+fin_mhz = 1400.0
+servicio = "Radar de vigilancia aérea"
+
+[[segmento]]
+inicio_mhz = 1400.0
+fin_mhz = 1427.0
+servicio = "Radioastronomía (línea del hidrógeno)"
+nota = "Banda pasiva: nadie debe transmitir aquí"
+
+[[segmento]]
+inicio_mhz = 1427.0
+fin_mhz = 1525.0
+servicio = "Fijo y móvil (telemetría)"
+
+[[segmento]]
+inicio_mhz = 1525.0
+fin_mhz = 1559.0
+servicio = "Móvil por satélite (bajada, Inmarsat)"
+
+[[segmento]]
+inicio_mhz = 1559.0
+fin_mhz = 1610.0
+servicio = "Radionavegación por satélite (GPS L1, Galileo, GLONASS)"
+nota = "Las señales de satélite están bajo el ruido: algo visible aquí es interferencia"
+
+[[segmento]]
+inicio_mhz = 1610.0
+fin_mhz = 1626.5
+servicio = "Móvil por satélite (Iridium, Globalstar)"
+
+[[segmento]]
+inicio_mhz = 1626.5
+fin_mhz = 1670.0
+servicio = "Móvil por satélite (subida) y ayudas a la meteorología"
+
+[[segmento]]
+inicio_mhz = 1670.0
+fin_mhz = 1710.0
+servicio = "Satélites meteorológicos (bajada) y radiosondas"
+
+[[segmento]]
+inicio_mhz = 1710.0
+fin_mhz = 1780.0
+servicio = "AWS 1.7/2.1 GHz (subida, de los teléfonos)"

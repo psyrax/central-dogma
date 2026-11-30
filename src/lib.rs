@@ -1,0 +1,33 @@
+//! central-dogma: escáner automático de radio. Solo recepción.
+
+pub mod ajustes;
+pub mod bandas;
+pub mod atribuciones;
+pub mod audio;
+pub mod barrido;
+pub mod candado;
+pub mod captura;
+pub mod catalogo;
+pub mod control;
+pub mod detector;
+pub mod directorio;
+pub mod dsp;
+pub mod fija;
+pub mod fuente;
+pub mod memoria;
+pub mod rds;
+pub mod recuperar;
+pub mod registro;
+pub mod seguimiento;
+pub mod seguir;
+pub mod sistema;
+pub mod sondas;
+pub mod tablero;
+pub mod turnos;
+pub mod tv;
+pub mod web;
+
+/// La pantalla (fase 2). Aparte porque arrastra la biblioteca gráfica:
+///   cargo build --release --features soapy,pantalla
+#[cfg(feature = "pantalla")]
+pub mod pantalla;

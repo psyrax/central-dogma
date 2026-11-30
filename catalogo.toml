@@ -1,0 +1,1120 @@
+# Señales conocidas en la Ciudad de México, para el menú de la pantalla (tecla M) y para nombrar contactos.
+# Solo recepción. Solo radiodifusión, aeronáutica pública, aficionados, satélites y radioayudas:
+# aquí NO van frecuencias de policía, seguridad ni empresas.
+# Investigado el 2026-11-28; fuentes y dudas en docs/CATALOGO-fuentes.md.
+# confirmada = true: se vio en una fuente pública ese día. Los nombres de marca de FM cambian seguido.
+
+[[grupo]]
+nombre = "fm"
+titulo = "FM comercial y pública"
+
+[[grupo.senal]]
+mhz = 88.1
+nombre = "Universal 88.1"
+indicativo = "XHRED"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 88.9
+nombre = "88.9 Noticias"
+indicativo = "XHM"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 89.7
+nombre = "Oye 89.7"
+indicativo = "XEOYE"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 90.5
+nombre = "Imagen Radio"
+indicativo = "XEDA"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 90.9
+nombre = "Ibero 90.9"
+indicativo = "XHUIA"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 91.3
+nombre = "Alfa 91.3"
+indicativo = "XHFAJ"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 92.1
+nombre = "Radio Disney"
+indicativo = "XHFO"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 92.9
+nombre = "La Ke Buena"
+indicativo = "XEQ"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 93.7
+nombre = "Joya 93.7"
+indicativo = "XEJP"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 94.1
+nombre = "UAM Radio"
+indicativo = "XHUAM"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 94.5
+nombre = "Opus 94 (IMER)"
+indicativo = "XHIMER"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 95.3
+nombre = "Amor 95.3"
+indicativo = "XHSH"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 95.7
+nombre = "Radio IPN"
+indicativo = "XHIPN"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 96.1
+nombre = "Radio UNAM"
+indicativo = "XEUN"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 96.5
+nombre = "Radio Educación Cultura 96.5"
+indicativo = "XHEP"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 96.9
+nombre = "W Radio"
+indicativo = "XEW"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 97.7
+nombre = "La Mejor FM"
+indicativo = "XERC"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 98.5
+nombre = "El Heraldo Radio"
+indicativo = "XHDL"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 99.3
+nombre = "Match 99.3"
+indicativo = "XHPOP"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 100.1
+nombre = "Stereo Cien"
+indicativo = "XHMM"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 100.9
+nombre = "Beat 100.9"
+indicativo = "XHSON"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 101.7
+nombre = "Los 40"
+indicativo = "XEX"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 102.5
+nombre = "MVS 102.5"
+indicativo = "XHMVS"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 103.3
+nombre = "Radio Fórmula 103.3"
+indicativo = "XERFR"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 104.1
+nombre = "Radio Fórmula 104.1"
+indicativo = "XEDF"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 104.9
+nombre = "Exa FM"
+indicativo = "XHEXA"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 105.3
+nombre = "Chilango Radio"
+indicativo = "XHINFO"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 105.7
+nombre = "Reactor 105.7 (IMER)"
+indicativo = "XHOF"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 106.5
+nombre = "Mix 106.5"
+indicativo = "XHDFM"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 106.9
+nombre = "Frecuencia (comunitaria)"
+indicativo = "XHSCCA"
+modulacion = "wfm"
+ancho_khz = 200
+nota = "Dudosa: WP-FM (la plantilla la marca «sin construir»"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 107.3
+nombre = "La Z 107.3"
+indicativo = "XEQR"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo.senal]]
+mhz = 107.9
+nombre = "Horizonte 107.9 (IMER)"
+indicativo = "XHIMR"
+modulacion = "wfm"
+ancho_khz = 200
+confirmada = true
+
+[[grupo]]
+nombre = "aerea"
+titulo = "Banda aérea: AICM, AIFA, Toluca"
+
+[[grupo.senal]]
+mhz = 118.0
+nombre = "Toluca Torre"
+indicativo = "Torre Toluca"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 118.1
+nombre = "AICM Torre (alterna)"
+indicativo = "Torre México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Dudosa: RR-MEX (contradice 118.150"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 118.15
+nombre = "AICM Torre"
+indicativo = "Torre México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 118.25
+nombre = "Santa Lucía Torre"
+indicativo = "Santa Lucía Torre"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 118.3
+nombre = "Santa Lucía Torre"
+indicativo = "Santa Lucía Torre"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 118.5
+nombre = "AIFA Torre"
+indicativo = "Felipe Ángeles Torre"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 118.55
+nombre = "AICM Torre"
+indicativo = "Torre México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 118.7
+nombre = "AICM Torre"
+indicativo = "Torre México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 118.9
+nombre = "Santa Lucía Torre"
+indicativo = "Santa Lucía Torre"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 119.0
+nombre = "Santa Lucía Aproximación"
+indicativo = "Santa Lucía Aproximación"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 119.1
+nombre = "Llegadas México"
+indicativo = "Llegadas México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 119.25
+nombre = "México Radar"
+indicativo = "México Radar"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 119.35
+nombre = "Toluca Aproximación"
+indicativo = "Aproximación Toluca"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 119.75
+nombre = "Aproximación México"
+indicativo = "Aproximación México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 120.5
+nombre = "Salidas México"
+indicativo = "Salidas México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 121.0
+nombre = "AICM Terrestre Sur"
+indicativo = "Terrestre México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 121.1
+nombre = "AICM Terrestre (alterna)"
+indicativo = "Terrestre México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Dudosa: RR-MEX (contradice 121.000"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 121.2
+nombre = "Aproximación México"
+indicativo = "Aproximación México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 121.4
+nombre = "Salidas México"
+indicativo = "Salidas México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 121.5
+nombre = "Emergencia aeronáutica"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 121.8
+nombre = "AIFA Terrestre"
+indicativo = "Santa Lucía Terrestre"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 121.85
+nombre = "AICM Terrestre Norte"
+indicativo = "Terrestre México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 121.9
+nombre = "AIFA Autorizaciones"
+indicativo = "Santa Lucía Autorizaciones"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 122.1
+nombre = "AICM Autorización"
+indicativo = "Autorización México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 122.3
+nombre = "Toluca Info de vuelo"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 122.6
+nombre = "Santa Lucía Información"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 122.8
+nombre = "AICM Guía en plataforma"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 126.87
+nombre = "AICM Información"
+indicativo = "Información México"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 127.65
+nombre = "AICM ATIS"
+indicativo = "Información México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 127.7
+nombre = "AIFA ATIS"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 127.8
+nombre = "Toluca ATIS"
+indicativo = "Información Toluca"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 128.85
+nombre = "Santa Lucía Aproximación"
+indicativo = "Santa Lucía Aproximación"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 129.1
+nombre = "Salidas México"
+indicativo = "Salidas México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 129.65
+nombre = "Llegadas México"
+indicativo = "Llegadas México"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 134.0
+nombre = "Toluca Terrestre/Autoriz."
+indicativo = "Terrestre Toluca"
+modulacion = "am"
+ancho_khz = 25
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo]]
+nombre = "vor"
+titulo = "Radioayudas VOR"
+
+[[grupo.senal]]
+mhz = 113.9
+nombre = "VOR Cuernavaca"
+indicativo = "CVJ"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 114.3
+nombre = "VOR Toluca"
+indicativo = "TLC"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 114.5
+nombre = "VOR Pasteje"
+indicativo = "PTJ"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 115.9
+nombre = "VOR México (en el AICM)"
+indicativo = "MEX"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo.senal]]
+mhz = 116.6
+nombre = "VOR Santa Lucía (AIFA)"
+indicativo = "SLM"
+modulacion = "am"
+ancho_khz = 25
+confirmada = true
+
+[[grupo]]
+nombre = "aficion"
+titulo = "Radioaficionados e ISS"
+
+[[grupo.senal]]
+mhz = 144.39
+nombre = "APRS (packet 1200 bd)"
+modulacion = "digital"
+ancho_khz = 12.5
+nota = "Digital (AFSK sobre NFM)."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 145.33
+nombre = "Rep. Villa Alpina (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 145.45
+nombre = "Rep. Tequexquinahuac (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 145.47
+nombre = "Rep. Ajusco (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 145.8
+nombre = "ISS voz (bajada)"
+indicativo = "NA1SS / RS0ISS"
+modulacion = "nfm"
+ancho_khz = 16
+confirmada = true
+
+[[grupo.senal]]
+mhz = 145.825
+nombre = "ISS packet/APRS"
+indicativo = "RS0ISS"
+modulacion = "digital"
+ancho_khz = 16
+nota = "Digital (AFSK sobre NFM)."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 146.52
+nombre = "Llamada simplex 2 m"
+modulacion = "nfm"
+ancho_khz = 16
+confirmada = true
+
+[[grupo.senal]]
+mhz = 146.64
+nombre = "Rep. Cerro Gordo (−, 103.5)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 146.76
+nombre = "Rep. Chichinautzin (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 146.79
+nombre = "Rep. Naucalpan (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 146.82
+nombre = "Rep. CDMX Sur (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 146.88
+nombre = "Rep. Chiquihuite (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 146.91
+nombre = "Rep. Ajusco (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 146.94
+nombre = "Rep. Altzomoni (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 147.0
+nombre = "Rep. Chichinautzin (+, 100)"
+indicativo = "XE1X"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 147.03
+nombre = "Rep. Tres Padres (+, 103.5)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 147.06
+nombre = "Rep. Chiquihuite (+600, 103.5)"
+indicativo = "XE1RCS"
+modulacion = "nfm"
+ancho_khz = 16
+confirmada = true
+
+[[grupo.senal]]
+mhz = 147.12
+nombre = "Rep. La Palma (+, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 147.15
+nombre = "Rep. Ajusco (+, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 147.39
+nombre = "Rep. XE1F (+600, 167.9)"
+indicativo = "XE1F"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 147.41
+nombre = "Nodo XE1LM (simplex, 100)"
+indicativo = "XE1LM"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: «currently down»"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 147.51
+nombre = "Nodo IRLP XE1VP (simplex)"
+indicativo = "XE1VP"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: «currently DOWN»"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 433.525
+nombre = "Rep. XE1F DMR (CC1)"
+indicativo = "XE1F"
+modulacion = "digital"
+ancho_khz = 12.5
+nota = "Digital (DMR). Dudosa: el dueño avisa que el dato puede no ser exacto"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 437.55
+nombre = "ISS SSTV (Robot36)"
+indicativo = "RS0ISS"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 437.8
+nombre = "ISS repetidora (bajada)"
+indicativo = "NA1SS"
+modulacion = "nfm"
+ancho_khz = 16
+confirmada = true
+
+[[grupo.senal]]
+mhz = 438.025
+nombre = "Rep. CDMX Sur 70 cm (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 438.05
+nombre = "Rep. XE1F 70 cm (Allstar)"
+indicativo = "XE1F"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Una sola fuente (agregador), sin cruce con el AIP."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 438.075
+nombre = "Rep. CDMX Sur 70 cm (−, 100)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 438.125
+nombre = "Rep. Chichinautzin 70 cm"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 438.2
+nombre = "Rep. Altzomoni 70 cm"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 438.25
+nombre = "Rep. La Palma 70 cm"
+indicativo = "XE1LUN"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 438.275
+nombre = "Rep. Ajusco 70 cm"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: lista de enero de 2001; candidata a comprobar con el escáner."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 446.0
+nombre = "Llamada simplex 70 cm (EE. UU.)"
+modulacion = "nfm"
+ancho_khz = 16
+nota = "Dudosa: llamada de 70 cm en EE. UU.; no confirmada en el plan de bandas de México."
+confirmada = false
+
+[[grupo]]
+nombre = "satelite"
+titulo = "Satélites e ISM"
+
+[[grupo.senal]]
+mhz = 137.1
+nombre = "Meteor-M N2-3 / N2-4 LRPT (alterna)"
+indicativo = "NORAD 57166 / 59051"
+modulacion = "digital"
+ancho_khz = 150
+nota = "Digital (QPSK/OQPSK 72k–80k)."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 137.9
+nombre = "Meteor-M N2-3 / N2-4 LRPT"
+indicativo = "NORAD 57166 / 59051"
+modulacion = "digital"
+ancho_khz = 150
+nota = "Digital (QPSK/OQPSK 72k–80k)."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 433.92
+nombre = "ISM 433 (sensores, controles)"
+modulacion = "digital"
+ancho_khz = 200
+nota = "Digital (OOK/FSK). Asignación conocida; no se consultó fuente."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 915.0
+nombre = "ISM 902–928 (LoRa, medidores)"
+modulacion = "digital"
+ancho_khz = 2000
+nota = "Digital (varias). Asignación conocida; no se consultó fuente."
+confirmada = false
+
+[[grupo.senal]]
+mhz = 1090.0
+nombre = "ADS-B / Modo S (aviones)"
+modulacion = "digital"
+ancho_khz = 2000
+nota = "Digital (PPM 1 Mbit/s). Asignación conocida; no se consultó fuente."
+confirmada = false
+
+[[grupo]]
+nombre = "tv"
+titulo = "Televisión digital (piloto ATSC)"
+
+[[grupo.senal]]
+mhz = 186.309
+nombre = "28.1 Canal 28 (RF 9, VHF)"
+indicativo = "XHCSBO"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 186 a 192 MHz; el receptor solo ve una parte. Digital 8VSB. Dudosa: WP-TV (social, baja potencia"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 198.309
+nombre = "20.1 TV UNAM (RF 11, VHF)"
+indicativo = "XHUNAM"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 198 a 204 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 210.309
+nombre = "19.1 sin marca (RF 13, VHF)"
+indicativo = "XHSCAG"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 210 a 216 MHz; el receptor solo ve una parte. Digital 8VSB. Dudosa: WP-TV (sin nombre de marca"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 476.309
+nombre = "4.1 N+ Foro (RF 15)"
+indicativo = "XHTV"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 476 a 482 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 488.309
+nombre = "26.1 sin marca (RF 17)"
+indicativo = "XHCSAA"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 488 a 494 MHz; el receptor solo ve una parte. Digital 8VSB. Dudosa: WP-TV (sin nombre de marca"
+confirmada = false
+
+[[grupo.senal]]
+mhz = 494.309
+nombre = "45.1 Canal del Congreso (RF 18)"
+indicativo = "XHHCU"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 494 a 500 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 512.309
+nombre = "21.1 Capital 21 (RF 21)"
+indicativo = "XHCDM"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 512 a 518 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 518.309
+nombre = "9.1 Nu9ve (RF 22)"
+indicativo = "XEQ"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 518 a 524 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 524.309
+nombre = "22.1 Canal 22 (RF 23)"
+indicativo = "XEIMT"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 524 a 530 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 530.309
+nombre = "7.1 Azteca 7 (RF 24)"
+indicativo = "XHIMT"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 530 a 536 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 536.309
+nombre = "1.1 Azteca Uno (RF 25)"
+indicativo = "XHDF"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 536 a 542 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 542.309
+nombre = "40.1 adn Noticias (RF 26)"
+indicativo = "XHTVM"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 542 a 548 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 548.309
+nombre = "6.1 Canal 6 Multimedios (RF 27)"
+indicativo = "XHTDMX"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 548 a 554 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 554.309
+nombre = "8.1 Heraldo TV (RF 28)"
+indicativo = "XHFAMX"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 554 a 560 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 560.309
+nombre = "3.1 Imagen TV (RF 29)"
+indicativo = "XHCTMX"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 560 a 566 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 566.309
+nombre = "14.1 Canal Catorce (RF 30)"
+indicativo = "XHSPR"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 566 a 572 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 572.309
+nombre = "5.1 Canal 5 (RF 31)"
+indicativo = "XHGC"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 572 a 578 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 578.309
+nombre = "2.1 Las Estrellas (RF 32)"
+indicativo = "XEW"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 578 a 584 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 584.309
+nombre = "11.1 Canal Once (RF 33)"
+indicativo = "XEIPN"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 584 a 590 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true
+
+[[grupo.senal]]
+mhz = 590.309
+nombre = "34.1 Mexiquense TV (RF 34)"
+indicativo = "XHPTP"
+modulacion = "digital"
+ancho_khz = 50
+nota = "Piloto ATSC (calculado). Canal de 590 a 596 MHz; el receptor solo ve una parte. Digital 8VSB."
+confirmada = true

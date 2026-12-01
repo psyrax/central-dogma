@@ -101,6 +101,8 @@ fn opciones(dir: &Path, base: &Path, capturas: &Path, ficha: Option<&str>) -> Op
         max_conexiones: 16,
         datos_de_vuelos: None,
         mapa: None,
+        ficha_control: None,
+        lanzador: None,
     }
 }
 
@@ -813,10 +815,10 @@ fn la_pagina_trae_la_vista_de_aviones_y_la_pinta_sin_html() {
     let (s, ..) = servidor("aviones-pagina", None);
     let a = s.direccion();
     let html = get(a, "/").texto();
-    assert!(html.contains("data-vista=\"aviones\">07 AVIONES") && html.contains("data-vista=\"ayuda\">09 AYUDA"), "la ayuda queda al final");
+    assert!(html.contains("data-vista=\"aviones\">07 AVIONES") && html.contains("data-vista=\"ayuda\">12 AYUDA"), "la ayuda queda al final");
     let js = get(a, "/app.js").texto();
     assert!(js.contains("/api/aviones") && js.contains("vistaAviones") && js.contains("/api/avion/${icao}") && js.contains("trazaAvion"));
-    assert!(js.contains("ayuda: ['09', 'AYUDA'"));
+    assert!(js.contains("ayuda: ['12', 'AYUDA'"));
     // La dirección solo se usa en una ruta si son seis dígitos hex.
     assert!(js.contains("const ICAO = /^[0-9A-F]{6}$/;") && js.contains("ICAO.test(argumento || '')"));
     for prohibido in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] {

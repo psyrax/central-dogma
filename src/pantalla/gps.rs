@@ -48,11 +48,7 @@ pub(super) fn sin_fix(l: &L, r: Rect, e: &Estado, p: &Posicion, ahora: Instant) 
     let d = l.panel(izq, "D-01", &format!("GPS / {}", l.l2("受信機", "RECEIVER")), AMBAR);
     let s = l.panel(sat, "D-03", &format!("SATÉLITES / {}", l.l2("衛星", "SATELLITES")), VERDE_MEDIO);
     // Qué pasa con la sonda, por si el receptor no dice nada: no hay, está caída o corre muda.
-    let sonda = match e.sondas.iter().find(|s| s.protocolo == "gps") {
-        None => "No hay sonda de GPS activa: revisa su [[sonda]] en bandas.toml.",
-        Some(s) if !s.corriendo && s.caidas > 0 => "La sonda de GPS está caída: revisa el puerto, el cable y que el receptor tenga corriente.",
-        Some(_) => "El GPS no ha mandado ninguna trama: revisa el puerto, el cable y que el receptor tenga corriente.",
-    };
+    let sonda = crate::sondas::aviso_sonda_gps(&e.sondas);
     // Todo se dibuja con el candado del detalle tomado: aquí dentro no se vuelve a tocar `p`.
     p.detalle(|g| {
         receptor(l, d, g, sonda, ahora);
@@ -65,25 +61,14 @@ pub(super) fn sin_fix(l: &L, r: Rect, e: &Estado, p: &Posicion, ahora: Instant) 
 }
 
 /// Lo que se sabe en una frase: por qué no hay posición y si vale la pena esperar.
+/// (El texto lo arma `DetalleGps::diagnostico`, que también usa la API.)
 fn diagnostico(g: &DetalleGps, sonda: &str, ahora: Instant) -> (String, Color32) {
-    if g.tramas == 0 {
-        return (sonda.to_string(), ROJO);
-    }
-    if !g.hablando(ahora) {
-        let hace_s = g.ultima.map_or(0, |t| ahora.saturating_duration_since(t).as_secs() as i64);
-        return (format!("El GPS dejó de mandar tramas hace {}: revisa el puerto y la sonda.", hace(hace_s)), ROJO);
-    }
-    let con_senal = g.satelites(ahora).filter(|s| s.senal_db.is_some()).count();
-    let (mut texto, color) = match g.a_la_vista(ahora) {
-        None => ("El receptor manda tramas pero todavía no dice qué satélites ve.".to_string(), VERDE),
-        Some(0) => ("El receptor responde pero no oye ningún satélite: es la antena o el lugar, no cuestión de esperar.".to_string(), AMBAR),
-        Some(n) if con_senal == 0 => (format!("Tiene {n} satélites en su lista pero no oye a ninguno: es la antena o el lugar."), AMBAR),
-        Some(n) if con_senal < 4 => (format!("Oye {con_senal} de {n} satélites: necesita al menos cuatro con buena señal. Busca cielo abierto."), AMBAR),
-        Some(n) => (format!("Oye {con_senal} de {n} satélites: está calculando la posición; a cielo abierto es cuestión de esperar."), VERDE),
+    let (texto, gravedad) = g.diagnostico(sonda, ahora);
+    let color = match gravedad {
+        crate::sondas::Gravedad::Bien => VERDE,
+        crate::sondas::Gravedad::Aviso => AMBAR,
+        crate::sondas::Gravedad::Falla => ROJO,
     };
-    if g.fecha_creible() == Some(false) {
-        texto.push_str(" Arrancó en frío (cree que es otra época): el primer fix tarda más.");
-    }
     (texto, color)
 }
 

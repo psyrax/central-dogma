@@ -4,7 +4,9 @@
 //!
 //! El camino: IQ → canal de la estación → discriminador de FM (la señal compuesta, «MPX») →
 //! bajar los 57 kHz a cero → recuperar la portadora y el reloj de bits → bloques de 26 bits con
-//! su comprobación → grupos. Se trabaja sobre unos segundos ya capturados, no en vivo.
+//! su comprobación → grupos. Sirve sobre unos segundos ya capturados (`escuchar`, `--rds`) y en
+//! vivo sobre el mismo flujo que ya se demodula de la señal fija (`Vivo`): ahí no hay otra
+//! captura ni otro uso del receptor.
 
 use crate::fuente::FuenteIq;
 use anyhow::Result;
@@ -316,6 +318,14 @@ pub struct Lectura {
     pub pty: Option<u8>,
     /// Texto, hasta donde llegó (las partes que faltan quedan en blanco).
     pub rt: Option<String>,
+    /// El último texto que llegó entero (todas sus partes hasta el fin de texto), si alguno.
+    pub rt_completo: Option<String>,
+    /// La bandera A/B del texto en curso: cambia cuando la estación manda un texto nuevo.
+    pub rt_ab: Option<char>,
+    /// La hora que manda la estación (grupo 4A), ya legible, si llegó.
+    pub ct: Option<String>,
+    /// Frecuencias alternativas de la misma estación (grupo 0A), en MHz.
+    pub af_mhz: Vec<f64>,
     /// Grupos en los que al menos el bloque B llegó bien.
     pub grupos: usize,
     pub bloques_buenos: usize,
@@ -339,12 +349,23 @@ impl Lectura {
     }
 }
 
-/// Arma los grupos a partir de los bits. Primero busca en qué bit empiezan los grupos (donde más
-/// veces cuadran A, B, C y D seguidos) y luego aprovecha cada bloque que llegue bien.
-pub fn grupos_de_bits(bits: &[bool]) -> Lectura {
-    let mut lectura = Lectura::default();
+/// Los cuatro bloques de un grupo ya alineado. `None` = ese bloque no pasó su comprobación.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Bloques {
+    pub a: Option<u16>,
+    pub b: Option<u16>,
+    pub c: Option<u16>,
+    /// El bloque C llegó con el desplazamiento de C' (grupos versión B: repite el PI).
+    pub c_prima: bool,
+    pub d: Option<u16>,
+}
+
+/// Parte los bits en grupos. Primero busca en qué bit empiezan los grupos (donde más veces
+/// cuadran A, B, C y D seguidos) y luego entrega cada grupo con los bloques que llegaron bien.
+/// Sin un solo grupo completo no entrega nada: con ruido puro no se inventa.
+pub fn alinear(bits: &[bool]) -> Vec<Bloques> {
     if bits.len() < 104 {
-        return lectura;
+        return Vec::new();
     }
     // Tipo de bloque en cada posición, con una ventana deslizante de 26 bits.
     let mut tipos = vec![None; bits.len() - 25];
@@ -364,84 +385,327 @@ pub fn grupos_de_bits(bits: &[bool]) -> Lectura {
     }
     let (fase, completos) = votos.iter().enumerate().max_by_key(|(_, v)| **v).map(|(f, v)| (f, *v)).unwrap_or((0, 0));
     if completos == 0 {
-        return lectura;
+        return Vec::new();
     }
-
-    let mut pis: BTreeMap<u16, usize> = BTreeMap::new();
-    let mut ptys: BTreeMap<u8, usize> = BTreeMap::new();
-    let mut ps = [None::<[u8; 2]>; 4];
-    let mut rt = [None::<u8>; 64];
-    let mut rt_bandera = None;
-    let mut rt_fin = 64;
+    let dato = |t: Option<(char, u32)>| t.map(|(_, p)| (p >> 10) as u16);
+    let mut grupos = Vec::with_capacity(tipos.len() / 104 + 1);
     let mut i = fase;
     while i + 78 < tipos.len() {
-        let dato = |t: Option<(char, u32)>| t.map(|(_, p)| (p >> 10) as u16);
-        let (a, b, c, d) = (dato(es(i, &['A'])), dato(es(i + 26, &['B'])), es(i + 52, &['C', 'c']), dato(es(i + 78, &['D'])));
-        lectura.bloques += 4;
-        lectura.bloques_buenos += [a.is_some(), b.is_some(), c.is_some(), d.is_some()].iter().filter(|x| **x).count();
+        let c = es(i + 52, &['C', 'c']);
+        grupos.push(Bloques { a: dato(es(i, &['A'])), b: dato(es(i + 26, &['B'])), c: dato(c), c_prima: c.is_some_and(|(t, _)| t == 'c'), d: dato(es(i + 78, &['D'])) });
         i += 104;
-        if let Some(pi) = a {
-            *pis.entry(pi).or_default() += 1;
+    }
+    grupos
+}
+
+/// La fecha de un día juliano modificado (el que manda el grupo 4A), según el anexo G de la norma.
+pub fn fecha_mjd(mjd: u32) -> Option<(i32, u32, u32)> {
+    let mjd = mjd as f64;
+    let y1 = ((mjd - 15078.2) / 365.25).floor();
+    let m1 = ((mjd - 14956.1 - (y1 * 365.25).floor()) / 30.6001).floor();
+    let dia = mjd - 14956.0 - (y1 * 365.25).floor() - (m1 * 30.6001).floor();
+    let k = if m1 == 14.0 || m1 == 15.0 { 1.0 } else { 0.0 };
+    let (anio, mes) = (y1 + k + 1900.0, m1 - 1.0 - k * 12.0);
+    ((2000.0..2100.0).contains(&anio) && (1.0..=12.0).contains(&mes) && (1.0..=31.0).contains(&dia)).then_some((anio as i32, mes as u32, dia as u32))
+}
+
+/// Frecuencias alternativas que se guardan como mucho (la norma permite 25).
+pub const MAX_AF: usize = 25;
+
+/// Junta lo que va llegando de una estación, grupo por grupo. Sirve igual para unos segundos ya
+/// grabados (`grupos_de_bits`) que para el flujo en vivo de la señal fija (`Vivo`).
+#[derive(Debug, Clone)]
+pub struct Acumulador {
+    pis: BTreeMap<u16, usize>,
+    ptys: BTreeMap<u8, usize>,
+    ps: [Option<[u8; 2]>; 4],
+    rt: [Option<u8>; 64],
+    rt_bandera: Option<bool>,
+    rt_fin: usize,
+    /// El texto en curso es de versión B (32 caracteres como mucho).
+    rt_corto: bool,
+    rt_completo: Option<String>,
+    ct: Option<String>,
+    /// En centenas de kHz (875 = 87.5 MHz).
+    af: std::collections::BTreeSet<u16>,
+    grupos: usize,
+    bloques_buenos: usize,
+    bloques: usize,
+    tipos: BTreeMap<String, usize>,
+}
+
+impl Default for Acumulador {
+    fn default() -> Self {
+        Acumulador {
+            pis: BTreeMap::new(),
+            ptys: BTreeMap::new(),
+            ps: [None; 4],
+            rt: [None; 64],
+            rt_bandera: None,
+            rt_fin: 64,
+            rt_corto: false,
+            rt_completo: None,
+            ct: None,
+            af: Default::default(),
+            grupos: 0,
+            bloques_buenos: 0,
+            bloques: 0,
+            tipos: BTreeMap::new(),
         }
-        let Some(b) = b else { continue };
-        lectura.grupos += 1;
+    }
+}
+
+impl Acumulador {
+    pub fn grupo(&mut self, g: &Bloques) {
+        self.bloques += 4;
+        self.bloques_buenos += [g.a.is_some(), g.b.is_some(), g.c.is_some(), g.d.is_some()].iter().filter(|x| **x).count();
+        if let Some(pi) = g.a {
+            *self.pis.entry(pi).or_default() += 1;
+        }
+        let Some(b) = g.b else { return };
+        self.grupos += 1;
         let (tipo, version_b) = (b >> 12, b & 0x800 != 0);
-        *lectura.tipos.entry(format!("{tipo}{}", if version_b { 'B' } else { 'A' })).or_default() += 1;
-        *ptys.entry(((b >> 5) & 0x1F) as u8).or_default() += 1;
+        *self.tipos.entry(format!("{tipo}{}", if version_b { 'B' } else { 'A' })).or_default() += 1;
+        *self.ptys.entry(((b >> 5) & 0x1F) as u8).or_default() += 1;
         // En la versión B el bloque C repite el PI.
-        if let (true, Some(('c', p))) = (version_b, c) {
-            *pis.entry((p >> 10) as u16).or_default() += 1;
+        if let (true, true, Some(p)) = (version_b, g.c_prima, g.c) {
+            *self.pis.entry(p).or_default() += 1;
         }
-        let c = dato(c);
+        let c = if g.c_prima { None } else { g.c };
         match (tipo, version_b) {
             (0, _) => {
-                if let Some(d) = d {
-                    ps[(b & 3) as usize] = Some(d.to_be_bytes());
+                if let Some(d) = g.d {
+                    self.ps[(b & 3) as usize] = Some(d.to_be_bytes());
                 }
-            }
-            (2, _) => {
-                let bandera = b & 0x10 != 0;
-                if rt_bandera != Some(bandera) {
-                    // Cambió el texto: lo anterior ya no vale.
-                    rt = [None; 64];
-                    rt_fin = 64;
-                    rt_bandera = Some(bandera);
-                }
-                let parte = (b & 0xF) as usize;
-                let mut poner = |pos: usize, palabra: Option<u16>| {
-                    if let Some(p) = palabra {
-                        for (k, byte) in p.to_be_bytes().into_iter().enumerate() {
-                            if byte == 0x0D {
-                                rt_fin = rt_fin.min(pos + k);
-                            }
-                            rt[pos + k] = Some(byte);
+                // Versión A: el bloque C trae dos frecuencias alternativas (códigos 1 a 204).
+                if let (false, Some(c)) = (version_b, c) {
+                    for codigo in c.to_be_bytes() {
+                        if (1..=204).contains(&codigo) && self.af.len() < MAX_AF {
+                            self.af.insert(875 + codigo as u16);
                         }
                     }
-                };
-                if version_b {
-                    poner(parte * 2, d);
-                } else {
-                    poner(parte * 4, c);
-                    poner(parte * 4 + 2, d);
+                }
+            }
+            (2, _) => self.texto(b, version_b, c, g.d),
+            (4, false) => {
+                if let (Some(c), Some(d)) = (c, g.d) {
+                    self.hora(b, c, d);
                 }
             }
             _ => {}
         }
     }
-    let mas_votado = |m: &BTreeMap<u16, usize>| m.iter().max_by_key(|(_, v)| **v).map(|(k, _)| *k);
-    lectura.pi = mas_votado(&pis);
-    lectura.pty = ptys.iter().max_by_key(|(_, v)| **v).map(|(k, _)| *k);
-    if ps.iter().all(|p| p.is_some()) {
-        lectura.ps = Some(ps.iter().flatten().flatten().map(|b| caracter(*b)).collect());
-    }
-    if rt.iter().any(|c| c.is_some()) {
-        let texto: String = rt[..rt_fin].iter().map(|c| c.map_or(' ', caracter)).collect();
-        let texto = texto.trim_end().to_string();
-        if !texto.trim().is_empty() {
-            lectura.rt = Some(texto);
+
+    fn texto(&mut self, b: u16, version_b: bool, c: Option<u16>, d: Option<u16>) {
+        let bandera = b & 0x10 != 0;
+        if self.rt_bandera != Some(bandera) || self.rt_corto != version_b {
+            // Cambió el texto: lo anterior ya no vale.
+            self.rt = [None; 64];
+            self.rt_fin = 64;
+            self.rt_bandera = Some(bandera);
+            self.rt_corto = version_b;
+        }
+        let parte = (b & 0xF) as usize;
+        let mut poner = |pos: usize, palabra: Option<u16>| {
+            if let Some(p) = palabra {
+                for (k, byte) in p.to_be_bytes().into_iter().enumerate() {
+                    if byte == 0x0D {
+                        self.rt_fin = self.rt_fin.min(pos + k);
+                    }
+                    self.rt[pos + k] = Some(byte);
+                }
+            }
+        };
+        if version_b {
+            poner(parte * 2, d);
+        } else {
+            poner(parte * 4, c);
+            poner(parte * 4 + 2, d);
+        }
+        // ¿Ya llegó entero? Todas sus partes hasta el fin de texto (o hasta el tope).
+        let fin = self.rt_fin.min(if self.rt_corto { 32 } else { 64 });
+        if fin > 0 && self.rt[..fin].iter().all(|c| c.is_some()) {
+            let texto: String = self.rt[..fin].iter().map(|c| c.map_or(' ', caracter)).collect();
+            let texto = texto.trim().to_string();
+            if !texto.is_empty() {
+                self.rt_completo = Some(texto);
+            }
         }
     }
-    lectura
+
+    /// Grupo 4A: día juliano modificado, hora y minuto en UTC y el desfase local en medias horas.
+    fn hora(&mut self, b: u16, c: u16, d: u16) {
+        let mjd = ((b as u32 & 3) << 15) | (c as u32 >> 1);
+        let hora = ((c & 1) << 4) | (d >> 12);
+        let minuto = (d >> 6) & 0x3F;
+        let medias = (d & 0x1F) as i32;
+        let signo = if d & 0x20 != 0 { '-' } else { '+' };
+        if hora > 23 || minuto > 59 || medias > 28 {
+            return;
+        }
+        if let Some((anio, mes, dia)) = fecha_mjd(mjd) {
+            self.ct = Some(format!("{anio:04}-{mes:02}-{dia:02} {hora:02}:{minuto:02} UTC (local UTC{signo}{:02}:{:02})", medias / 2, (medias % 2) * 30));
+        }
+    }
+
+    pub fn lectura(&self) -> Lectura {
+        let mas_votado = |m: &BTreeMap<u16, usize>| m.iter().max_by_key(|(_, v)| **v).map(|(k, _)| *k);
+        let ps = self.ps.iter().all(|p| p.is_some()).then(|| self.ps.iter().flatten().flatten().map(|b| caracter(*b)).collect());
+        let rt = if self.rt.iter().any(|c| c.is_some()) {
+            let texto: String = self.rt[..self.rt_fin].iter().map(|c| c.map_or(' ', caracter)).collect();
+            let texto = texto.trim_end().to_string();
+            (!texto.trim().is_empty()).then_some(texto)
+        } else {
+            None
+        };
+        Lectura {
+            pi: mas_votado(&self.pis),
+            ps,
+            pty: self.ptys.iter().max_by_key(|(_, v)| **v).map(|(k, _)| *k),
+            rt,
+            rt_completo: self.rt_completo.clone(),
+            rt_ab: self.rt_bandera.map(|b| if b { 'B' } else { 'A' }),
+            ct: self.ct.clone(),
+            af_mhz: self.af.iter().map(|f| *f as f64 / 10.0).collect(),
+            grupos: self.grupos,
+            bloques_buenos: self.bloques_buenos,
+            bloques: self.bloques,
+            tipos: self.tipos.clone(),
+        }
+    }
+}
+
+/// Arma la lectura de una estación a partir de sus bits (unos segundos ya capturados).
+pub fn grupos_de_bits(bits: &[bool]) -> Lectura {
+    let mut a = Acumulador::default();
+    for g in alinear(bits) {
+        a.grupo(&g);
+    }
+    a.lectura()
+}
+
+// ------------------------------------------------------------------ en vivo
+
+/// Cada cuánto se decodifica lo que llegó de la señal compuesta en vivo. Con dos segundos caben
+/// unos 22 grupos: alcanza para el nombre y para avanzar el texto.
+pub const TRAMO_S: f64 = 2.0;
+/// Tramos con los que se calcula la calidad en vivo (~10 s).
+const TRAMOS_CALIDAD: usize = 5;
+
+/// El RDS de la estación en la que el receptor está quieto, decodificado del mismo flujo que ya
+/// se demodula para el sonido: se le va dando la señal compuesta y cada `TRAMO_S` segundos
+/// decodifica lo juntado y lo suma a lo que ya sabía de la estación.
+pub struct Vivo {
+    tasa_mpx: f64,
+    pendiente: Vec<f32>,
+    acumulador: Acumulador,
+    calidades: std::collections::VecDeque<(usize, usize)>,
+    pub tramos: u64,
+}
+
+impl Vivo {
+    pub fn nuevo(tasa_mpx: f64) -> Vivo {
+        Vivo { tasa_mpx, pendiente: Vec::new(), acumulador: Acumulador::default(), calidades: Default::default(), tramos: 0 }
+    }
+
+    /// Agrega señal compuesta (radianes por muestra, a `tasa_mpx`). Devuelve `true` si se cerró
+    /// un tramo y hay lectura nueva.
+    pub fn alimentar(&mut self, mpx: &[f32]) -> bool {
+        self.pendiente.extend_from_slice(mpx);
+        if (self.pendiente.len() as f64) < TRAMO_S * self.tasa_mpx {
+            return false;
+        }
+        let (buenos, total) = (self.acumulador.bloques_buenos, self.acumulador.bloques);
+        for g in alinear(&bits_de_mpx(&self.pendiente, self.tasa_mpx)) {
+            self.acumulador.grupo(&g);
+        }
+        self.pendiente.clear();
+        // Un tramo sin un solo grupo alineado cuenta como todo perdido: la calidad cae.
+        let esperados = 4 * (TRAMO_S * BITS_POR_SEGUNDO / 104.0) as usize;
+        let total = (self.acumulador.bloques - total).max(esperados);
+        self.calidades.push_back((self.acumulador.bloques_buenos - buenos, total));
+        while self.calidades.len() > TRAMOS_CALIDAD {
+            self.calidades.pop_front();
+        }
+        self.tramos += 1;
+        true
+    }
+
+    /// Lo que se sabe de la estación. Los bloques (y con ellos `calidad()`) son los de los
+    /// últimos tramos, no los de toda la estancia.
+    pub fn lectura(&self) -> Lectura {
+        let mut l = self.acumulador.lectura();
+        let (buenos, total) = self.calidades.iter().fold((0, 0), |(b, t), (x, y)| (b + x, t + y));
+        l.bloques_buenos = buenos;
+        l.bloques = total;
+        l
+    }
+}
+
+// ------------------------------------------------------------- para probar
+
+/// Un ciclo de grupos de una estación inventada: cuatro 0A con el nombre y los 2A del texto.
+/// Lo usa la fuente sintética (`dogma --sintetico 98.5:30:rds`) para probar sin radio; no se
+/// transmite nada.
+pub fn ciclo_de_prueba(pi: u16, pty: u16, ps: &[u8; 8], rt: &[u8]) -> Vec<bool> {
+    let bloque = |dato: u16, desplazamiento: u32| ((dato as u32) << 10) | (comprobacion(dato) ^ desplazamiento);
+    let grupo = |b: u16, c: u16, d: u16| -> Vec<bool> {
+        [bloque(pi, 0x0FC), bloque(b, 0x198), bloque(c, 0x168), bloque(d, 0x1B4)].iter().flat_map(|p| (0..26).rev().map(move |i| p >> i & 1 == 1)).collect()
+    };
+    let mut texto = rt.iter().copied().take(63).collect::<Vec<_>>();
+    texto.push(0x0D);
+    while texto.len() % 4 != 0 {
+        texto.push(b' ');
+    }
+    let mut ciclo = Vec::new();
+    for s in 0..4u16 {
+        ciclo.extend(grupo(pty << 5 | s, 0xE0E0, u16::from_be_bytes([ps[2 * s as usize], ps[2 * s as usize + 1]])));
+    }
+    for (s, cuatro) in texto.chunks(4).enumerate() {
+        ciclo.extend(grupo(2 << 12 | pty << 5 | s as u16, u16::from_be_bytes([cuatro[0], cuatro[1]]), u16::from_be_bytes([cuatro[2], cuatro[3]])));
+    }
+    ciclo
+}
+
+/// La banda de FM de radiodifusión, donde hay RDS (MHz).
+pub const BANDA_FM_MHZ: (f64, f64) = (87.5, 108.0);
+
+/// ¿Puede haber RDS en esta frecuencia?
+pub fn en_banda_fm(hz: f64) -> bool {
+    (BANDA_FM_MHZ.0 * 1e6 - 50e3..=BANDA_FM_MHZ.1 * 1e6 + 50e3).contains(&hz)
+}
+
+/// La clave con la que se guarda una estación: su frecuencia redondeada a 100 kHz, en Hz.
+pub fn clave_hz(hz: f64) -> i64 {
+    ((hz / 1e5).round() * 1e5) as i64
+}
+
+/// El RDS en vivo de la señal fija, como se publica en el tablero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnVivo {
+    /// La frecuencia de la señal fija.
+    pub hz: f64,
+    pub lectura: Lectura,
+    /// Desde cuándo (hora Unix) se lee algo de esta estación.
+    pub desde: i64,
+    /// Cuándo llegó el último grupo bueno.
+    pub ultima: i64,
+}
+
+impl EnVivo {
+    /// Hay algo que mostrar: el código de la estación o su nombre.
+    pub fn hay_algo(&self) -> bool {
+        self.lectura.pi.is_some() || self.lectura.ps.is_some()
+    }
+}
+
+/// Topes de largo del texto RDS que viaja a las interfaces (el de la norma; nada más largo es RDS).
+pub const MAX_PS: usize = 8;
+pub const MAX_RT: usize = 64;
+
+/// Un texto del aire listo para mostrar: sin caracteres de control y con su tope.
+pub fn del_aire(texto: &str, tope: usize) -> String {
+    texto.chars().map(|c| if c.is_control() { ' ' } else { c }).take(tope).collect::<String>().trim().to_string()
 }
 
 // ---------------------------------------------------------------- con radio

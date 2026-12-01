@@ -47,11 +47,47 @@ pub struct Sintetica {
     amplitud_ruido: f64,
     /// (periodo en segundos, fracción encendida): los emisores transmiten a ráfagas.
     pulsos: Option<(f64, f64)>,
+    /// Estaciones de FM de radiodifusión con RDS (para probar el RDS en vivo sin radio).
+    con_rds: Vec<EstacionRds>,
+}
+
+/// Una estación de FM inventada: tono de 1 kHz, piloto de 19 kHz y la subportadora de 57 kHz
+/// con un ciclo de grupos RDS que se repite. Solo existe dentro de la fuente sintética.
+#[derive(Debug, Clone)]
+pub struct EstacionRds {
+    pub hz: f64,
+    pub db: f64,
+    /// Signo de cada bit ya con la codificación diferencial (un 1 cambia el signo).
+    signos: Vec<f64>,
+    fase: f64,
+}
+
+impl EstacionRds {
+    /// `bits`: un ciclo de grupos (p. ej. `rds::ciclo_de_prueba`).
+    pub fn nueva(hz: f64, db: f64, bits: &[bool]) -> Self {
+        let mut signo = 1.0;
+        let signos = bits
+            .iter()
+            .map(|b| {
+                if *b {
+                    signo = -signo;
+                }
+                signo
+            })
+            .collect();
+        EstacionRds { hz, db, signos, fase: 0.0 }
+    }
 }
 
 impl Sintetica {
     pub fn nueva(tasa: f64, emisores: Vec<Emisor>, semilla: u64) -> Self {
-        Sintetica { tasa, centro: 0.0, emisores, t: 0, rng: semilla.max(1), ruido: true, amplitud_ruido: 1.0, pulsos: None }
+        Sintetica { tasa, centro: 0.0, emisores, t: 0, rng: semilla.max(1), ruido: true, amplitud_ruido: 1.0, pulsos: None, con_rds: Vec::new() }
+    }
+
+    /// Agrega una estación de FM con RDS.
+    pub fn con_rds(mut self, e: EstacionRds) -> Self {
+        self.con_rds.push(e);
+        self
     }
 
     /// Sube o baja el ruido de fondo estos dB respecto a la potencia 1.
@@ -78,7 +114,7 @@ impl Sintetica {
 
 impl FuenteIq for Sintetica {
     fn nombre(&self) -> String {
-        format!("sintética ({} emisores)", self.emisores.len())
+        format!("sintética ({} emisores)", self.emisores.len() + self.con_rds.len())
     }
     fn tasa(&self) -> f64 {
         self.tasa
@@ -117,6 +153,21 @@ impl FuenteIq for Sintetica {
                 }
                 re += amp * fase.cos();
                 im += amp * fase.sin();
+            }
+            for e in self.con_rds.iter_mut() {
+                let off = e.hz - self.centro;
+                if off.abs() >= self.tasa / 2.0 || e.signos.is_empty() {
+                    continue;
+                }
+                // Cada bit (1187.5 por segundo) va en dos mitades de signo contrario.
+                let medio = (seg * crate::rds::BITS_POR_SEGUNDO * 2.0) as usize;
+                let signo = e.signos[(medio / 2) % e.signos.len()] * if medio % 2 == 0 { 1.0 } else { -1.0 };
+                let mpx = 0.35 * (TAU * 1000.0 * seg).sin() + 0.09 * (TAU * 19_000.0 * seg).sin() + 0.04 * signo * (TAU * 57_000.0 * seg).sin();
+                e.fase = (e.fase + TAU * 75_000.0 * mpx / self.tasa) % TAU;
+                let angulo = TAU * off * seg + e.fase;
+                let amp = 10f64.powf(e.db / 20.0);
+                re += amp * angulo.cos();
+                im += amp * angulo.sin();
             }
             *m = Complex32::new(re as f32, im as f32);
             self.t += 1;

@@ -471,6 +471,67 @@ impl DetalleGps {
     pub fn crudas(&self) -> impl DoubleEndedIterator<Item = (&str, bool)> + ExactSizeIterator {
         self.crudas.iter().map(|(l, bien)| (l.as_str(), *bien))
     }
+
+    /// Lo que se sabe en una frase cuando no hay posición: por qué y si vale la pena esperar.
+    /// `sonda` es lo que se dice si el receptor no ha mandado nada (ver [`aviso_sonda_gps`]).
+    /// La usan el muro (POSICIÓN) y la API (`GET /api/v1/gps`).
+    pub fn diagnostico(&self, sonda: &str, ahora: Instant) -> (String, Gravedad) {
+        if self.tramas == 0 {
+            return (sonda.to_string(), Gravedad::Falla);
+        }
+        if !self.hablando(ahora) {
+            let hace_s = self.ultima.map_or(0, |t| ahora.saturating_duration_since(t).as_secs());
+            return (format!("El GPS dejó de mandar tramas hace {}: revisa el puerto y la sonda.", hace_texto(hace_s)), Gravedad::Falla);
+        }
+        let con_senal = self.satelites(ahora).filter(|s| s.senal_db.is_some()).count();
+        let (mut texto, gravedad) = match self.a_la_vista(ahora) {
+            None => ("El receptor manda tramas pero todavía no dice qué satélites ve.".to_string(), Gravedad::Bien),
+            Some(0) => ("El receptor responde pero no oye ningún satélite: es la antena o el lugar, no cuestión de esperar.".to_string(), Gravedad::Aviso),
+            Some(n) if con_senal == 0 => (format!("Tiene {n} satélites en su lista pero no oye a ninguno: es la antena o el lugar."), Gravedad::Aviso),
+            Some(n) if con_senal < 4 => (format!("Oye {con_senal} de {n} satélites: necesita al menos cuatro con buena señal. Busca cielo abierto."), Gravedad::Aviso),
+            Some(n) => (format!("Oye {con_senal} de {n} satélites: está calculando la posición; a cielo abierto es cuestión de esperar."), Gravedad::Bien),
+        };
+        if self.fecha_creible() == Some(false) {
+            texto.push_str(" Arrancó en frío (cree que es otra época): el primer fix tarda más.");
+        }
+        (texto, gravedad)
+    }
+}
+
+/// Qué tan grave es lo que dice un diagnóstico: el muro lo pinta verde, ámbar o rojo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gravedad {
+    Bien,
+    Aviso,
+    Falla,
+}
+
+impl Gravedad {
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Gravedad::Bien => "bien",
+            Gravedad::Aviso => "aviso",
+            Gravedad::Falla => "falla",
+        }
+    }
+}
+
+/// «45 s», «3 min», «2 h»: lo mismo que dice el muro.
+pub fn hace_texto(seg: u64) -> String {
+    match seg {
+        s if s < 90 => format!("{s} s"),
+        s if s < 5400 => format!("{} min", s / 60),
+        s => format!("{} h", s / 3600),
+    }
+}
+
+/// Qué pasa con la sonda de GPS, por si el receptor no dice nada: no hay, está caída o corre muda.
+pub fn aviso_sonda_gps(sondas: &[crate::tablero::EstadoSonda]) -> &'static str {
+    match sondas.iter().find(|s| s.protocolo == "gps") {
+        None => "No hay sonda de GPS activa: revisa su [[sonda]] en bandas.toml.",
+        Some(s) if !s.corriendo && s.caidas > 0 => "La sonda de GPS está caída: revisa el puerto, el cable y que el receptor tenga corriente.",
+        Some(_) => "El GPS no ha mandado ninguna trama: revisa el puerto, el cable y que el receptor tenga corriente.",
+    }
 }
 
 // ------------------------------------------------------------- analizadores
@@ -790,6 +851,20 @@ impl Sondas {
             let _ = h.join();
         }
         self.resumen()
+    }
+}
+
+/// Soltar las sondas también las apaga y espera a que suelten sus radios. Sin esto, cuando el
+/// motor salía por un error (el radio que no abre al arrancar) y el vigía lo volvía a lanzar, las
+/// sondas viejas seguían vivas: la de GPS se quedaba con el puerto y su candado, la nueva salía con
+/// «ya hay otra sonda» y el tablero, que miraba la nueva, decía «gps: caída» aunque el receptor
+/// hablara (visto en terminal-dogma el 2026-12-01).
+impl Drop for Sondas {
+    fn drop(&mut self) {
+        self.parar.store(true, Ordering::Relaxed);
+        for h in self.hilos.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 

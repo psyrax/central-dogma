@@ -118,6 +118,11 @@ pub struct Demodulador {
     banda: Vec<Complex32>,
     tmp: Vec<f32>,
     son: Vec<f32>,
+    /// Tasa a la que se demodula (la de la señal compuesta en FM ancha).
+    tasa_demod: f64,
+    /// La señal compuesta tal como sale del discriminador (radianes por muestra, antes del
+    /// deénfasis), si se pidió con `con_mpx`: de ahí se lee el RDS sin otra captura.
+    mpx: Option<Vec<f32>>,
 }
 
 impl Demodulador {
@@ -157,7 +162,27 @@ impl Demodulador {
             banda: Vec::new(),
             tmp: Vec::new(),
             son: Vec::new(),
+            tasa_demod,
+            mpx: None,
         }
+    }
+
+    /// Guarda además la señal compuesta para leer el RDS (solo en FM ancha; en lo demás no hace nada).
+    pub fn con_mpx(mut self) -> Self {
+        if self.modo == Modo::Wfm {
+            self.mpx = Some(Vec::new());
+        }
+        self
+    }
+
+    /// Tasa de la señal compuesta que entrega `tomar_mpx`.
+    pub fn tasa_mpx(&self) -> f64 {
+        self.tasa_demod
+    }
+
+    /// La señal compuesta juntada desde la última vez (vacía si no se pidió con `con_mpx`).
+    pub fn tomar_mpx(&mut self) -> Vec<f32> {
+        self.mpx.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Demodula un bloque. `volumen` de 0 a 10. Con `silencio` salen ceros (se conserva el ritmo
@@ -194,6 +219,9 @@ impl Demodulador {
                 for m in &self.banda {
                     let giro = (*m * self.anterior.conj()).arg();
                     self.anterior = *m;
+                    if let Some(mpx) = &mut self.mpx {
+                        mpx.push(giro);
+                    }
                     self.suave += self.alfa * (giro * self.escala_fm - self.suave);
                     self.tmp.push(self.suave);
                 }

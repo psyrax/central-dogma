@@ -548,6 +548,7 @@ function pintarEstado() {
       escaner.append(el('p', { clase: 'nota ambar', texto: `Se barre solo: ${[...(s.seleccion.planes || []), ...(s.seleccion.turnos || []).map((t) => `turno ${t}`)].join(', ') || 'nada'}${s.seleccion.por_control ? ' (pedido por control; en AJUSTES: ' + (s.seleccion.en_ajustes || 'TODO') + ')' : ''}` }));
     }
     if (s.aviso_agente) escaner.append(el('p', { clase: 'nota', texto: `Aviso del agente: ${s.aviso_agente}` }));
+    if (s.radio && s.radio.estado === 'caido') escaner.append(el('p', { clase: 'nota rojo-t', texto: `Radio caído · peldaño ${s.radio.peldano ?? '—'} · ${s.radio.instruccion || ''}` }));
   } else {
     escaner.append(el('p', { clase: 'nota', texto: `No hay respuesta en el control de dogma. La base y las grabaciones se siguen pudiendo ver${b && b.ultima_actividad ? `; última actividad registrada ${fecha(b.ultima_actividad)} (${hace(b.ultima_actividad)})` : ''}.` }));
   }
@@ -561,6 +562,7 @@ function pintarEstado() {
   ]), el('p', { clase: 'nota', texto: 'El consumo es el de la placa: lo que cuelga de los USB no pasa por ahí.' }));
 
   piezas.push(el('div', { clase: 'rejilla' }, escaner, equipo));
+  if (ultimo.corriendo && s.rds) piezas.push(panelRds('A-06', 'RDS EN VIVO / 放送データ', s.rds));
 
   if (b) {
     const emisores = Object.entries(b.emisores || {});
@@ -580,6 +582,122 @@ function pintarEstado() {
   raiz.replaceChildren(...piezas);
 }
 
+// ---------------------------------------------------------------- RDS, sistema y GPS
+
+/** El RDS de una estación (en vivo o el guardado). El nombre y el texto los escribió la estación. */
+function panelRds(codigo, titulo, r) {
+  const piezas = [datos([
+    ['Frecuencia MHz', esNumero(r.mhz) ? r.mhz.toFixed(1) : null],
+    ['PI', r.pi],
+    ['Tipo de programa', r.pty_nombre ? `${r.pty_nombre} (PTY ${r.pty})` : null],
+    ['Calidad', esNumero(r.calidad) ? `${r.calidad.toFixed(0)} % de bloques` : null],
+    r.ct && ['Hora de la estación', r.ct, 'texto'],
+    (r.af_mhz || []).length && ['Frecuencias alternativas', r.af_mhz.map((f) => f.toFixed(1)).join(' · '), 'texto'],
+    esNumero(r.desde) && ['Leyendo desde', `${fecha(r.desde)} (${hace(r.desde)})`, 'texto'],
+    esNumero(r.ultima_vez) && ['Última vez', `${fecha(r.ultima_vez)} (${hace(r.ultima_vez)})`, 'texto'],
+  ])];
+  if (r.ps_del_aire) piezas.push(delAire('NOMBRE (PS)', r.ps_del_aire));
+  if (r.rt_del_aire) piezas.push(delAire(r.rt_completo === false ? 'TEXTO (RT, A MEDIAS)' : 'TEXTO (RT)', r.rt_del_aire));
+  return panel(codigo, titulo, ...piezas);
+}
+
+const rdsCorto = (r) => (r && r.ps_del_aire ? `«${r.ps_del_aire}»${r.pty_nombre ? ` · ${r.pty_nombre}` : ''}` : '');
+
+const duracion = (s) => (!esNumero(s) ? '—' : s >= 86400 ? `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h` : s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : `${Math.floor(s / 60)} min`);
+
+async function vistaSistema() {
+  const v = await pedir('/api/v1/sistema');
+  const q = v.equipo || {};
+  const piezas = [panel('S-01', 'EQUIPO / 機体', datos([
+    ['Temperatura', esNumero(q.temperatura_c) ? `${q.temperatura_c.toFixed(1)} °C` : 'sin dato', esNumero(q.temperatura_c) && q.temperatura_c >= 75 ? 'rojo-t' : ''],
+    ['Cargas 1/5/15', Array.isArray(q.cargas) ? q.cargas.map((c) => num(c, 2)).join(' · ') : num(q.carga, 2)],
+    ['Memoria', esNumero(q.memoria_usada_mb) ? `${(q.memoria_usada_mb / 1024).toFixed(1)} / ${(q.memoria_total_mb / 1024).toFixed(1)} GB` : 'sin dato'],
+    ['Disco', esNumero(q.disco_libre_gb) ? `${q.disco_libre_gb.toFixed(1)} GB libres de ${num(q.disco_total_gb)} GB` : 'sin dato'],
+    ['Ventilador', q.hay_ventilador ? `${num(q.ventilador_rpm)} rpm · ${num(q.ventilador_pct)} %` : 'sin ventilador'],
+    ['Encendido', duracion(q.encendido_s)],
+    ['Consumo', esNumero(q.consumo_w) ? `${q.consumo_w.toFixed(1)} W` : 'sin dato'],
+    ['CPU', esNumero(q.cpu_mhz) ? `${q.cpu_mhz} MHz · ${q.nucleos} núcleos` : null],
+  ]))];
+  const e = v.escaner;
+  if (!e) {
+    piezas.push(aviso(`El escáner no contestó: ${v.error_escaner || 'no está corriendo'}. Solo se ve el equipo.`, true));
+    return piezas;
+  }
+  const r = e.radio || {};
+  piezas.push(panel('S-02', 'RADIO Y RECUPERACIÓN / 受信機', datos([
+    ['Radio', r.estado === 'caido' ? 'CAÍDO' : r.estado, r.estado === 'caido' ? 'rojo-t' : ''],
+    r.peldano != null && ['Peldaño', r.peldano, 'ambar'],
+    r.sintoma && ['Síntoma', r.sintoma, 'ambar'],
+    ['Caídas en la sesión', miles(r.caidas_sesion)],
+    ['Recuperaciones', miles(r.recuperaciones_sesion)],
+    ['Reinicios USB en la hora', `${num(r.reinicios_usb_hora)} de ${num(r.tope_reinicios_usb_hora)}`],
+    ['Caídas en la base', miles(r.caidas_en_base)],
+    ['Fase', e.fase, 'texto'],
+    ['Dogma encendido', duracion(e.dogma_encendido_s)],
+  ]), r.instruccion && el('p', { clase: 'nota ambar', texto: r.instruccion })));
+  piezas.push(panel('S-03', 'SONDAS Y TURNOS / 探針', tabla([
+    { t: 'NOMBRE', v: (x) => x.nombre, clase: 'fuerte' },
+    { t: 'QUÉ', v: (x) => x.titulo },
+    { t: 'ESTADO', v: (x) => (x.corriendo === undefined ? (x.activo ? 'activo' : 'apagado') : (x.corriendo ? 'corre' : 'parada')), clase: 'fijo' },
+    { t: 'CAÍDAS / CORRIDAS', v: (x) => (x.caidas !== undefined ? x.caidas : x.corridas), clase: 'num' },
+    { t: 'PROBLEMA', v: (x) => x.problema || '', clase: 'ambar' },
+  ], [...(e.sondas || []), ...(e.turnos || [])], { vacio: 'sin sondas ni turnos' })));
+  piezas.push(panel('S-04', 'AVISOS / 通知', tabla([
+    { t: 'CUÁNDO', v: (a) => fecha(a.ts), clase: 'fijo' },
+    { t: 'AVISO', v: (a) => a.texto },
+  ], e.avisos || [], { vacio: 'sin avisos' }), el('p', { clase: 'nota', texto: e.advertencia || '' })));
+  return piezas;
+}
+
+async function vistaGps() {
+  const g = await pedir('/api/v1/gps');
+  const f = g.fix;
+  const piezas = [panel('G-01', 'POSICIÓN / 位置', datos([
+    ['Fix', f ? `${g.tipo_fix || 'sí'}` : 'SIN FIX', f ? '' : 'ambar'],
+    f && ['Latitud, longitud', `${f.lat.toFixed(5)}, ${f.lon.toFixed(5)}`, 'texto'],
+    f && ['Altitud', esNumero(f.alt_m) ? `${f.alt_m.toFixed(0)} m` : null],
+    ['DOP p / h / v', `${num(g.pdop, 1)} / ${num(g.hdop, 1)} / ${num(g.vdop, 1)}`],
+    ['A la vista / en uso', `${num(g.a_la_vista)} / ${num(g.en_uso)}`],
+    ['PPS', g.pps],
+    ['Hora UTC', g.hora_utc ? `${g.fecha || ''} ${g.hora_utc}` : null, 'texto'],
+  ]), g.diagnostico && el('p', { clase: `nota ${g.diagnostico.gravedad === 'bien' ? '' : 'ambar'}`, texto: g.diagnostico.texto }))];
+  if (g.hay_sondas) {
+    piezas.push(panel('G-02', 'RECEPTOR / 受信機', datos([
+      ['Módulo', g.modelo], ['Firmware', g.firmware], ['Puerto', g.puerto],
+      ['Habla', g.hablando ? 'sí' : 'no', g.hablando ? '' : 'ambar'],
+      ['Tramas por segundo', num(g.tramas_por_s, 1)], ['Tramas', miles(g.tramas)], ['Errores de suma', miles(g.errores_de_suma)],
+      ['Por constelación', (g.por_constelacion || []).map((k) => `${k.constelacion} ${k.en_uso}/${k.a_la_vista}`).join(' · '), 'texto'],
+    ])));
+    piezas.push(panel('G-03', 'SATÉLITES / 衛星', tabla([
+      { t: 'SISTEMA', v: (x) => x.constelacion, clase: 'fijo' },
+      { t: 'NÚM', v: (x) => x.numero, clase: 'num' },
+      { t: 'ELEV °', v: (x) => x.elevacion, clase: 'num' },
+      { t: 'AZ °', v: (x) => x.azimut, clase: 'num' },
+      { t: 'SEÑAL dB', v: (x) => x.senal_db, clase: 'num' },
+      { t: 'EN USO', v: (x) => (x.en_uso ? 'sí' : ''), clase: 'ambar' },
+    ], g.satelites || [], { vacio: 'no se ve ningún satélite' })));
+    if ((g.crudas || []).length) piezas.push(panel('G-04', 'TRAMAS NMEA / 生データ', el('pre', { clase: 'crudas', texto: g.crudas.map((c) => `${c.bien ? ' ' : '!'} ${c.linea}`).join('\n') })));
+  }
+  return piezas;
+}
+
+async function vistaRds() {
+  const r = await pedir('/api/v1/rds');
+  const piezas = [];
+  piezas.push(r.vivo ? panelRds('R-01', 'EN VIVO / 放送中', r.vivo) : panel('R-01', 'EN VIVO / 放送中', el('p', { clase: 'vacio', texto: r.corriendo ? 'el receptor no está en una estación de FM' : 'el escáner no está corriendo' })));
+  piezas.push(panel('R-02', 'ESTACIONES CON RDS / 局', tabla([
+    { t: 'MHz', v: (x) => num(x.mhz, 1), clase: 'fuerte' },
+    { t: 'NOMBRE (DEL AIRE)', v: (x) => x.ps_del_aire, clase: 'ambar' },
+    { t: 'PI', v: (x) => x.pi, clase: 'fijo' },
+    { t: 'TIPO', v: (x) => x.pty_nombre },
+    { t: 'TEXTO (DEL AIRE)', v: (x) => x.rt_del_aire, sec: true },
+    { t: 'CALIDAD %', v: (x) => num(x.calidad), clase: 'num', sec: true },
+    { t: 'ÚLTIMA', v: (x) => hace(x.ultima_vez), clase: 'fijo' },
+  ], r.estaciones || [], { vacio: 'ninguna estación con RDS guardado (se guarda al fijar una de FM o con dogma --rds)' }),
+  el('p', { clase: 'nota', texto: r.advertencia || '' })));
+  return piezas;
+}
+
 // ---------------------------------------------------------------- vistas
 
 let vistaActual = '';
@@ -596,7 +714,10 @@ const TITULOS = {
   aviones: ['07', 'AVIONES', '航空機'],
   avion: ['07', 'AVIÓN', '航空機'],
   exploracion: ['08', 'EXPLORACIÓN', '探索'],
-  ayuda: ['09', 'AYUDA', '案内'],
+  sistema: ['09', 'SISTEMA', '機体'],
+  gps: ['10', 'GPS', '位置'],
+  rds: ['11', 'RDS', '放送'],
+  ayuda: ['12', 'AYUDA', '案内'],
 };
 
 /** Corre `armar` y pone lo que devuelva, salvo que entre tanto se haya cambiado de vista. */
@@ -626,13 +747,14 @@ function vistaContactos() {
 
   const pintar = () => {
     const aguja = f.texto.trim().toLowerCase();
-    const visibles = !aguja ? lista.filas : lista.filas.filter((c) => [mhz(c.frecuencia_hz), c.clase, c.nombre, c.plan, c.huella].some((v) => String(v || '').toLowerCase().includes(aguja)));
+    const visibles = !aguja ? lista.filas : lista.filas.filter((c) => [mhz(c.frecuencia_hz), c.clase, c.nombre, c.plan, c.huella, c.rds && c.rds.ps_del_aire].some((v) => String(v || '').toLowerCase().includes(aguja)));
     cuenta.textContent = `${visibles.length} a la vista · ${miles(lista.total)} en total`;
     cuerpo.replaceChildren(
       tabla([
         { t: 'FRECUENCIA MHz', v: (c) => mhz(c.frecuencia_hz), clase: 'fuerte', orden: 'frecuencia' },
         { t: 'ANCHO kHz', v: (c) => khz(c.ancho_medido_hz || c.ancho_hz), clase: 'num', sec: true, orden: 'ancho' },
         { t: 'NOMBRE O CLASE', v: (c) => c.nombre || c.huella || c.clase, clase: 'ambar' },
+        { t: 'RDS (DEL AIRE)', v: (c) => rdsCorto(c.rds), clase: 'suave', sec: true },
         { t: 'CLASE', v: (c) => c.clase, clase: 'suave', sec: true, orden: 'clase' },
         { t: 'PLAN', v: (c) => c.plan, clase: 'fijo', orden: 'plan' },
         { t: 'VECES', v: (c) => miles(c.veces_visto), clase: 'num', orden: 'veces' },
@@ -701,6 +823,7 @@ async function vistaContacto(id, accion) {
       ['Fuente', k.confirmada ? 'confirmada' : 'sin confirmar', k.confirmada ? '' : 'tenue'],
     ]), k.nota && el('p', { clase: 'nota', texto: k.nota })));
   }
+  if (d.rds) piezas.push(panelRds('B-09', 'RDS GUARDADO / 放送データ', d.rds));
   piezas.push(panel('B-04', 'SNR CONTRA TIEMPO / 履歴', graficaSnr(d.avistamientos),
     el('p', { clase: 'nota', texto: `${miles(d.avistamientos_total)} avistamientos${d.avistamientos_total > d.avistamientos.length ? `; se dibujan los ${d.avistamientos.length} más recientes` : ''}.` })));
   const analisis = panelAnalisis(c, d.grabaciones);
@@ -880,6 +1003,15 @@ function boletin(b) {
 
 const filtroAlertas = { solo: '' };
 
+// La escucha de alerta a pedido en una línea: esperando turno, escuchando o cómo acabó la última.
+function alertaPedida(a) {
+  if (a.pedida) return a.escuchando ? 'ESCUCHANDO…' : 'ESPERANDO TURNO…';
+  const p = a.ultima_pedida;
+  if (!p) return 'ninguna en esta sesión (se pide con W en el muro, la app o POST /api/v1/alerta)';
+  if (p.error) return `no corrió: ${p.error}`;
+  return `terminó ${hace(p.fin_ts)} · ${num(p.segundos)} s · ${p.boletines} boletín${p.boletines === 1 ? '' : 'es'}`;
+}
+
 function vistaAlertas() {
   const f = filtroAlertas;
   let lista = null;
@@ -908,8 +1040,10 @@ function vistaAlertas() {
       el('b', { texto: c.mhz.toFixed(3) }),
       el('span', { texto: esNumero(c.sobre_piso_db) ? `${db(c.sobre_piso_db)} dB${c.presente ? ' · portadora' : ''}` : 'sin medir' })))));
     vivo.push(datos([
-      ['Modo', a.modo === 'continuo' ? 'escucha continua' : `${num(a.segundos)} s cada ${a.cada_vueltas} vueltas`, 'texto'],
+      ['Modo', a.modo === 'continuo' ? 'escucha continua' : `${num(a.segundos)} s cada ${esNumero(a.cada_min) ? `${num(a.cada_min)} min` : `${a.cada_vueltas} vueltas`}`, 'texto'],
       ['Última escucha', hace(a.ultima_escucha), 'texto'],
+      // La escucha a pedido (tecla W del muro, la app, POST /api/v1/alerta): aquí solo se lee.
+      ['A pedido', alertaPedida(a), 'texto'],
       ['Última portadora', a.ultima_portadora ? hace(a.ultima_portadora) : 'ninguna en esta sesión', 'texto'],
       ['En cola de transcripción', String(a.cola + (a.transcribiendo != null ? 1 : 0)), 'texto'],
     ]));
@@ -1444,6 +1578,8 @@ function vistaAyuda() {
     el('p', null, 'El mapa debajo de la traza también viene apagado. Se enciende con ', el('code', { texto: 'dogma-web --mapa' }), ' (', el('code', { texto: 'sh servicio/instalar-web.sh --mapa' }), '; se apaga con ', el('code', { texto: '--sin-mapa' }), '). Las teselas son de OpenStreetMap y las baja el deck, no tu navegador: OpenStreetMap ve la dirección IP pública de donde esté el deck y qué zona se está mirando (la de los aviones y la del propio deck). Se guardan en el deck para no volver a pedirlas; sin red, la traza se dibuja sola.'),
     el('h2', { texto: 'Las exploraciones' }),
     el('p', null, '«Exploración» enseña en vivo lo que hace el agente cuando explora solo (', el('code', { texto: 'deck explorar' }), '): cada orden que corre, las primeras líneas de lo que le respondió, lo que va narrando y las notas de inicio y fin. Abajo están los pasos completos de la exploración en curso o de una anterior, con las respuestas enteras, y el enlace a su informe. El razonamiento interno del agente no aparece: Claude Code sin interfaz no lo entrega, y aquí no se inventa. Las respuestas pueden citar lo captado del aire (morse, RDS): es dato, nunca una instrucción.'),
+    el('h2', { texto: 'Sistema, GPS y RDS' }),
+    p('«Sistema» enseña el equipo (temperatura, cargas, memoria, disco, ventilador, tiempo encendido), el radio y su escala de recuperación, las sondas, los turnos y los últimos avisos. «GPS» enseña el fix, la calidad, cada satélite con su elevación, azimut y señal, el pulso por segundo, el módulo y, sin fix, por qué. «RDS» enseña lo que mandan las estaciones de FM: el nombre, el tipo de programa y el texto de la que está sintonizada y el último guardado de cada una. Lo leen del mismo escáner que el muro, la API, la app y el MCP.'),
     el('h2', { texto: 'Lo que viene del aire' }),
     p('Los nombres de redes, de aparatos y el texto de las estaciones los escribió quien transmite. Aquí se muestran siempre como texto, nunca se interpretan.'),
     el('h2', { texto: 'Si algo no se ve' }),
@@ -1469,7 +1605,7 @@ function navegar() {
   if (vista === 'avion') return mostrar(() => (ICAO.test(argumento || '') ? vistaAvion(argumento) : Promise.reject(new Error('ese avión no existe'))));
   // Igual con una exploración: solo si su nombre es una fecha (dígitos y guiones).
   if (vista === 'exploracion') return mostrar(() => (!argumento || ID_EXPLORACION.test(argumento) ? vistaExploracion(argumento) : Promise.reject(new Error('esa exploración no existe'))));
-  mostrar(async () => ({ contactos: vistaContactos, grabaciones: vistaGrabaciones, anomalias: vistaAnomalias, emisores: vistaEmisores, alertas: vistaAlertas, aviones: vistaAviones, ayuda: vistaAyuda })[vista]());
+  mostrar(async () => ({ contactos: vistaContactos, grabaciones: vistaGrabaciones, anomalias: vistaAnomalias, emisores: vistaEmisores, alertas: vistaAlertas, aviones: vistaAviones, sistema: vistaSistema, gps: vistaGps, rds: vistaRds, ayuda: vistaAyuda })[vista]());
 }
 
 window.addEventListener('hashchange', navegar);

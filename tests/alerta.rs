@@ -1091,3 +1091,184 @@ fn medicion_del_ruido_y_del_costo() {
         );
     }
 }
+
+// ------------------------------------- escucha a pedido (ampliación 2026-12-01)
+
+/// `alerta ahora` en el tablero: una a la vez, «ya va» si ya hay una pedida o en curso, y al
+/// terminar queda cómo acabó. Con la alerta apagada en bandas.toml se niega diciendo dónde.
+#[test]
+fn la_alerta_pedida_va_de_una_en_una_y_dice_ya_va() {
+    let t = tablero();
+    assert!(!t.alerta_pedida());
+    t.alerta_pedir(1000).unwrap();
+    assert!(t.alerta_pedida());
+    let e = t.alerta_pedir(1001).unwrap_err();
+    assert!(e.starts_with("ya va"), "{e}");
+    t.alerta_pedida_terminar(dogma::tablero::PedidaHecha { inicio_ts: Some(1010), fin_ts: 1070, segundos: 60.0, boletines: 1, ..Default::default() });
+    assert!(!t.alerta_pedida());
+    let ultima = t.leer(|e| e.alerta.ultima_pedida.clone()).unwrap();
+    assert_eq!((ultima.pedida_ts, ultima.fin_ts, ultima.boletines), (1000, 1070, 1));
+    // Con los canales escuchándose ahora mismo (el turno normal o `--alerta`) tampoco se encola.
+    t.alerta_escucha(true, false, 1100);
+    assert!(t.alerta_pedir(1101).unwrap_err().starts_with("ya va"));
+    t.alerta_escucha(false, false, 1102);
+    t.alerta_pedir(1103).unwrap();
+
+    // Por el control: «ya_va» es ok (no es un error de quien pide) y `estado` lo trae.
+    let cat = dogma::catalogo::Catalogo::de_texto("").unwrap();
+    let r = dogma::control::atender(&t, &cat, "alerta ahora");
+    assert_eq!((r["ok"].clone(), r["ya_va"].clone(), r["pedida"].clone()), (serde_json::json!(true), serde_json::json!(true), serde_json::json!(true)), "{r}");
+    let estado = dogma::control::atender(&t, &cat, "estado");
+    assert_eq!(estado["alerta"]["pedida"], true);
+    assert_eq!(estado["alerta"]["ultima_pedida"]["boletines"], 1);
+    assert_eq!(dogma::control::atender(&t, &cat, "alerta")["alerta"]["pedida"], true);
+    assert_eq!(dogma::control::atender(&t, &cat, "alerta luego")["ok"], false);
+
+    let mut cfg = Config::de_texto(include_str!("../bandas.toml")).unwrap();
+    cfg.alerta.activo = false;
+    let apagada = Tablero::nuevo(&cfg);
+    let r = dogma::control::atender(&apagada, &cat, "alerta ahora");
+    assert_eq!(r["ok"], false);
+    assert!(r["error"].as_str().unwrap().contains("[alerta] activo = false"), "{r}");
+}
+
+/// Un `dogma --sintetico` con una emisora en 162.400 MHz que solo barre `433`, sin pantalla, con
+/// turnos de alerta de 2 s cada `cada_min` y sin whisper ni multimon (nada pesado corre).
+struct Dogma(std::process::Child);
+
+impl Drop for Dogma {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn abrir_dogma(dir: &Path, cada_min: f64, extra: &[&str]) -> Dogma {
+    let base = include_str!("../bandas.toml");
+    let corte = base.find("[[sonda]]").unwrap_or(base.len());
+    let mut texto = base[..corte].to_string();
+    for (viejo, nuevo) in [
+        ("cada_min = 1440 ", format!("cada_min = {cada_min} ")),
+        ("segundos = 60          # lo que dura cada escucha", "segundos = 2           # lo que dura cada escucha".to_string()),
+        ("whisper = \"~/opt/whisper.cpp/build/bin/whisper-cli\"", "whisper = \"/no/hay/whisper-cli\"".to_string()),
+        ("multimon = \"multimon-ng -q -t raw -a EAS -\"", "multimon = \"\"".to_string()),
+        // La emisora sintética no calla: sin esto cada escucha se alargaría hasta 120 s.
+        ("max_boletin_s = 120 ", "max_boletin_s = 5 ".to_string()),
+    ] {
+        assert!(texto.contains(viejo), "bandas.toml cambió: no encuentro «{viejo}»");
+        texto = texto.replace(viejo, &nuevo);
+    }
+    std::fs::write(dir.join("bandas.toml"), texto).unwrap();
+    let hijo = std::process::Command::new(env!("CARGO_BIN_EXE_dogma"))
+        .args(["--sintetico", "162.4:30:3000", "--sin-pantalla", "--sin-sondas", "--plan", "433", "--vueltas", "0"])
+        .args(extra)
+        .arg("--base")
+        .arg(dir.join("d.db"))
+        .arg("--bandas")
+        .arg(dir.join("bandas.toml"))
+        .arg("--ajustes")
+        .arg(dir.join("ajustes.toml"))
+        .arg("--memorias")
+        .arg(dir.join("memorias.toml"))
+        .env("DOGMA_SOCKET", dir.join("d.sock"))
+        .env("DOGMA_ESCUCHAS", dir.join("escucha"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let d = Dogma(hijo);
+    let t0 = Instant::now();
+    while dogma::control::pedir(&dir.join("d.sock"), "estado").is_err() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "dogma no abrió su control");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    d
+}
+
+fn ctl(dir: &Path, orden: &str) -> serde_json::Value {
+    serde_json::from_str(&dogma::control::pedir(&dir.join("d.sock"), orden).unwrap()).unwrap()
+}
+
+fn alerta_de(dir: &Path) -> serde_json::Value {
+    ctl(dir, "estado")["alerta"].clone()
+}
+
+fn esperar_que(tope: Duration, que: &str, mut listo: impl FnMut() -> bool) -> Instant {
+    let t0 = Instant::now();
+    while !listo() {
+        assert!(t0.elapsed() < tope, "no pasó a tiempo: {que}");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Instant::now()
+}
+
+fn unix() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+/// Pedir → el turno corre aunque `cada_min` no haya vencido; doble pedido → «ya va»; y la cuenta
+/// se reinicia: el siguiente turno normal llega `cada_min` después del pedido, no del anterior.
+#[test]
+fn alerta_ahora_corre_sin_esperar_su_turno_y_reinicia_la_cuenta() {
+    let dir = carpeta("pedida");
+    let _d = abrir_dogma(&dir, 0.5, &[]);
+    // La primera vuelta siempre escucha (no hay «última»).
+    let t_primera = esperar_que(Duration::from_secs(30), "la primera escucha empieza", || alerta_de(&dir)["escuchando"] == true);
+    esperar_que(Duration::from_secs(30), "la primera escucha termina", || alerta_de(&dir)["escuchando"] == false);
+    // A media cuenta (30 s), se pide.
+    while t_primera.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let r = ctl(&dir, "alerta ahora");
+    assert_eq!((r["ok"].clone(), r["ya_va"].clone()), (serde_json::json!(true), serde_json::Value::Null), "{r}");
+    let r2 = ctl(&dir, "alerta ahora");
+    assert_eq!(r2["ya_va"], true, "el segundo pedido no se encola: {r2}");
+    assert!(r2["nota"].as_str().unwrap().starts_with("ya va"), "{r2}");
+    assert_eq!(alerta_de(&dir)["pedida"], true);
+
+    esperar_que(Duration::from_secs(25), "la escucha pedida termina", || !alerta_de(&dir)["ultima_pedida"].is_null());
+    assert!(t_primera.elapsed() < Duration::from_secs(29), "corrió antes de que venciera cada_min: {:?}", t_primera.elapsed());
+    let a = alerta_de(&dir);
+    let p = &a["ultima_pedida"];
+    assert_eq!(a["pedida"], false, "{a}");
+    assert!(p["error"].is_null(), "{p}");
+    assert!(p["segundos"].as_f64().unwrap() >= 1.5, "la misma escucha del turno ({p})");
+    assert!((p["mas_fuerte_mhz"].as_f64().unwrap() - 162.4).abs() < 1e-6, "oyó la emisora de 162.400: {p}");
+    assert!(p["mas_fuerte_db"].as_f64().unwrap() >= 6.0, "{p}");
+    let inicio = p["inicio_ts"].as_i64().unwrap();
+
+    // Cuenta reiniciada: sin reinicio el siguiente turno vendría ~18 s después del pedido
+    // (30 s desde el primero); con reinicio, ~30 s después del pedido.
+    esperar_que(Duration::from_secs(60), "el siguiente turno normal", || alerta_de(&dir)["escuchando"] == true);
+    let desde_el_pedido = unix() - inicio;
+    assert!(desde_el_pedido >= 27, "el turno normal llegó {desde_el_pedido} s después del pedido: la cuenta no se reinició");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// La selección de bandas sin alerta no la detiene (el pedido es explícito); sin oyente
+/// (`--sin-turnos`) se suelta diciendo por qué.
+#[test]
+fn alerta_ahora_corre_con_la_alerta_fuera_de_la_seleccion_y_sin_oyente_dice_por_que() {
+    let dir = carpeta("pedida-sel");
+    {
+        let _d = abrir_dogma(&dir, 1440.0, &[]);
+        esperar_que(Duration::from_secs(30), "la primera escucha termina", || {
+            let a = alerta_de(&dir);
+            !a["ultima_escucha"].is_null() && a["escuchando"] == false
+        });
+        assert_eq!(ctl(&dir, "solo 433")["ok"], true);
+        assert_eq!(ctl(&dir, "alerta ahora")["ok"], true);
+        esperar_que(Duration::from_secs(30), "la escucha pedida termina", || !alerta_de(&dir)["ultima_pedida"].is_null());
+        let p = alerta_de(&dir)["ultima_pedida"].clone();
+        assert!(p["error"].is_null() && p["segundos"].as_f64().unwrap() >= 1.5, "{p}");
+    }
+    let dir2 = carpeta("pedida-sin");
+    let _d = abrir_dogma(&dir2, 1440.0, &["--sin-turnos"]);
+    assert_eq!(ctl(&dir2, "alerta ahora")["ok"], true);
+    esperar_que(Duration::from_secs(30), "el motor suelta el pedido", || !alerta_de(&dir2)["ultima_pedida"].is_null());
+    let a = alerta_de(&dir2);
+    assert_eq!(a["pedida"], false);
+    assert!(a["ultima_pedida"]["error"].as_str().unwrap().contains("--sin-turnos"), "{a}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}

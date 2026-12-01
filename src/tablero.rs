@@ -107,6 +107,11 @@ pub enum Fase {
 /// Frecuencias excluidas de «seguir» que se recuerdan en una sesión.
 pub const MAX_EXCLUIDAS: usize = 200;
 
+/// Estaciones con RDS por pasar a la base que se aguantan en la cola (sin registro, nadie la vacía).
+pub const MAX_RDS_POR_GUARDAR: usize = 50;
+/// Nombres RDS de la base que se tienen a la mano para CONTACTOS.
+pub const MAX_RDS_CONOCIDOS: usize = 300;
+
 /// Historia del nivel de la señal fija que se guarda (a 5 lecturas por segundo, unos 2 minutos).
 pub const MAX_HISTORIA: usize = 600;
 
@@ -128,6 +133,9 @@ pub struct Fija {
     pub desde: Instant,
     /// El escáner se detuvo aquí solo (`Some` = tope de la estancia en segundos); `None` = la fijó el usuario.
     pub seguida: Option<f64>,
+    /// El RDS de la estación, si es FM de radiodifusión y ya se leyó algo (del mismo flujo que se
+    /// demodula; ver `fija::oir`). Se va con la señal fija.
+    pub rds: Option<crate::rds::EnVivo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -257,6 +265,28 @@ pub struct EstadoAlerta {
     pub transcribiendo: Option<i64>,
     /// Algo que el usuario debe saber (falta whisper, falta multimon-ng, tope de disco).
     pub aviso: Option<String>,
+    /// Hay una escucha a pedido (`alerta ahora`) esperando turno o corriendo. Se apaga al terminar.
+    pub pedida: bool,
+    /// Cuándo se pidió la que está en `pedida` (segundos Unix).
+    pub pedida_ts: Option<i64>,
+    /// Cómo acabó la última escucha a pedido de esta sesión.
+    pub ultima_pedida: Option<PedidaHecha>,
+}
+
+/// Lo que dejó una escucha de alerta a pedido. Solo números y texto del programa.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PedidaHecha {
+    /// Cuándo se pidió, cuándo empezó a escuchar y cuándo terminó (segundos Unix).
+    pub pedida_ts: i64,
+    pub inicio_ts: Option<i64>,
+    pub fin_ts: i64,
+    pub segundos: f64,
+    /// Boletines que salieron de esta escucha.
+    pub boletines: usize,
+    pub mas_fuerte_mhz: Option<f64>,
+    pub mas_fuerte_db: Option<f32>,
+    /// Por qué no corrió (lo escribe dogma). `None` = corrió.
+    pub error: Option<String>,
 }
 
 /// Aviones que se muestran a la vez (los oídos más recientemente).
@@ -382,6 +412,14 @@ pub struct Estado {
     pub seguir_temporal: Option<bool>,
     /// La mascota del agente: gesto fijado, reloj de la exploración y últimos hallazgos.
     pub mascota: crate::mascota::EstadoMascota,
+    /// Dónde está la base (para que el control lea de ella lo que no vive en el tablero: la traza
+    /// de un avión, el RDS guardado). `None` = se corre sin registro.
+    pub ruta_base: Option<std::path::PathBuf>,
+    /// RDS de las estaciones que se dejaron de escuchar y falta pasar a la base (lo vacía el motor).
+    pub rds_por_guardar: Vec<crate::rds::EnVivo>,
+    /// El último RDS conocido de cada estación (de la base): frecuencia redondeada a 100 kHz y nombre.
+    /// Para mostrar el nombre en CONTACTOS sin sintonizarla.
+    pub rds_conocidos: Vec<(i64, String)>,
 }
 
 /// Una escucha pedida por el control: quedarse en una frecuencia y grabar unos segundos de IQ.
@@ -585,6 +623,9 @@ impl Tablero {
             ordenes: VecDeque::new(),
             muro: None,
             aviso_agente: None,
+            ruta_base: None,
+            rds_por_guardar: Vec::new(),
+            rds_conocidos: Vec::new(),
             radio: Default::default(),
             alerta: EstadoAlerta {
                 activo: cfg.alerta.activo,
@@ -1029,8 +1070,45 @@ impl Tablero {
                 presentes: 0,
                 desde: Instant::now(),
                 seguida: (e.seguida && e.objetivo.as_ref() == Some(senal)).then_some(e.seguir_max_s),
+                rds: None,
             });
         });
+    }
+
+    /// El RDS en vivo de la señal fija en `hz`. Si la señal fija ya es otra (o no hay), no se pone.
+    pub fn fija_rds(&self, hz: f64, rds: crate::rds::EnVivo) {
+        self.cambiar(PRONTO, |e| {
+            if let Some(f) = e.fija.as_mut().filter(|f| (f.senal.hz() - hz).abs() < 1.0) {
+                f.rds = Some(rds);
+            }
+        });
+    }
+
+    /// Lo que se leyó de una estación al dejarla: queda para que el motor lo pase a la base.
+    pub fn rds_guardar(&self, rds: crate::rds::EnVivo) {
+        self.cambiar(LUEGO, |e| {
+            e.rds_por_guardar.push(rds);
+            // Sin registro nadie lo vacía: se queda con lo último.
+            let sobran = e.rds_por_guardar.len().saturating_sub(MAX_RDS_POR_GUARDAR);
+            e.rds_por_guardar.drain(..sobran);
+        });
+    }
+
+    /// Lo que falta pasar a la base (y lo quita de la cola).
+    pub fn rds_tomar(&self) -> Vec<crate::rds::EnVivo> {
+        let mut e = candado(&self.estado);
+        std::mem::take(&mut e.rds_por_guardar)
+    }
+
+    /// Dónde está la base, para las órdenes del control que leen de ella.
+    pub fn ruta_base(&self, ruta: Option<std::path::PathBuf>) {
+        self.cambiar(LUEGO, |e| e.ruta_base = ruta);
+    }
+
+    /// El nombre RDS conocido de una frecuencia (en la base), si hay.
+    pub fn rds_nombre(e: &Estado, hz: f64) -> Option<&str> {
+        let clave = crate::rds::clave_hz(hz);
+        e.rds_conocidos.iter().find(|(h, _)| *h == clave).map(|(_, n)| n.as_str())
     }
 
     pub fn fija_lectura(&self, espectro: &EspectroBanda, m: Medida, presente: bool) {
@@ -1157,6 +1235,41 @@ impl Tablero {
         self.cambiar(PRONTO, |e| e.alerta.aviso = aviso);
     }
 
+    /// `alerta ahora`: pide una escucha de alerta completa al terminar el plan en curso. Una a la
+    /// vez: si ya hay una pedida o los canales se están escuchando, no se encola otra.
+    pub fn alerta_pedir(&self, ts: i64) -> Result<(), String> {
+        let mut e = candado(&self.estado);
+        if !e.alerta.activo {
+            return Err("la escucha de alerta está apagada en bandas.toml ([alerta] activo = false): enciéndela ahí y reinicia dogma".into());
+        }
+        if e.alerta.pedida {
+            return Err("ya va: hay una escucha de alerta pedida; corre al terminar el plan en curso".into());
+        }
+        if e.alerta.escuchando {
+            return Err("ya va: el receptor está escuchando los canales de alerta ahora mismo".into());
+        }
+        e.alerta.pedida = true;
+        e.alerta.pedida_ts = Some(ts);
+        drop(e);
+        self.cambiar(PRONTO, |_| ());
+        Ok(())
+    }
+
+    /// Hay una escucha de alerta pedida que todavía no termina.
+    pub fn alerta_pedida(&self) -> bool {
+        candado(&self.estado).alerta.pedida
+    }
+
+    /// El motor terminó (o no pudo correr) la escucha pedida.
+    pub fn alerta_pedida_terminar(&self, mut hecha: PedidaHecha) {
+        self.cambiar(PRONTO, |e| {
+            hecha.pedida_ts = e.alerta.pedida_ts.unwrap_or(hecha.fin_ts);
+            e.alerta.pedida = false;
+            e.alerta.pedida_ts = None;
+            e.alerta.ultima_pedida = Some(hecha);
+        });
+    }
+
     // ------------------------------------------------------------ aviones (ADS-B)
 
     /// Empieza o termina una escucha de 1090 MHz.
@@ -1239,7 +1352,11 @@ impl Tablero {
         let recorrido = reg.recorrido(MAX_RECORRIDO as i64);
         let (posiciones, grabaciones, bytes) = (reg.total_posiciones(), reg.total_grabaciones(), reg.bytes_grabados());
         let aeronaves = reg.total_aeronaves();
+        let rds = reg.rds_estaciones(MAX_RDS_CONOCIDOS as i64);
         self.cambiar(LUEGO, |e| {
+            if let Ok(x) = rds {
+                e.rds_conocidos = x.into_iter().filter_map(|r| Some((r.frecuencia_hz, r.ps?))).collect();
+            }
             if let Ok(x) = emisores {
                 e.emisores = x;
             }

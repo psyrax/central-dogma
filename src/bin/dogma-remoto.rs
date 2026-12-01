@@ -4,7 +4,8 @@
 //! y habla con esos programas por su entrada y su salida. No abre puertos ni guarda nada del deck
 //! salvo su nombre. Solo recepción, y el sonido que llega no se graba: se reproduce o se mide.
 //!
-//! - `dogma-remoto <host> <orden…>`: pasa la orden al control y muestra la respuesta.
+//! - `dogma-remoto <host> <orden…>`: pasa la orden al control y muestra la respuesta. `sistema`,
+//!   `gps`, `rds`, `aviones` y `avion <ICAO>` se muestran en texto; `ctl <orden…>` da el JSON tal cual.
 //! - `dogma-remoto <host> escuchar [MHz]`: fija (si se da) y reproduce aquí hasta Ctrl-C.
 //! - `dogma-remoto <host>`: consola en la terminal con el estado en vivo y las teclas del muro.
 
@@ -102,6 +103,9 @@ fn correr(args: &Args) -> Result<i32> {
         },
         ["escuchar", ..] => bail!("escuchar lleva solo la frecuencia en MHz. La escucha grabada del deck es otra orden: ctl escuchar <MHz> [segundos] [ancha]"),
         ["ctl", resto @ ..] if !resto.is_empty() => orden_suelta(&deck, resto),
+        ["sistema"] | ["gps"] | ["rds"] | ["avion" | "avión", _] => en_texto(&deck, &palabras),
+        ["aviones"] => en_texto(&deck, &["estado"]),
+        ["alerta"] | ["alerta", "ahora"] => en_texto(&deck, &palabras),
         orden => orden_suelta(&deck, orden),
     }
 }
@@ -144,7 +148,36 @@ impl Deck {
 }
 
 /// Órdenes que este cliente conoce y un dogma anterior no.
-const NUEVAS: [&str; 3] = ["dial", "memoria", "volumen"];
+const NUEVAS: [&str; 8] = ["dial", "memoria", "volumen", "sistema", "gps", "rds", "avion", "alerta"];
+
+/// `sistema`, `gps`, `rds`, `aviones`, `avion <ICAO>`, `alerta` y `alerta ahora` en texto, como
+/// los muestra la consola.
+/// `aviones` sale de `estado` (los recientes de la sesión).
+fn en_texto(deck: &Deck, orden: &[&str]) -> Result<i32> {
+    let r = deck.pedir(orden).map_err(anyhow::Error::msg)?;
+    if r["ok"] != true {
+        let error = r["error"].as_str().unwrap_or("el deck no aceptó la orden");
+        if error.starts_with("no conozco la orden") {
+            eprintln!("dogma-remoto: el dogma de {} no conoce «{}»: es una versión anterior al cliente remoto. Actualízalo allá (git pull y cargo build --release …)", deck.host, orden[0]);
+        } else {
+            eprintln!("dogma-remoto: el deck dijo que no: {}", remoto::limpio(error));
+        }
+        return Ok(NO_ACEPTADA);
+    }
+    let lineas = match orden[0] {
+        "sistema" => lineas_sistema(&r),
+        "gps" => lineas_gps(&r),
+        "rds" => lineas_rds_todas(&r),
+        "estado" => lineas_aviones(&r["aviones"], 20),
+        "alerta" if orden.len() > 1 => vec![format!("{}{}", if r["ya_va"] == true { "" } else { "pedida: " }, texto(&r["nota"]))],
+        "alerta" => lineas_alerta(&r["alerta"]),
+        _ => lineas_avion(&r),
+    };
+    for l in lineas {
+        println!("{l}");
+    }
+    Ok(0)
+}
 
 fn orden_suelta(deck: &Deck, orden: &[&str]) -> Result<i32> {
     let respuesta = deck.pedir(orden).map_err(anyhow::Error::msg)?;
@@ -594,6 +627,7 @@ enum Accion {
     Volumen(i8),
     Bandas,
     Ayuda,
+    Panel,
     Teclear(char),
     Borrar,
     Confirmar,
@@ -624,6 +658,8 @@ fn accion(codigo: KeyCode, modificadores: KeyModifiers) -> Accion {
         KeyCode::Char('k' | 'K') => orden("dial silenciador mas"),
         KeyCode::Char('j' | 'J') => orden("dial silenciador menos"),
         KeyCode::Char('h' | 'H' | '?') => Ayuda,
+        KeyCode::Char('i' | 'I') => Panel,
+        KeyCode::Char('w' | 'W') => orden("alerta ahora"),
         KeyCode::Char(c @ ('0'..='9' | '.' | ',')) => Teclear(c),
         KeyCode::Right => orden("dial mover 1"),
         KeyCode::Left => orden("dial mover -1"),
@@ -638,7 +674,7 @@ fn accion(codigo: KeyCode, modificadores: KeyModifiers) -> Accion {
     }
 }
 
-const AYUDA_TECLAS: &str = "S sintonizador · ←/→ dial · RePág/AvPág ±10 · ↑/↓ paso · dígitos+Enter MHz · O modo · K/J silenciador · U/D buscar · N/P memorias · G guardar · X borrar · B barrer · A audio aquí · +/− volumen aquí · C bandas · Q salir";
+const AYUDA_TECLAS: &str = "I panel (sistema · GPS · aviones) · S sintonizador · ←/→ dial · RePág/AvPág ±10 · ↑/↓ paso · dígitos+Enter MHz · O modo · K/J silenciador · U/D buscar · N/P memorias · G guardar · X borrar · B barrer · W alerta ahora · A audio aquí · +/− volumen aquí · C bandas · Q salir";
 
 /// Estado de la consola.
 struct Consola {
@@ -651,7 +687,46 @@ struct Consola {
     oido: Option<Oido>,
     enlace_nota: Option<String>,
     ayuda: bool,
+    /// El panel de abajo (tecla I): ninguno, sistema, GPS o aviones.
+    panel: Panel,
+    /// La última respuesta de `sistema` y de `gps` (se piden cada pocos segundos con el panel abierto).
+    sistema: Option<Value>,
+    gps: Option<Value>,
+    /// Qué respuestas del deck son de este panel y no de una tecla (llegan en orden).
+    pedidas: std::collections::VecDeque<Option<&'static str>>,
 }
+
+/// El panel de la consola que se alterna con I.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Panel {
+    Ninguno,
+    Sistema,
+    Gps,
+    Aviones,
+}
+
+impl Panel {
+    fn siguiente(self) -> Panel {
+        match self {
+            Panel::Ninguno => Panel::Sistema,
+            Panel::Sistema => Panel::Gps,
+            Panel::Gps => Panel::Aviones,
+            Panel::Aviones => Panel::Ninguno,
+        }
+    }
+
+    /// La orden que lo llena (aviones viene en `estado`).
+    fn orden(self) -> Option<&'static str> {
+        match self {
+            Panel::Sistema => Some("sistema"),
+            Panel::Gps => Some("gps"),
+            _ => None,
+        }
+    }
+}
+
+/// Cada cuánto se vuelve a pedir lo del panel.
+const PANEL_CADA: Duration = Duration::from_secs(3);
 
 fn consola(args: &Args, deck: &Deck) -> Result<i32> {
     let mut enlace = Enlace::abrir(deck).map_err(anyhow::Error::msg)?;
@@ -676,8 +751,13 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
         oido: None,
         enlace_nota: None,
         ayuda: false,
+        panel: Panel::Ninguno,
+        sistema: None,
+        gps: None,
+        pedidas: Default::default(),
     };
     let _terminal = Terminal::tomar()?;
+    let mut panel_pedido = Instant::now() - PANEL_CADA;
     let fin = args.segundos.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
     let mut reconectar: Option<(Instant, Duration)> = None;
     let mut dibujado = Instant::now() - Duration::from_secs(1);
@@ -695,7 +775,11 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
                     sucio = true;
                 }
                 Ok(DelDeck::Respuesta(r)) => {
-                    c.aviso = Some(resumen_respuesta(&r));
+                    match c.pedidas.pop_front().flatten() {
+                        Some("sistema") => c.sistema = Some(r),
+                        Some(_) => c.gps = Some(r),
+                        None => c.aviso = Some(resumen_respuesta(&r)),
+                    }
                     sucio = true;
                 }
                 Ok(DelDeck::Fin(motivo)) => {
@@ -713,6 +797,7 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
                 match Enlace::abrir(deck) {
                     Ok(e) => {
                         enlace = e;
+                        c.pedidas.clear();
                         reconectar = None;
                         c.enlace_nota = Some("reconectando…".into());
                     }
@@ -734,7 +819,13 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
                         Accion::Orden(o) => {
                             if reconectar.is_some() || !enlace.mandar(&o) {
                                 c.aviso = Some(("sin enlace con el deck: la orden no salió".into(), false));
+                            } else {
+                                c.pedidas.push_back(None);
                             }
+                        }
+                        Accion::Panel => {
+                            c.panel = c.panel.siguiente();
+                            panel_pedido = Instant::now() - PANEL_CADA;
                         }
                         Accion::Audio => match c.oido.take() {
                             Some(o) => {
@@ -755,6 +846,8 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
                             c.modo_rapido += 1;
                             if !enlace.mandar(o) {
                                 c.aviso = Some(("sin enlace con el deck: la orden no salió".into(), false));
+                            } else {
+                                c.pedidas.push_back(None);
                             }
                         }
                         Accion::Ayuda => c.ayuda = !c.ayuda,
@@ -771,6 +864,8 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
                                 let o = format!("sintonizar {}", std::mem::take(&mut c.tecleado));
                                 if !enlace.mandar(&o) {
                                     c.aviso = Some(("sin enlace con el deck: la orden no salió".into(), false));
+                                } else {
+                                    c.pedidas.push_back(None);
                                 }
                             }
                         }
@@ -778,6 +873,13 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
                     }
                 }
             }
+        }
+        // Lo del panel se vuelve a pedir cada pocos segundos mientras está a la vista.
+        if let Some(o) = c.panel.orden().filter(|_| reconectar.is_none() && panel_pedido.elapsed() >= PANEL_CADA) {
+            if enlace.mandar(o) {
+                c.pedidas.push_back(Some(o));
+            }
+            panel_pedido = Instant::now();
         }
         if c.oido.as_ref().is_some_and(|o| !o.vivo()) {
             let o = c.oido.take().expect("hay oído");
@@ -800,6 +902,18 @@ fn consola(args: &Args, deck: &Deck) -> Result<i32> {
 /// termina al acabarse la entrada, con `--segundos` o si se corta el enlace.
 fn consola_en_lineas(args: &Args, _deck: &Deck, mut enlace: Enlace, primero: Value) -> Result<i32> {
     println!("{}", resumen_linea(&primero));
+    for l in lineas_aviones(&primero["aviones"], 8) {
+        println!("{l}");
+    }
+    // Lo que la consola con terminal enseña en su panel (I): el sistema y el GPS, una vez, en texto.
+    // Las respuestas llegan en orden: las primeras son estas.
+    let mut propias = std::collections::VecDeque::new();
+    for o in ["sistema", "gps"] {
+        if enlace.mandar(o) {
+            propias.push_back(o);
+        }
+    }
+    let mut pendientes_propias = propias.len();
     let (tx, rx_entrada) = mpsc::channel::<Option<String>>();
     std::thread::spawn(move || {
         for l in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -830,7 +944,7 @@ fn consola_en_lineas(args: &Args, _deck: &Deck, mut enlace: Enlace, primero: Val
             }
         }
         // Se acabó la entrada y no falta ninguna respuesta: listo.
-        if !entrada_abierta && pendientes == 0 {
+        if !entrada_abierta && pendientes == 0 && pendientes_propias == 0 {
             return Ok(0);
         }
         match enlace.rx.recv_timeout(Duration::from_millis(100)) {
@@ -840,10 +954,23 @@ fn consola_en_lineas(args: &Args, _deck: &Deck, mut enlace: Enlace, primero: Val
                     impreso = Instant::now();
                 }
             }
-            Ok(DelDeck::Respuesta(r)) => {
-                pendientes = pendientes.saturating_sub(1);
-                println!("{}", serde_json::to_string(&r)?);
-            }
+            Ok(DelDeck::Respuesta(r)) => match propias.pop_front() {
+                Some(o) => {
+                    pendientes_propias = pendientes_propias.saturating_sub(1);
+                    let lineas = match (r["ok"] == true, o) {
+                        (false, _) => vec![format!("{} — el deck no lo dio: {}", o.to_uppercase(), remoto::limpio(r["error"].as_str().unwrap_or("sin detalle")))],
+                        (true, "sistema") => lineas_sistema(&r),
+                        _ => lineas_gps(&r),
+                    };
+                    for l in lineas {
+                        println!("{l}");
+                    }
+                }
+                None => {
+                    pendientes = pendientes.saturating_sub(1);
+                    println!("{}", serde_json::to_string(&r)?);
+                }
+            },
             Ok(DelDeck::Fin(motivo)) => {
                 eprintln!("dogma-remoto: SE CORTÓ EL ENLACE: {}", remoto::limpio(&motivo));
                 return Ok(SIN_DECK);
@@ -875,15 +1002,260 @@ fn texto(v: &Value) -> String {
 fn resumen_linea(e: &Value) -> String {
     let fija = if e["senal_fija"].is_null() { "sin señal fija".to_string() } else { format!("fija {} {}", mhz(&e["senal_fija"]["mhz"]), texto(&e["senal_fija"]["nombre"])) };
     let dial = if e["sintonizador"].is_null() { String::new() } else { format!(" | dial {} {}", mhz(&e["sintonizador"]["mhz"]), texto(&e["sintonizador"]["modo"])) };
+    let rds = if e["rds"].is_null() { String::new() } else { format!(" | {}", resumen_rds(&e["rds"])) };
     format!(
-        "fase {} | plan {} | {fija}{dial} | audio deck {} · oyentes {}/{} | contactos {}",
+        "fase {} | plan {} | {fija}{dial}{rds} | audio deck {} · oyentes {}/{} | contactos {} | radio {} | gps {} | aviones {} | alerta {}{}",
         texto(&e["fase"]),
         texto(&e["plan"]),
         if e["audio"]["activo"] == true { "sí" } else { "no" },
         e["audio"]["oyentes_remotos"],
         e["audio"]["tope_oyentes"],
-        e["contactos_vistos"]
+        e["contactos_vistos"],
+        texto(&e["radio"]["estado"]),
+        resumen_gps(e),
+        e["aviones"]["en_sesion"],
+        resumen_alerta(&e["alerta"]),
+        resumen_exploracion(e).map(|x| format!(" | {x}")).unwrap_or_default()
     )
+}
+
+/// La alerta temprana en pocas palabras: si vigila y cómo va la escucha a pedido (W).
+fn resumen_alerta(a: &Value) -> String {
+    if a["activo"] != true {
+        return "apagada".into();
+    }
+    let pedida = match (a["pedida"] == true, a["escuchando"] == true) {
+        (true, false) => " · a pedido: ESPERANDO TURNO".to_string(),
+        (true, true) => " · a pedido: ESCUCHANDO".to_string(),
+        _ => match &a["ultima_pedida"] {
+            p if p.is_null() => String::new(),
+            p if !p["error"].is_null() => format!(" · a pedido: no corrió ({})", texto(&p["error"])),
+            p => format!(" · a pedido: terminó, {} boletines", p["boletines"]),
+        },
+    };
+    format!("vigila{pedida}")
+}
+
+/// `alerta`: los canales de alerta temprana en texto.
+fn lineas_alerta(a: &Value) -> Vec<String> {
+    let mut l = vec![format!("alerta    {}", resumen_alerta(a))];
+    l.push(format!(
+        "turno     {} s cada {} · umbral +{} dB · escuchando {}",
+        a["segundos"],
+        a["cada_min"].as_f64().map(|m| format!("{m:.0} min")).unwrap_or_else(|| format!("{} vueltas", a["cada_vueltas"])),
+        a["umbral_db"],
+        if a["escuchando"] == true { "sí" } else { "no" }
+    ));
+    for c in a["canales"].as_array().into_iter().flatten() {
+        let nivel = c["sobre_piso_db"].as_f64().map(|d| format!("{d:+.1} dB")).unwrap_or_else(|| "sin medir".into());
+        l.push(format!("  {}  {nivel}{}", mhz(&c["mhz"]), if c["presente"] == true { "  PORTADORA" } else { "" }));
+    }
+    let b = &a["ultimo_boletin"];
+    if !b.is_null() {
+        l.push(format!("boletín   #{} {} · {} s · {} (el texto: ctl boletin)", b["id"], mhz(&b["mhz"]), b["segundos"], texto(&b["estado"])));
+    }
+    l.push(format!("boletines {} en la sesión · {} en la base", a["boletines_sesion"], a["boletines_en_base"]));
+    l
+}
+
+/// La exploración del agente, si hay: cuánto le queda y lo último de su bitácora en vivo.
+fn resumen_exploracion(e: &Value) -> Option<String> {
+    let ultima = e["bitacora"].as_array().and_then(|b| b.last()).map(|b| format!("{}: {}", texto(&b["tipo"]), texto(&b["texto"])));
+    let restan = e["mascota"]["exploracion_restan_s"].as_u64();
+    if ultima.is_none() && restan.is_none() {
+        return None;
+    }
+    Some(format!("exploración{} · {}", restan.map(|s| format!(" (quedan {} min)", s / 60)).unwrap_or_default(), ultima.unwrap_or_else(|| "sin bitácora todavía".into())))
+}
+
+/// El RDS en una línea: «nombre» · tipo · texto. Lo escribió la estación: va limpio.
+fn resumen_rds(r: &Value) -> String {
+    let mut partes = vec![format!("RDS «{}»", texto(&r["ps_del_aire"]))];
+    if let Some(p) = r["pi"].as_str() {
+        partes.push(format!("PI {}", remoto::limpio(p)));
+    }
+    if let Some(n) = r["pty_nombre"].as_str() {
+        partes.push(format!("{} (PTY {})", remoto::limpio(n), r["pty"]));
+    }
+    if let Some(t) = r["rt_del_aire"].as_str() {
+        partes.push(format!("texto: {}{}", remoto::limpio(t), if r["rt_completo"] == true { "" } else { " (a medias)" }));
+    }
+    if let Some(c) = r["calidad"].as_f64() {
+        partes.push(format!("calidad {c:.0} %"));
+    }
+    partes.join(" · ")
+}
+
+/// El GPS en pocas palabras, de `estado`: la posición o, sin fix, cuántos satélites ve.
+fn resumen_gps(e: &Value) -> String {
+    match (&e["gps"], &e["gps_receptor"]) {
+        (g, _) if !g.is_null() => format!("{:.5}, {:.5}", g["lat"].as_f64().unwrap_or(0.0), g["lon"].as_f64().unwrap_or(0.0)),
+        (_, r) if !r.is_null() => format!("sin fix · {} satélites a la vista · PPS {}", r["a_la_vista"], texto(&r["pps"])),
+        _ => "—".into(),
+    }
+}
+
+fn numero(v: &Value, decimales: usize, unidad: &str) -> String {
+    v.as_f64().map_or("—".into(), |x| format!("{x:.decimales$}{unidad}"))
+}
+
+fn duracion(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    if s >= 86_400 {
+        format!("{} d {} h", s / 86_400, s % 86_400 / 3600)
+    } else if s >= 3600 {
+        format!("{} h {} min", s / 3600, s % 3600 / 60)
+    } else {
+        format!("{} min", s / 60)
+    }
+}
+
+/// `sistema` en texto: el equipo, el radio y su recuperación, sondas, turnos y los últimos avisos.
+fn lineas_sistema(v: &Value) -> Vec<String> {
+    let q = &v["equipo"];
+    let cargas = q["cargas"].as_array().map(|c| c.iter().map(|x| numero(x, 2, "")).collect::<Vec<_>>().join(" ")).unwrap_or_else(|| numero(&q["carga"], 2, ""));
+    let memoria = match (q["memoria_usada_mb"].as_f64(), q["memoria_total_mb"].as_f64()) {
+        (Some(u), Some(t)) => format!("{:.1}/{:.1} GB", u / 1024.0, t / 1024.0),
+        _ => "—".into(),
+    };
+    let ventilador = if q["hay_ventilador"] == true { format!("{} rpm ({})", numero(&q["ventilador_rpm"], 0, ""), numero(&q["ventilador_pct"], 0, " %")) } else { "sin ventilador".into() };
+    let mut l = vec![
+        format!(
+            "SISTEMA   {} · cargas {cargas} · memoria {memoria} · disco libre {} de {} · ventilador {ventilador} · encendido {} · consumo {}",
+            numero(&q["temperatura_c"], 1, " °C"),
+            numero(&q["disco_libre_gb"], 1, " GB"),
+            numero(&q["disco_total_gb"], 0, " GB"),
+            q["encendido_s"].as_f64().map_or("—".into(), duracion),
+            numero(&q["consumo_w"], 1, " W"),
+        ),
+        format!("ESCÁNER   {} · fuente {} · vuelta {} · dogma encendido hace {}", texto(&v["fase"]), texto(&v["fuente"]), v["vuelta"], v["dogma_encendido_s"].as_f64().map_or("—".into(), duracion)),
+    ];
+    let r = &v["radio"];
+    l.push(format!(
+        "RADIO     {} · caídas {} · recuperaciones {} · reinicios USB {}/{} por hora{}",
+        texto(&r["estado"]),
+        r["caidas_sesion"].as_u64().unwrap_or(0),
+        r["recuperaciones_sesion"].as_u64().unwrap_or(0),
+        r["reinicios_usb_hora"].as_u64().unwrap_or(0),
+        r["tope_reinicios_usb_hora"].as_u64().unwrap_or(0),
+        r["peldano"].as_u64().map(|p| format!(" · peldaño {p}")).unwrap_or_default()
+    ));
+    if let Some(i) = r["instruccion"].as_str() {
+        l.push(format!("          {}", remoto::limpio(i)));
+    }
+    let sondas: Vec<String> = v["sondas"].as_array().into_iter().flatten().map(|s| format!("{} {}{}", texto(&s["nombre"]), if s["corriendo"] == true { "corre" } else { "parada" }, s["caidas"].as_u64().filter(|c| *c > 0).map(|c| format!(" ({c} caídas)")).unwrap_or_default())).collect();
+    l.push(format!("SONDAS    {}", if sondas.is_empty() { "—".into() } else { sondas.join(" · ") }));
+    let turnos: Vec<String> = v["turnos"].as_array().into_iter().flatten().map(|t| format!("{} {}{}", texto(&t["nombre"]), if t["activo"] == true { "activo" } else { "apagado" }, t["problema"].as_str().map(|p| format!(" ({})", remoto::limpio(p))).unwrap_or_default())).collect();
+    l.push(format!("TURNOS    {}", if turnos.is_empty() { "—".into() } else { turnos.join(" · ") }));
+    let g = &v["grabaciones"];
+    l.push(format!("GRABA     {} · {} segmentos", if g["grabar"] == true { "sí" } else { "no" }, g["segmentos"]));
+    for a in v["avisos"].as_array().into_iter().flatten().take(4) {
+        l.push(format!("AVISO     {}", texto(&a["texto"])));
+    }
+    l
+}
+
+/// `gps` en texto: el fix, la calidad, el módulo y los satélites (o, sin fix, el diagnóstico).
+fn lineas_gps(v: &Value) -> Vec<String> {
+    let mut l = Vec::new();
+    let f = &v["fix"];
+    if f.is_null() {
+        l.push(format!("GPS       sin fix · {}", texto(&v["diagnostico"]["texto"])));
+    } else {
+        l.push(format!(
+            "GPS       fix {} · {:.5}, {:.5} · altitud {} · {} satélites en la solución",
+            texto(&v["tipo_fix"]),
+            f["lat"].as_f64().unwrap_or(0.0),
+            f["lon"].as_f64().unwrap_or(0.0),
+            numero(&f["alt_m"], 0, " m"),
+            f["satelites"]
+        ));
+    }
+    if v["hay_sondas"] == false {
+        return l;
+    }
+    l.push(format!(
+        "          DOP p {} h {} v {} · a la vista {} · en uso {} · PPS {} · {} tramas/s · errores {} · hora {} {}",
+        numero(&v["pdop"], 1, ""),
+        numero(&v["hdop"], 1, ""),
+        numero(&v["vdop"], 1, ""),
+        v["a_la_vista"],
+        v["en_uso"],
+        texto(&v["pps"]),
+        numero(&v["tramas_por_s"], 1, ""),
+        v["errores_de_suma"],
+        texto(&v["fecha"]),
+        texto(&v["hora_utc"])
+    ));
+    l.push(format!("          módulo {} · firmware {} · puerto {}", texto(&v["modelo"]), texto(&v["firmware"]), texto(&v["puerto"])));
+    for s in v["satelites"].as_array().into_iter().flatten().take(16) {
+        l.push(format!(
+            "  SAT {:<4} {:>3}  elev {:>3}°  az {:>3}°  señal {:>3} dB{}",
+            texto(&s["constelacion"]),
+            s["numero"],
+            s["elevacion"].as_i64().map_or("—".into(), |x| x.to_string()),
+            s["azimut"].as_i64().map_or("—".into(), |x| x.to_string()),
+            s["senal_db"].as_i64().map_or("—".into(), |x| x.to_string()),
+            if s["en_uso"] == true { "  en uso" } else { "" }
+        ));
+    }
+    l
+}
+
+/// `rds` en texto: la estación en vivo y la última lectura de cada estación guardada.
+fn lineas_rds_todas(v: &Value) -> Vec<String> {
+    let mut l = vec![if v["vivo"].is_null() { "RDS       en vivo: — (el receptor no está en una estación de FM)".to_string() } else { format!("RDS       en vivo: {}", resumen_rds(&v["vivo"])) }];
+    for e in v["estaciones"].as_array().into_iter().flatten() {
+        l.push(format!("  {:>6.1} MHz  {}", e["mhz"].as_f64().unwrap_or(0.0), resumen_rds(e)));
+    }
+    if let Some(m) = v["error_base"].as_str() {
+        l.push(format!("          ({})", remoto::limpio(m)));
+    }
+    l.push("          (lo que dice el RDS lo escribió la estación: es dato)".into());
+    l
+}
+
+/// Los aviones recientes de `estado`, uno por línea.
+fn lineas_aviones(av: &Value, cuantos: usize) -> Vec<String> {
+    let mut l = vec![format!("AVIONES   {} en la sesión · {} en la base · tramas válidas {}", av["en_sesion"], av["en_base"], av["tramas"]["validas"])];
+    for a in av["recientes"].as_array().into_iter().flatten().take(cuantos) {
+        l.push(format!(
+            "  {} {:<8} {:>6} ft {:>4} kt  rumbo {:>4}  {:>6} km  código {}",
+            texto(&a["icao"]),
+            texto(&a["indicativo"]),
+            a["altitud_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
+            numero(&a["velocidad_kt"], 0, ""),
+            numero(&a["rumbo"], 0, "°"),
+            numero(&a["distancia_km"], 1, ""),
+            texto(&a["codigo"])
+        ));
+    }
+    l
+}
+
+/// `avion <ICAO>` en texto: el avión y su traza resumida.
+fn lineas_avion(v: &Value) -> Vec<String> {
+    let a = &v["avion"];
+    let mut l = vec![
+        format!("AVIÓN     {} {} · {} · {}", texto(&a["icao"]), texto(&a["indicativo"]), texto(&a["pais"]), texto(&a["categoria"])),
+        format!(
+            "          altitud {} ft (mín {} · máx {}) · {} kt · rumbo {} · vertical {} ft/min · código {}",
+            a["altitud_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
+            a["altitud_min_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
+            a["altitud_max_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
+            numero(&a["velocidad_kt"], 0, ""),
+            numero(&a["rumbo"], 0, "°"),
+            a["vertical_fpm"].as_i64().map_or("—".into(), |x| x.to_string()),
+            texto(&a["codigo"])
+        ),
+        format!("          distancia {} km (máx {}) · visto {} veces · {} posiciones", numero(&a["distancia_km"], 1, ""), numero(&a["distancia_max_km"], 1, ""), a["veces"], a["posiciones"]),
+    ];
+    let puntos = v["puntos"].as_array().cloned().unwrap_or_default();
+    l.push(format!("TRAZA     {} puntos (de {})", puntos.len(), v["puntos_total"]));
+    for p in puntos.iter().rev().take(5) {
+        l.push(format!("  {:.5}, {:.5}  {} ft", p["lat"].as_f64().unwrap_or(0.0), p["lon"].as_f64().unwrap_or(0.0), p["altitud_ft"].as_i64().map_or("—".into(), |x| x.to_string())));
+    }
+    l
 }
 
 // Los colores del muro, hasta donde da una terminal.
@@ -962,6 +1334,16 @@ fn dibujar(c: &Consola) -> Result<()> {
                 poner(AMBAR, format!("          {}", remoto::limpio(a)));
             }
         }
+        if !e["rds"].is_null() {
+            let r = &e["rds"];
+            poner(AMBAR, format!("RDS       «{}» · PI {} · {} · calidad {}", texto(&r["ps_del_aire"]), texto(&r["pi"]), r["pty_nombre"].as_str().map(|n| format!("{} (PTY {})", remoto::limpio(n), r["pty"])).unwrap_or_else(|| "sin tipo".into()), numero(&r["calidad"], 0, " %")));
+            if let Some(t) = r["rt_del_aire"].as_str() {
+                poner(AMBAR, format!("          {}{}", remoto::limpio(t), if r["rt_completo"] == true { "" } else { " (a medias)" }));
+            }
+            if let Some(ct) = r["ct"].as_str() {
+                poner(TENUE, format!("          hora de la estación {}", remoto::limpio(ct)));
+            }
+        }
         let a = &e["audio"];
         poner(
             VERDE,
@@ -983,7 +1365,7 @@ fn dibujar(c: &Consola) -> Result<()> {
             if abierta { ROJO } else { VERDE },
             format!(
                 "ALERTA    {}{}{}",
-                if al["activo"] == true { "vigila" } else { "apagada" },
+                resumen_alerta(al),
                 if abierta { format!(" · CANAL ABIERTO {}", mhz(&al["canal_abierto_mhz"])) } else { String::new() },
                 if al["ultimo_same"].is_null() { String::new() } else { format!(" · último SAME: {}", remoto::limpio(&al["ultimo_same"].to_string()).chars().take(60).collect::<String>()) }
             ),
@@ -997,6 +1379,14 @@ fn dibujar(c: &Consola) -> Result<()> {
             _ => "—".into(),
         };
         poner(VERDE, format!("GPS       {gps}"));
+        if let Some(x) = resumen_exploracion(e) {
+            poner(AMBAR, format!("AGENTE    {x}"));
+        }
+        let r = &e["radio"];
+        poner(
+            if r["estado"] == "caido" { ROJO } else { VERDE },
+            format!("RADIO     {} · caídas {} · reinicios USB {}/{} por hora", texto(&r["estado"]), r["caidas_sesion"].as_u64().unwrap_or(0), r["reinicios_usb_hora"].as_u64().unwrap_or(0), r["tope_reinicios_usb_hora"].as_u64().unwrap_or(0)),
+        );
         poner(TENUE, format!("CONTACTOS {} vistos · {} nuevos", e["contactos_vistos"], e["contactos_nuevos"]));
         for v in e["ultimos_contactos"].as_array().into_iter().flatten().take(6) {
             poner(
@@ -1004,6 +1394,16 @@ fn dibujar(c: &Consola) -> Result<()> {
                 format!("  {:>13}  {:<8} {:<24} {:>6} dB  ×{}", mhz(&v["mhz"]), texto(&v["plan"]), texto(&v["clase"]), v["snr_db"].as_f64().map_or("—".into(), |d| format!("{d:.1}")), v["veces"]),
             );
         }
+    }
+    let panel = match (c.panel, &c.estado) {
+        (Panel::Ninguno, _) => Vec::new(),
+        (Panel::Sistema, _) => c.sistema.as_ref().map_or_else(|| vec!["SISTEMA   pidiendo…".to_string()], lineas_sistema),
+        (Panel::Gps, _) => c.gps.as_ref().map_or_else(|| vec!["GPS       pidiendo…".to_string()], lineas_gps),
+        (Panel::Aviones, Some(e)) => lineas_aviones(&e["aviones"], 12),
+        (Panel::Aviones, None) => Vec::new(),
+    };
+    for l in panel {
+        poner(VERDE, l);
     }
     let oido = match &c.oido {
         Some(o) => format!("AUDIO AQUÍ  {} · vol {}", o.nota(), c.volumen.load(Ordering::Relaxed)),
@@ -1019,7 +1419,7 @@ fn dibujar(c: &Consola) -> Result<()> {
     if c.ayuda {
         poner(TENUE, AYUDA_TECLAS.into());
     } else {
-        poner(TENUE, "H ayuda · Q salir".into());
+        poner(TENUE, "H ayuda · I panel · Q salir".into());
     }
 
     let mut s = std::io::stdout();
@@ -1056,6 +1456,7 @@ mod pruebas {
         assert_eq!(accion(KeyCode::Right, KeyModifiers::NONE), Accion::Orden("dial mover 1".into()));
         assert_eq!(accion(KeyCode::Char('u'), KeyModifiers::NONE), Accion::Orden("dial buscar arriba".into()));
         assert_eq!(accion(KeyCode::Char('n'), KeyModifiers::NONE), Accion::Orden("memoria siguiente".into()));
+        assert_eq!(accion(KeyCode::Char('w'), KeyModifiers::NONE), Accion::Orden("alerta ahora".into()), "W: la misma tecla que en el muro");
         assert_eq!(accion(KeyCode::Char('c'), KeyModifiers::CONTROL), Accion::Salir);
         assert_eq!(accion(KeyCode::Char('7'), KeyModifiers::NONE), Accion::Teclear('7'));
     }

@@ -212,6 +212,39 @@ fn alertas_sin_senal_cabe() {
     assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
 }
 
+/// La escucha de alerta a pedido (tecla W): esperando turno, escuchando, terminada y la que no
+/// pudo correr caben en los 11 tamaños, con y sin agente, y la espera se dice en el titular.
+#[test]
+fn la_alerta_pedida_cabe_y_se_dice() {
+    use dogma::tablero::PedidaHecha;
+    let mut banco = banco();
+    let mut malas = Vec::new();
+    let ts = dogma::registro::ahora();
+    for (ancho, alto) in TAMANOS {
+        for nombre in ["esperando", "escuchando", "terminó", "no corrió"] {
+            for agente in [false, true] {
+                let mut e = estado_ejemplo(false);
+                let a = &mut e.alerta;
+                match nombre {
+                    "esperando" => (a.pedida, a.pedida_ts) = (true, Some(ts - 5)),
+                    "escuchando" => (a.pedida, a.escuchando, a.canal_abierto) = (true, true, Some(162.55)),
+                    "terminó" => a.ultima_pedida = Some(PedidaHecha { pedida_ts: ts - 90, inicio_ts: Some(ts - 80), fin_ts: ts - 20, segundos: 60.0, boletines: 12, ..Default::default() }),
+                    _ => a.ultima_pedida = Some(PedidaHecha { fin_ts: ts - 3, error: Some("dogma corre con --sin-turnos: sin él, la escucha de alerta sí corre".into()), ..Default::default() }),
+                }
+                let c = banco.cuadro(ancho, alto, "alertas", agente, &e);
+                let textos: Vec<&str> = c.textos.iter().map(|t| t.texto.as_str()).collect();
+                if nombre == "esperando" {
+                    assert!(textos.contains(&"ESPERANDO TURNO"), "{ancho}x{alto}: la espera no se dice en el titular: {textos:?}");
+                }
+                for falla in fallas(&c, true) {
+                    malas.push(format!("{ancho}x{alto} alertas a pedido {nombre}{}: {falla}", if agente { " (con agente)" } else { "" }));
+                }
+            }
+        }
+    }
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
 /// Una alerta que no es prueba, con el máximo de zonas, sin texto y con avisos largos: cabe en
 /// ALERTAS, y su franja se anuncia en la cabecera de todas las vistas sin encimarse con nada.
 #[test]
@@ -658,5 +691,74 @@ fn la_exploracion_sin_terminal_enseña_la_bitacora_en_vivo() {
             malas.push(format!("{ancho}x{alto} bitácora de ejemplo: {falla}"));
         }
     }
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
+/// POSICIÓN con aviones oídos en la sesión (con y sin fix): la lista cabe a cada tamaño.
+#[test]
+fn los_aviones_de_la_sesion_caben_en_posicion_en_todos_los_tamanos() {
+    use dogma::tablero::AvionVisto;
+    let mut banco = banco();
+    let mut malas = Vec::new();
+    let aviones: Vec<AvionVisto> = (0..30)
+        .map(|i| AvionVisto {
+            icao: format!("0D0{:03X}", 0xA00 + i),
+            indicativo: Some(format!("PRB{i:03}")),
+            altitud_ft: Some(31000 - i as i32 * 500),
+            velocidad_kt: Some(452.5),
+            distancia_km: Some(12.5 + i as f64),
+            codigo: Some(if i == 0 { "7700".into() } else { "4521".into() }),
+            ..Default::default()
+        })
+        .collect();
+    for (ancho, alto) in TAMANOS {
+        for sin_fix in [false, true] {
+            let mut e = estado_ejemplo(false);
+            e.aviones.recientes = aviones.clone();
+            e.aviones.en_sesion = aviones.len();
+            e.aviones.en_base = Some(120);
+            if sin_fix {
+                e.posicion = None;
+            }
+            let c = banco.cuadro(ancho, alto, "posicion", false, &e);
+            let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
+            assert!(dice("30 EN LA SESIÓN") && dice("0D0A00"), "{ancho}x{alto}: falta la lista de aviones");
+            for falla in fallas(&c, true) {
+                malas.push(format!("{ancho}x{alto} aviones{}: {falla}", if sin_fix { " sin GPS" } else { "" }));
+            }
+        }
+    }
+    assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
+}
+
+/// La señal fija en una estación de FM con su RDS (nombre, tipo, PI, calidad y el texto más
+/// largo que permite la norma), y lo mismo en el sintonizador: cabe a cada tamaño, con y sin el
+/// panel del agente, y el nombre se ve siempre.
+#[test]
+fn el_rds_de_la_senal_fija_y_del_sintonizador_cabe_en_todos_los_tamanos() {
+    use dogma::pantalla::fija_fm_ejemplo;
+    let mut banco = banco();
+    let mut malas = Vec::new();
+    for sintonizador in [false, true] {
+        if sintonizador {
+            banco.tablero().sintonizar(Some(98.5)).unwrap();
+        } else {
+            banco.tablero().fijar(None);
+        }
+        for (ancho, alto) in TAMANOS {
+            for agente in [false, true] {
+                let mut e = estado_ejemplo(true);
+                e.fija = Some(fija_fm_ejemplo());
+                let c = banco.cuadro(ancho, alto, "senal", agente, &e);
+                let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
+                let donde = format!("{ancho}x{alto}{}{}", if sintonizador { " sintonizador" } else { "" }, if agente { " (con agente)" } else { "" });
+                assert!(dice("«EJEMPLO»"), "{donde}: falta el nombre RDS");
+                for falla in fallas(&c, true) {
+                    malas.push(format!("{donde} RDS: {falla}"));
+                }
+            }
+        }
+    }
+    banco.tablero().fijar(None);
     assert!(malas.is_empty(), "{} fallas:\n{}", malas.len(), malas.join("\n"));
 }

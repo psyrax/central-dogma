@@ -194,6 +194,21 @@ CREATE TABLE IF NOT EXISTS aeronaves_puntos (
 );
 CREATE INDEX IF NOT EXISTS aeronaves_puntos_icao ON aeronaves_puntos(icao, ts);
 CREATE INDEX IF NOT EXISTS aeronaves_puntos_ts ON aeronaves_puntos(ts);
+-- El último RDS conocido de cada estación de FM (de `dogma --rds` o de tenerla fija): para
+-- mostrar su nombre y su texto sin sintonizarla. Todo lo de texto lo escribió la estación.
+CREATE TABLE IF NOT EXISTS rds (
+    frecuencia_hz INTEGER PRIMARY KEY,  -- redondeada a 100 kHz
+    pi            TEXT,                 -- cuatro dígitos hex
+    ps            TEXT,                 -- nombre, 8 caracteres
+    pty           INTEGER,
+    rt            TEXT,                 -- el último texto (completo si llegó entero)
+    ct            TEXT,                 -- la hora que mandó la estación, ya legible
+    calidad       REAL,                 -- % de bloques buenos de la última lectura
+    primera_vez   INTEGER NOT NULL,
+    ultima_vez    INTEGER NOT NULL,
+    veces         INTEGER NOT NULL DEFAULT 1,
+    origen        TEXT    NOT NULL      -- tabla (dogma --rds) | vivo (señal fija)
+);
 CREATE TABLE IF NOT EXISTS anomalias (
     id            INTEGER PRIMARY KEY,
     ts            INTEGER NOT NULL,
@@ -265,6 +280,22 @@ pub struct ResumenAviones {
     pub nuevos: usize,
     pub repetidos: usize,
     pub puntos: usize,
+}
+
+/// El RDS guardado de una estación.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RdsGuardado {
+    pub frecuencia_hz: i64,
+    pub pi: Option<String>,
+    pub ps: Option<String>,
+    pub pty: Option<i64>,
+    pub rt: Option<String>,
+    pub ct: Option<String>,
+    pub calidad: Option<f64>,
+    pub primera_vez: i64,
+    pub ultima_vez: i64,
+    pub veces: i64,
+    pub origen: String,
 }
 
 pub fn ahora() -> i64 {
@@ -504,6 +535,15 @@ impl Registro {
         Self::preparar(db)
     }
 
+    /// La base en solo lectura y sin preparar el esquema: para quien solo consulta (el control,
+    /// al pedirle la traza de un avión o el RDS guardado) sin estorbarle a quien escribe.
+    pub fn abrir_lectura(ruta: &std::path::Path) -> Result<Self> {
+        let db = Connection::open_with_flags(ruta, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .with_context(|| format!("no se pudo abrir la base {} para leer", ruta.display()))?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(Registro { db })
+    }
+
     pub fn en_memoria() -> Result<Self> {
         Self::preparar(Connection::open_in_memory()?)
     }
@@ -544,6 +584,57 @@ impl Registro {
             )?;
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------- RDS
+
+    /// Guarda lo que se leyó del RDS de una estación. Lo que no llegó esta vez se queda como
+    /// estaba (un nombre que no alcanzó a llegar no borra el que ya se tenía). Sin PI ni nombre
+    /// no se guarda nada: no hay de quién.
+    pub fn guardar_rds(&mut self, ts: i64, hz: f64, l: &crate::rds::Lectura, origen: &str) -> Result<bool> {
+        if l.pi.is_none() && l.ps.is_none() {
+            return Ok(false);
+        }
+        use crate::rds::{del_aire, MAX_PS, MAX_RT};
+        let rt = l.rt_completo.as_deref().or(l.rt.as_deref()).map(|t| del_aire(t, MAX_RT)).filter(|t| !t.is_empty());
+        self.db.execute(
+            "INSERT INTO rds (frecuencia_hz, pi, ps, pty, rt, ct, calidad, primera_vez, ultima_vez, veces, origen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1, ?9)
+             ON CONFLICT(frecuencia_hz) DO UPDATE SET pi = COALESCE(excluded.pi, pi), ps = COALESCE(excluded.ps, ps), pty = COALESCE(excluded.pty, pty),
+             rt = COALESCE(excluded.rt, rt), ct = COALESCE(excluded.ct, ct), calidad = excluded.calidad, ultima_vez = excluded.ultima_vez, veces = veces + 1, origen = excluded.origen",
+            params![
+                crate::rds::clave_hz(hz),
+                l.pi.map(|p| format!("{p:04X}")),
+                l.ps.as_deref().map(|p| del_aire(p, MAX_PS)).filter(|p| !p.is_empty()),
+                l.pty.map(|p| p as i64),
+                rt,
+                l.ct.as_deref().map(|c| del_aire(c, 60)),
+                (l.calidad() * 10.0).round() / 10.0,
+                ts,
+                origen,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Las estaciones con RDS guardado, la oída más recientemente primero.
+    pub fn rds_estaciones(&self, limite: i64) -> Result<Vec<RdsGuardado>> {
+        let mut q = self.db.prepare("SELECT frecuencia_hz, pi, ps, pty, rt, ct, calidad, primera_vez, ultima_vez, veces, origen FROM rds ORDER BY ultima_vez DESC, frecuencia_hz LIMIT ?1")?;
+        let filas = q.query_map(params![limite], |f| {
+            Ok(RdsGuardado {
+                frecuencia_hz: f.get(0)?,
+                pi: f.get(1)?,
+                ps: f.get(2)?,
+                pty: f.get(3)?,
+                rt: f.get(4)?,
+                ct: f.get(5)?,
+                calidad: f.get(6)?,
+                primera_vez: f.get(7)?,
+                ultima_vez: f.get(8)?,
+                veces: f.get(9)?,
+                origen: f.get(10)?,
+            })
+        })?;
+        Ok(filas.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     // ------------------------------------------------------------- aviones (ADS-B)

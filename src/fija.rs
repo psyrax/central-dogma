@@ -120,7 +120,7 @@ pub fn estancias_con(
     let mut lecturas = 0u64;
     let mut hechas = Vec::new();
     while let Some(senal) = tablero.objetivo() {
-        if parar.load(Ordering::SeqCst) || tablero.escucha_pendiente() {
+        if parar.load(Ordering::SeqCst) || tablero.escucha_pendiente() || tablero.alerta_pedida() {
             break;
         }
         // El sintonizador pidió ir a la siguiente señal: se barre su plan desde aquí y el dial
@@ -151,13 +151,15 @@ pub fn estancias_con(
         let inicio_ts = crate::registro::ahora();
         let mut bitacora =
             Bitacora { senal: &senal, impreso: Instant::now(), vigia: seguida.then(|| Vigia::nuevo(&cfg.seguir, Instant::now())), salida: None };
-        // Una escucha a pedido (`deck escuchar`) necesita el receptor: se sale, el motor la graba y vuelve aquí.
-        let sigue = || !parar.load(Ordering::SeqCst) && !tablero.escucha_pendiente() && !tablero.busqueda_pendiente() && tablero.objetivo().as_ref() == Some(&senal);
+        // Una escucha a pedido (`deck escuchar`, `alerta ahora`) necesita el receptor: se sale, el motor la hace y vuelve aquí.
+        let sigue = || !parar.load(Ordering::SeqCst) && !tablero.escucha_pendiente() && !tablero.alerta_pedida() && !tablero.busqueda_pendiente() && tablero.objetivo().as_ref() == Some(&senal);
         while sigue() {
             // Suena si lo pidió quien está frente al deck o si hay un oyente remoto (`dogma-remoto`).
             let pedido = tablero.audio_pedido().0;
             match Modo::de(&senal) {
-                Some(modo) if pedido || tablero.oyentes_remotos() > 0 => {
+                // La FM de radiodifusión se demodula de corrido aunque nadie la oiga: de ese mismo
+                // flujo sale su RDS (nombre, texto). Las demás, solo si alguien escucha.
+                Some(modo) if pedido || tablero.oyentes_remotos() > 0 || con_rds(modo, &senal) => {
                     if let Err(e) = oir(fuente, cfg, tablero, &sigue, &senal, &v, modo, destino, &mut lecturas, &mut bitacora) {
                         // Un fallo del radio no se puede ignorar; uno del sonido solo lo apaga.
                         if format!("{e:#}").contains("SIN RADIO") {
@@ -238,8 +240,82 @@ fn publicar(tablero: &Tablero, completo: &EspectroBanda, v: &Ventana, senal: &Se
     Some(presente)
 }
 
-/// Señal fija con sonido: lee de corrido, demodula todo y saca el espectro de las mismas muestras.
-/// Regresa cuando se apaga el sonido, se suelta la señal, se elige otra salida o falla la que hay.
+/// ¿Se lee el RDS de esta señal? Solo la FM ancha dentro de la banda de radiodifusión.
+fn con_rds(modo: Modo, senal: &Senal) -> bool {
+    modo == Modo::Wfm && crate::rds::en_banda_fm(senal.hz())
+}
+
+/// Cuántos pedazos de señal compuesta pueden esperar al hilo del RDS. Si se atrasa más, se tiran
+/// (se pierde un tramo de RDS, nunca el sonido).
+const COLA_RDS: usize = 256;
+
+/// El RDS de la señal fija: se decodifica en su propio hilo para no frenar el sonido. Recibe la
+/// señal compuesta que el demodulador ya sacó (no hay otra captura) y publica en el tablero lo
+/// que va leyendo. Al soltarlo, deja lo leído para que el motor lo pase a la base.
+struct HiloRds {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
+    hilo: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HiloRds {
+    fn abrir(tablero: &Tablero, hz: f64, tasa_mpx: f64) -> HiloRds {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(COLA_RDS);
+        let tablero = tablero.clone();
+        let hilo = std::thread::Builder::new()
+            .name("rds".into())
+            .spawn(move || {
+                let mut vivo = crate::rds::Vivo::nuevo(tasa_mpx);
+                let (mut desde, mut ultima, mut grupos) = (None, 0i64, 0usize);
+                for mpx in rx {
+                    if !vivo.alimentar(&mpx) {
+                        continue;
+                    }
+                    let lectura = vivo.lectura();
+                    let ts = crate::registro::ahora();
+                    if lectura.grupos > grupos {
+                        (ultima, grupos) = (ts, lectura.grupos);
+                    }
+                    let r = crate::rds::EnVivo { hz, desde: *desde.get_or_insert(ts), ultima, lectura };
+                    if r.hay_algo() {
+                        tablero.fija_rds(hz, r);
+                    } else if !r.lectura.hay_algo() && grupos == 0 {
+                        // Nada todavía: que no quede «desde» antes de leer algo de verdad.
+                        desde = None;
+                    }
+                }
+                if let Some(desde) = desde {
+                    let r = crate::rds::EnVivo { hz, desde, ultima, lectura: vivo.lectura() };
+                    if r.hay_algo() {
+                        tablero.rds_guardar(r);
+                    }
+                }
+            })
+            .ok();
+        HiloRds { tx: Some(tx), hilo }
+    }
+
+    fn mandar(&self, mpx: Vec<f32>) {
+        if mpx.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(mpx);
+        }
+    }
+}
+
+impl Drop for HiloRds {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.hilo.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Señal fija con sonido (o FM de radiodifusión, por su RDS): lee de corrido, demodula todo y saca
+/// el espectro de las mismas muestras. Regresa cuando se apaga el sonido (y no hay RDS que leer),
+/// se suelta la señal, se elige otra salida o falla la que hay.
 #[allow(clippy::too_many_arguments)]
 fn oir(
     fuente: &mut dyn FuenteIq,
@@ -259,14 +335,26 @@ fn oir(
     // El sonido del deck solo si se pidió ahí: un oyente remoto no enciende la bocina.
     let local = tablero.audio_pedido().0;
     let mut salida = if local { Some(Salida::abrir(&crate::ajustes::destino_para(destino, &elegida)?)?) } else { None };
+    let rds = con_rds(modo, senal);
     let mut demod = Demodulador::nuevo(modo, fuente.tasa(), senal.hz() - centro);
+    if rds {
+        demod = demod.con_mpx();
+    }
+    let hilo_rds = rds.then(|| HiloRds::abrir(tablero, senal.hz(), demod.tasa_mpx()));
     let mut esp = Espectrometro::nuevo(g.n);
     // Bloques de ~20 ms: alcanza para un espectro y no se nota en el sonido.
     let n = (g.n * cfg.bloques(g.n)).max((fuente.tasa() / 50.0) as usize).div_ceil(g.n) * g.n;
     let mut muestras = vec![Complex32::default(); n];
     fuente.sintonizar(centro)?;
     tablero.audio_activo(local);
-    println!("audio: {} en {:.4} MHz{}", modo.rotulo().to_lowercase(), senal.mhz, if local { "" } else { " (solo para el oyente remoto)" });
+    let para = if local {
+        ""
+    } else if tablero.oyentes_remotos() > 0 {
+        " (solo para el oyente remoto)"
+    } else {
+        " (sin sonido: solo para leer el RDS)"
+    };
+    println!("audio: {} en {:.4} MHz{para}", modo.rotulo().to_lowercase(), senal.mhz);
     let mut medido: Option<Instant> = None;
     let mut presente = false;
     let mut pleno = Vec::new();
@@ -279,7 +367,7 @@ fn oir(
         let remotos = tablero.oyentes_remotos() > 0;
         // Si en AJUSTES se eligió otra salida, se cierra esta y quien llama la vuelve a abrir. Lo
         // mismo si el sonido del deck se encendió o se apagó mientras había un oyente remoto.
-        if pedido != local || !(pedido || remotos) || !sigue() || (local && tablero.audio_salida() != elegida) {
+        if pedido != local || !(pedido || remotos || rds) || !sigue() || (local && tablero.audio_salida() != elegida) {
             return Ok(());
         }
         fuente.leer(&mut muestras)?;
@@ -312,6 +400,12 @@ fn oir(
             }
         } else if let Some(s) = &mut salida {
             s.escribir(&demod.procesar(&muestras, volumen, silencio))?;
+        } else if rds {
+            // Nadie oye: se demodula igual, solo para la señal compuesta.
+            demod.procesar(&muestras, 0, true);
+        }
+        if let Some(h) = &hilo_rds {
+            h.mandar(demod.tomar_mpx());
         }
     }
 }

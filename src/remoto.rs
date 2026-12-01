@@ -215,11 +215,20 @@ pub fn servir_audio(difusion: Arc<Difusion>, ruta: PathBuf) -> Result<ServidorAu
 fn despachar(mut c: UnixStream, oyente: Oyente, tasa: u32, parar: &AtomicBool) {
     let factor = (TASA_AUDIO / tasa).max(1) as usize;
     let mut diezmador = (factor > 1).then(|| Diezmador::<f32>::nuevo(0.45 * tasa as f64, TASA_AUDIO as f64, factor));
-    let silencio = vec![0u8; (tasa as f64 * RELLENO.as_secs_f64()) as usize * 2];
+    // El silencio cubre el tiempo que de verdad pasó desde lo último enviado (de RELLENO a un
+    // segundo), no un RELLENO fijo: la espera dura algo más que RELLENO y, con un trozo fijo, el
+    // silencio llegaba más lento que el reloj (medido: 3 s de silencio en 4 s). Un cliente en
+    // tiempo real (la app del teléfono) se quedaba sin muestras justo cuando no hay señal.
+    let silencio = vec![0u8; tasa as usize * 2];
+    let mut ultimo = std::time::Instant::now();
     let (mut flotantes, mut reducido, mut crudo) = (Vec::new(), Vec::new(), Vec::new());
     while !parar.load(Ordering::SeqCst) {
-        let escrito = match oyente.recibir(RELLENO) {
-            None => c.write_all(&silencio),
+        let recibido = oyente.recibir(RELLENO);
+        let ahora = std::time::Instant::now();
+        let paso = ahora.duration_since(ultimo).clamp(RELLENO, Duration::from_secs(1));
+        ultimo = ahora;
+        let escrito = match recibido {
+            None => c.write_all(&silencio[..(tasa as f64 * paso.as_secs_f64()) as usize * 2]),
             Some(pcm) => {
                 crudo.clear();
                 match &mut diezmador {
@@ -241,11 +250,12 @@ fn despachar(mut c: UnixStream, oyente: Oyente, tasa: u32, parar: &AtomicBool) {
     }
 }
 
-/// `dogma --ctl-audio [tasa]`: se conecta al audio del `dogma` que esté corriendo y lo copia a
-/// `salida` hasta que alguno de los dos cierre. La cabecera (una línea JSON) va a `avisos`.
-pub fn volcar_audio(control: &Path, tasa: u32, salida: &mut dyn Write, avisos: &mut dyn Write) -> Result<()> {
+/// Se conecta al audio del `dogma` que esté corriendo y se suscribe como oyente a `tasa`.
+/// Devuelve la cabecera (una línea JSON con `ok`, formato y tasa) y el lector, ya pasado de
+/// la cabecera: lo que sigue es PCM S16LE mono. La usan `--ctl-audio` y la API de `dogma-web`.
+pub fn abrir_audio(control: &Path, tasa: u32) -> Result<(Value, BufReader<UnixStream>)> {
     let ruta = ruta_audio(control);
-    let mut c = match UnixStream::connect(&ruta) {
+    let c = match UnixStream::connect(&ruta) {
         Ok(c) => c,
         // Hay control pero no audio: es un dogma anterior al cliente remoto (o no pudo abrir el socket).
         Err(_) if UnixStream::connect(control).is_ok() => {
@@ -258,7 +268,7 @@ pub fn volcar_audio(control: &Path, tasa: u32, salida: &mut dyn Write, avisos: &
     }
     c.set_read_timeout(Some(ESPERA_OYENTE))?;
     c.set_write_timeout(Some(Duration::from_secs(3)))?;
-    writeln!(c, "audio {tasa}")?;
+    writeln!(&c, "audio {tasa}")?;
     let mut lector = BufReader::new(c);
     let mut cabecera = String::new();
     lector.read_line(&mut cabecera).context("dogma no contestó a tiempo al pedirle el audio")?;
@@ -266,7 +276,14 @@ pub fn volcar_audio(control: &Path, tasa: u32, salida: &mut dyn Write, avisos: &
     if v["ok"] != true {
         bail!("{}", v["error"].as_str().unwrap_or("dogma rechazó al oyente sin decir por qué"));
     }
-    let _ = writeln!(avisos, "{}", cabecera.trim());
+    Ok((v, lector))
+}
+
+/// `dogma --ctl-audio [tasa]`: se conecta al audio del `dogma` que esté corriendo y lo copia a
+/// `salida` hasta que alguno de los dos cierre. La cabecera (una línea JSON) va a `avisos`.
+pub fn volcar_audio(control: &Path, tasa: u32, salida: &mut dyn Write, avisos: &mut dyn Write) -> Result<()> {
+    let (cabecera, mut lector) = abrir_audio(control, tasa)?;
+    let _ = writeln!(avisos, "{cabecera}");
     let mut bloque = [0u8; 4096];
     loop {
         let n = match lector.read(&mut bloque) {

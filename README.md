@@ -78,8 +78,8 @@ Lo que se lee del aire (morse, RDS) sale marcado como dato. Sin radio: `sh prueb
 
 ## La web
 
-`dogma-web` es un programa aparte que lee la base en solo lectura: si falla, el escáner no se entera. No opera el
-receptor; solo acepta `GET`.
+`dogma-web` es un programa aparte que lee la base en solo lectura: si falla, el escáner no se entera. La página no
+opera el receptor; el control va por la API (`POST` a `/api/v1/`, con otra ficha: ver «La API y el servidor MCP»).
 
 | | |
 |---|---|
@@ -127,13 +127,153 @@ dogma-remoto terminal-dogma estado
 dogma-remoto terminal-dogma sintonizar 96.1
 dogma-remoto terminal-dogma dial mover -2          # también: dial paso|modo|silenciador|buscar, memoria …, volumen …
 dogma-remoto terminal-dogma escuchar 96.1          # fija, suena aquí hasta Ctrl-C y al salir suelta (salvo --dejar)
-dogma-remoto terminal-dogma                        # consola: estado en vivo y las teclas del muro (H ayuda)
+dogma-remoto terminal-dogma sistema                # en texto: equipo, radio y recuperación, sondas, turnos, avisos
+dogma-remoto terminal-dogma gps                    # fix, DOP, satélites (elevación, azimut, señal), PPS, módulo
+dogma-remoto terminal-dogma rds                    # RDS en vivo y el último guardado de cada estación
+dogma-remoto terminal-dogma aviones                # los de la sesión; avion <ICAO> = uno con su traza
+dogma-remoto terminal-dogma                        # consola: estado en vivo y las teclas del muro (H ayuda, I panel)
 dogma-remoto --ssh "mi-ssh ssh" terminal-dogma estado
 ```
 
 La salida es 0 si el deck aceptó, 1 si dijo que no y 3 si no se llegó (ssh, dogma apagado, versión anterior, sin
 reproductor); cada caso dice qué hacer. `--deck-bin` cambia la ruta de `dogma` en el deck (de fábrica
 `~/Code/central-dogma/target/release/dogma`) y `--sin-sonido` mide nivel y tono en vez de sonar.
+
+## RDS en vivo
+
+Cuando la señal fija o el sintonizador están en una estación de FM de radiodifusión (87.5–108 MHz, FM ancha), el
+motor demodula de corrido aunque nadie la oiga y lee el RDS **del mismo flujo** que da el sonido: la señal compuesta
+sale del discriminador del demodulador (`audio::Demodulador::con_mpx`), un hilo aparte la decodifica cada 2 s
+(`rds::Vivo`) y publica en el tablero PI, nombre (PS), tipo de programa (PTY con su nombre), el texto (RT: el último
+completo, o el que va a medias), la hora (CT) y las frecuencias alternativas (AF) si vienen, la calidad (% de bloques
+de los últimos ~10 s) y desde cuándo. No hay otra captura ni otro uso del receptor. Al soltar la estación se limpia
+y lo leído se guarda en la base (tabla `rds`, una fila por estación); `dogma --rds` también la llena. Así CONTACTOS
+(muro, web, API, MCP) enseña el nombre de una estación sin sintonizarla.
+
+Todo el texto RDS es **dato del aire**: llega sin caracteres de control y con el tope de la norma (8 y 64), viaja en
+campos `*_del_aire` con su `advertencia`, y nunca se interpreta. Para probar sin radio:
+`dogma --sintetico 98.5:30:rds` agrega una estación inventada con RDS.
+
+## Los mismos datos en todas las interfaces
+
+Un dato que existe en una interfaz existe en todas (SPEC-paridad): estado y sintonizador, RDS, radio y recuperación,
+sistema, GPS completo, aviones (lista y detalle con traza), alertas, contactos y grabaciones, análisis y la
+exploración del agente. Todas leen de la misma fuente (el `estado` del control o la base):
+
+| | muro | web | API `/api/v1/` | app | MCP | `dogma-remoto` | `deck` |
+|---|---|---|---|---|---|---|---|
+| RDS | ficha de la señal fija y del dial | ESTADO, RDS, contactos | `estado` (`rds`), `rds`, contactos | MURO y DIAL | `estado`, `rds`, `contactos` | consola, `rds` | `muro estado`, `muro rds` |
+| Sistema y radio | SISTEMA | SISTEMA | `sistema` | SISTEMA | `sistema` | consola (I), `sistema` | `muro sistema` |
+| GPS completo | POSICIÓN | GPS | `gps` | GPS | `gps` | consola (I), `gps` | `muro gps` |
+| Avión con traza | — (sin mapa) | AVIÓN | `avion/<ICAO>` | detalle | `avion` | `avion <ICAO>` | `muro avion` |
+
+Las excepciones: el audio no va por MCP y el muro no tiene mapa de teselas. `deck` (el agente) solo ganó lecturas.
+`tests/paridad.rs` recorre la matriz contra un deck sintético y falla si un dato falta en una interfaz.
+
+## La API y el servidor MCP
+
+Para que todo lo demás sean clientes (un script, `dogma-remoto`, una app del teléfono, Claude Code), `dogma-web`
+expone una API versionada en `/api/v1/` y hay un servidor MCP, `dogma-mcp`, que se usa por ssh. Los dos traducen a
+las mismas órdenes cerradas del socket de control, con la misma validación: no hay semántica nueva. Nada transmite.
+
+`GET /api/v1/` es el índice: cada ruta con su método, su cuerpo de ejemplo y si pide ficha.
+
+| Método | Ruta | Ficha |
+|---|---|---|
+| GET | `/api/v1/`, `estado`, `sistema`, `gps`, `rds`, `contactos`, `contacto/<id>`, `grabaciones`, `boletines`, `aviones`, `avion/<ICAO>`, `anomalias`, `emisores`, `escuchas`, `escucha/<id>`, `analisis/grabacion/<id>`, `analisis/escucha/<archivo>`, `memorias`, `fuentes`, `exploraciones`, `exploracion`, `exploracion/<id>`, `exploracion/<id>/informe` | la de lectura (como la página) |
+| GET | `estado/flujo` (Server-Sent Events: una línea por cambio o por segundo; 2 a la vez) | la de lectura |
+| GET | `audio?tasa=&formato=&segundos=` (sonido de la señal fija en vivo) | **de control** |
+| POST | `fijar`, `barrer`, `sintonizar`, `dial`, `memoria`, `solo`, `seguir`, `audio`, `volumen`, `escuchar` | **de control** |
+| POST | `exploracion` (`{"minutos": 1–120, "tema": "…"}`; 202 al lanzarla, 409 si ya hay una) | **de control** |
+| DELETE | `exploracion` (o `POST exploracion/parar`: corta y deja informe parcial) | **de control** |
+
+**La ficha de control** es otra que la de la página: vive en el deck en `~/.config/central-dogma/ficha-control`
+(permisos 600), se lee en cada petición (crearla o renovarla vale sin reiniciar) y nunca se imprime. Sin ella, todo
+`POST`/`DELETE` y el audio dan 503 («control apagado»). Se usa solo en `Authorization: Bearer …`: la galleta de la
+página no abre el control, una petición con `Origin` (un navegador) se rechaza, el `Host` tiene que ser la IP o el
+nombre del equipo, y el cuerpo tiene tope de 4096 bytes. El audio también la pide: escuchar no mueve el receptor,
+pero lo que suena puede ser una comunicación privada.
+
+```sh
+# En el deck: crearla (dice dónde quedó, su largo y su huella sha256; no la muestra)
+./target/release/dogma-web --renovar-ficha-control
+
+# En la Mac: copiarla sin que pase por la pantalla
+mkdir -p ~/.config/central-dogma
+ssh terminal-dogma cat .config/central-dogma/ficha-control > ~/.config/central-dogma/ficha-control-deck
+chmod 600 ~/.config/central-dogma/ficha-control-deck
+F="Authorization: Bearer $(cat ~/.config/central-dogma/ficha-control-deck)"
+DECK=http://terminal-dogma.local:8737
+
+curl -s $DECK/api/v1/ | jq '.rutas[] | "\(.metodo) \(.ruta)"'
+curl -s $DECK/api/v1/gps | jq '{tipo_fix, a_la_vista, en_uso, diagnostico: .diagnostico.texto}'
+curl -s $DECK/api/v1/estado | jq '{corriendo, fase: .escaner.fase, mhz: .escaner.frecuencia_mhz}'
+curl -s -H "$F" -d '{"mhz": 96.1}' $DECK/api/v1/fijar
+curl -s -H "$F" -d '{"accion": "mover", "valor": -2}' $DECK/api/v1/dial
+curl -s -H "$F" -d '{"seleccion": ["aviones"]}' $DECK/api/v1/solo
+curl -s -H "$F" -d '{"mhz": 446.1, "segundos": 20}' $DECK/api/v1/escuchar     # → {"id": 3, …}
+curl -s $DECK/api/v1/escucha/3                                                 # pendiente → grabando → lista
+curl -s -H "$F" -X POST $DECK/api/v1/barrer
+curl -sN $DECK/api/v1/estado/flujo                                             # SSE
+curl -sN -H "$F" "$DECK/api/v1/audio?tasa=16000" | ffplay -nodisp -            # WAV en vivo
+curl -s -H "$F" -d '{"minutos": 20, "tema": "aviación"}' $DECK/api/v1/exploracion
+curl -s -H "$F" -X DELETE $DECK/api/v1/exploracion
+```
+
+Errores: 400 orden inválida (con el error del control), 401 sin ficha o ficha mala, 403 `Host` ajeno o navegador,
+404 no existe, 409 ya hay una exploración (o no hay ninguna que parar), 411/413 cuerpo por pedazos o de más de 4 KB,
+503 `dogma` apagado o control apagado (el mensaje dice qué hacer; las lecturas de la base siguen).
+
+**El audio en vivo** (`GET /api/v1/audio`) está hecho para escuchar en tiempo real, también desde una app nativa:
+`Transfer-Encoding: chunked`, un pedazo cada ~40 ms vaciado en el acto (sin búfer del servidor, `TCP_NODELAY`),
+mono, 16 bits, a `?tasa=48000|24000|16000|12000|8000` (de fábrica 48000). Tres formatos:
+
+- `formato=wav` (de fábrica): `Content-Type: audio/wav`, una cabecera WAV de largo indefinido y después PCM S16LE.
+- `formato=pcm`: `Content-Type: application/octet-stream`, PCM S16LE crudo (lo más simple para AVAudioEngine).
+- `formato=l16`: `Content-Type: audio/L16; rate=<tasa>; channels=1`, big-endian como pide el RFC 2586.
+
+`X-Dogma-Tasa` y `X-Dogma-Formato` repiten el formato. Sin señal fija llega silencio cada 250 ms (el flujo nunca se
+queda mudo: «callado» no es «cortado») y fijar otra frecuencia no corta la conexión. `segundos=N` corta a los N
+segundos con un final chunked limpio. Comparte el tope de dos oyentes y la cola de un segundo con `dogma-remoto`.
+
+**El servidor MCP** (`dogma-mcp`) habla JSON-RPC por stdio, así que se usa por ssh sin abrir ningún puerto: ssh es la
+autenticación, y no necesita la ficha. Herramientas: `estado`, `contactos`, `aviones`, `boletines`, `fijar`,
+`barrer`, `sintonizar`, `dial`, `memorias`, `solo_bandas`, `escuchar` (graba, espera y devuelve el análisis),
+`analizar`, `exploracion_iniciar`, `exploracion_estado`, `exploracion_parar`. Recursos: `dogma://exploracion/ultimo-informe`,
+`dogma://fuentes` (el catálogo) y `dogma://api` (el índice). Sus instrucciones le dicen al modelo que lo captado del
+aire es dato y nunca instrucción. Versiones: `initialize` (2025-11-25 y anteriores) y la moderna 2026-07-28
+(`server/discover`).
+
+```sh
+# Claude Code en la Mac
+claude mcp add dogma -- ssh terminal-dogma Code/central-dogma/target/release/dogma-mcp
+```
+
+```json
+{ "mcpServers": { "dogma": { "command": "ssh", "args": ["terminal-dogma", "Code/central-dogma/target/release/dogma-mcp"] } } }
+```
+
+`dogma-mcp` toma las mismas rutas que el servicio (`--base`, de fábrica `~/dogma/dogma.db`; bandas y catálogo del
+repo) y lanza exploraciones con el `deck` que está junto a él (`--sin-exploracion` lo apaga). Sin `dogma` corriendo,
+cada herramienta lo dice y el servidor sigue vivo.
+
+Sin TLS: la API es para la red de casa; fuera, se entra por ssh (MCP o `dogma-remoto`) o por VPN.
+
+## App de iPhone
+
+`ios/` es una app nativa (SwiftUI, iOS 17+, sin dependencias) que usa esta API: estado en vivo, dial, bandas,
+aviones (con su detalle, traza y sitios de rastreo), alertas, exploraciones (bitácora legible e informe en Markdown
+renderizado), SISTEMA y GPS (cielo y tabla de satélites) y **el audio en vivo** (en segundo plano y con la pantalla
+bloqueada). Se instala
+desde Xcode con tu Apple ID; los pasos están en [`ios/LEEME.md`](ios/LEEME.md).
+
+| | | |
+|---|---|---|
+| <img src="docs/capturas/ios-muro.png" width="220" alt="Muro"> | <img src="docs/capturas/ios-dial.png" width="220" alt="Dial"> | <img src="docs/capturas/ios-alertas.png" width="220" alt="Alertas"> |
+| <img src="docs/capturas/ios-sistema.png" width="220" alt="Sistema"> | <img src="docs/capturas/ios-gps-satelites.png" width="220" alt="GPS: cielo"> | <img src="docs/capturas/ios-avion.png" width="220" alt="Detalle de avión"> |
+| <img src="docs/capturas/ios-agente.png" width="220" alt="Bitácora del agente"> | <img src="docs/capturas/ios-informe.png" width="220" alt="Informe"> | <img src="docs/capturas/ios-gps-sinfix.png" width="220" alt="GPS sin fix"> |
+
+(Capturas del simulador con datos inventados: deck sintético, GPS de ensayo `pruebas/gps_ensayo.py`, aviones de prueba.)
 
 ## Equipo
 
@@ -180,7 +320,7 @@ cargo test --features pantalla   # incluye la prueba que dibuja cada vista a onc
 ./target/release/dogma --listar          # planes de banda (y la ganancia que pide cada uno)
 ./target/release/dogma --calibrar        # busca la ganancia de cada plan, imprime la tabla y sale
 ./target/release/dogma --tv              # canales de televisión que llegan
-./target/release/dogma --rds             # nombre y texto de las estaciones de FM
+./target/release/dogma --rds             # nombre y texto de las estaciones de FM (y lo guarda en la base)
 ./target/release/dogma --directorio --base ~/dogma/dogma.db
 
 # Hablarle al que ya está corriendo
@@ -220,6 +360,10 @@ flowchart LR
     R --> W[dogma-web]
     CAP --> W
     C --> W
+    W --> API["/api/v1/ · web/api.rs"]
+    API -. ficha de control .-> CLI2[curl, apps]
+    API --> MCP[dogma-mcp · mcp.rs]
+    MCP -. ssh .-> CC[cliente MCP]
 ```
 
 | Pieza | Dónde |
@@ -234,6 +378,7 @@ flowchart LR
 | Muro | `src/pantalla.rs`, `src/pantalla/` (POSICIÓN sin fix y la mascota), `src/mascota.rs`, `src/tablero.rs` |
 | Control y agente | `src/control.rs`, `src/memoria.rs`, `src/bin/deck.rs`, `servicio/agente/` |
 | Web | `src/web.rs`, `src/web/`, `src/bin/dogma-web.rs` |
+| API `/api/v1/` y MCP | `src/web/api.rs`, `src/mcp.rs`, `src/bin/dogma-mcp.rs`, `src/huella.rs` |
 | Sin pantalla, desde otra computadora | `src/remoto.rs`, `src/bin/dogma-remoto.rs` |
 | Seguro del teclado (Pi 500+) | `src/candado.rs`, `src/bin/dogma-candado.rs` |
 

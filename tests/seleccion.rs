@@ -272,10 +272,10 @@ fn la_guardia_de_la_exploracion_deja_pasar_solo_con_nombres() {
 /// Un bandas.toml como el del repo, con la escucha de alerta de un segundo y por vueltas.
 fn bandas_rapidas(dir: &Path) -> PathBuf {
     let original = include_str!("../bandas.toml");
-    let (largo, por_hora) = ("segundos = 60          # lo que dura cada escucha", "cada_min = 60 ");
+    let (largo, por_hora) = ("segundos = 60          # lo que dura cada escucha", "cada_min = 1440 ");
     assert!(original.contains(largo) && original.contains(por_hora));
     let ruta = dir.join("bandas.toml");
-    std::fs::write(&ruta, original.replace(largo, "segundos = 1 #").replace(por_hora, "# cada_min = 60 ")).unwrap();
+    std::fs::write(&ruta, original.replace(largo, "segundos = 1 #").replace(por_hora, "# cada_min = 1440 ")).unwrap();
     ruta
 }
 

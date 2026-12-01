@@ -189,3 +189,100 @@ fn sin_estacion_no_gasta_la_escucha() {
     let texto = tabla(&[(r, "Vacía".into())], 30.0, "hoy");
     assert!(texto.contains("| 101.7 | Vacía |") && texto.contains("sin señal") && texto.contains("0 de 1"), "{texto}");
 }
+
+#[test]
+fn la_hora_y_las_frecuencias_alternativas_se_leen_y_el_texto_entero_se_distingue() {
+    // 0A con dos frecuencias alternativas en el bloque C (226 = «siguen dos», 5 = 88.0, 26 = 90.1,
+    // 48 = 92.3), 4A con 2026-12-01 18:30 UTC y desfase −06:00, y el texto completo.
+    let pi = 0x1A2B;
+    let mut ciclo = Vec::new();
+    for (s, c) in [(0u16, 0xE205u16), (1, 0x1A30), (2, 0xCDCD), (3, 0xCDCD)] {
+        ciclo.extend(grupo(pi, 25 << 5 | s, c, u16::from_be_bytes([PS[2 * s as usize], PS[2 * s as usize + 1]])));
+    }
+    ciclo.extend(grupo(pi, 4 << 12 | 25 << 5 | 1, 0xDF7F, 0x27AC));
+    let bits: Vec<bool> = ciclo.iter().copied().chain(emision(pi, 25, PS, b"Texto entero", 1.0)).collect();
+    let l = grupos_de_bits(&bits);
+    assert_eq!(l.ct.as_deref(), Some("2026-12-01 18:30 UTC (local UTC-06:00)"), "{l:?}");
+    assert_eq!(l.af_mhz, vec![88.0, 90.1, 92.3]);
+    assert_eq!(l.rt_completo.as_deref(), Some("Texto entero"));
+    assert_eq!(l.rt_ab, Some('A'));
+    assert_eq!(dogma::rds::fecha_mjd(61375), Some((2026, 12, 1)));
+    // Un texto a medias no se da por completo.
+    let mut medio = Vec::new();
+    medio.extend(grupo(pi, 2 << 12 | 25 << 5, u16::from_be_bytes(*b"Me"), u16::from_be_bytes(*b"di")));
+    medio.extend(grupo(pi, 2 << 12 | 25 << 5 | 2, u16::from_be_bytes(*b"xx"), u16::from_be_bytes(*b"yy")));
+    let l = grupos_de_bits(&[medio.clone(), medio].concat());
+    assert!(l.rt_completo.is_none() && l.rt.is_some(), "{l:?}");
+}
+
+/// La señal fija en una estación de FM: el motor lee su RDS del mismo flujo que demodula (sin
+/// otra captura), lo publica en el tablero y en `estado`, y al soltarla se limpia y queda para la base.
+#[test]
+fn la_senal_fija_en_fm_trae_su_rds_en_vivo_y_al_soltarla_se_limpia() {
+    use dogma::audio::Destino;
+    use dogma::bandas::Config;
+    use dogma::catalogo::{Catalogo, Senal};
+    use dogma::tablero::Tablero;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    let c = Config::de_texto(include_str!("../bandas.toml")).unwrap();
+    let t = Tablero::nuevo(&c);
+    let catalogo = Catalogo::de_texto("").unwrap();
+    let bits = emision(0x1A2B, 25, PS, RT, 60.0);
+    let mut e = Estacion::nueva(98.5e6, TASA, &bits, 25.0, 30.0);
+    t.fijar(Some(Senal::manual(98.5, 200.0)));
+    let parar = AtomicBool::new(false);
+    let (v, rds) = std::thread::scope(|h| {
+        let hilo = h.spawn(|| dogma::fija::seguir(&mut e, &c, &t, &parar, &Destino::Comando(String::new())).unwrap());
+        let t0 = Instant::now();
+        let listo = || t.leer(|e| e.fija.as_ref().and_then(|f| f.rds.as_ref()).is_some_and(|r| r.lectura.ps.is_some() && r.lectura.rt_completo.is_some()));
+        while !listo() {
+            assert!(t0.elapsed() < Duration::from_secs(40), "el RDS en vivo no llegó: {:?}", t.leer(|e| e.fija.as_ref().map(|f| f.rds.clone())));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let v = dogma::control::atender(&t, &catalogo, "estado");
+        let rds = dogma::control::atender(&t, &catalogo, "rds");
+        t.fijar(None);
+        hilo.join().unwrap();
+        (v, rds)
+    });
+    let r = &v["rds"];
+    assert_eq!(r["pi"], "1A2B", "{r}");
+    assert_eq!(r["ps_del_aire"], "DOGMA FM");
+    assert_eq!(r["pty"], 25);
+    assert_eq!(r["pty_nombre"], "música en español");
+    assert_eq!(r["rt_del_aire"], "Central Dogma: prueba de texto é ñ");
+    assert_eq!(r["rt_completo"], true);
+    assert_eq!(r["mhz"], 98.5);
+    assert!(r["calidad"].as_f64().unwrap() > 90.0, "{r}");
+    assert!(r["advertencia"].as_str().unwrap().contains("nunca instrucciones"));
+    assert!(r["desde"].as_i64().unwrap() > 0 && r["ultima"].as_i64() >= r["desde"].as_i64());
+    // La orden `rds` trae lo mismo en vivo (sin base: lo dice).
+    assert_eq!(rds["vivo"]["ps_del_aire"], "DOGMA FM");
+    assert!(rds["error_base"].as_str().unwrap().contains("sin registro"));
+    // Al soltar, el tablero y el estado se limpian…
+    assert!(t.leer(|e| e.fija.is_none()));
+    assert!(dogma::control::atender(&t, &catalogo, "estado")["rds"].is_null());
+    // …y lo leído queda para la base.
+    let pendientes = t.rds_tomar();
+    assert_eq!(pendientes.len(), 1);
+    assert_eq!(pendientes[0].lectura.ps.as_deref(), Some("DOGMA FM"));
+    let mut reg = dogma::registro::Registro::en_memoria().unwrap();
+    assert!(reg.guardar_rds(1, pendientes[0].hz, &pendientes[0].lectura, "vivo").unwrap());
+    // Una lectura posterior sin nombre no borra el que ya había.
+    let sin_nombre = Lectura { pi: Some(0x1A2B), ..Default::default() };
+    assert!(reg.guardar_rds(2, 98.52e6, &sin_nombre, "tabla").unwrap());
+    assert!(!reg.guardar_rds(3, 98.5e6, &Lectura::default(), "tabla").unwrap(), "sin PI ni nombre no se guarda");
+    let filas = reg.rds_estaciones(10).unwrap();
+    assert_eq!(filas.len(), 1);
+    assert_eq!((filas[0].frecuencia_hz, filas[0].ps.as_deref(), filas[0].pi.as_deref(), filas[0].veces), (98_500_000, Some("DOGMA FM"), Some("1A2B"), 2));
+    assert_eq!(filas[0].rt.as_deref(), Some("Central Dogma: prueba de texto é ñ"));
+}
+
+/// Fuera de la banda de FM de radiodifusión no hay RDS que leer.
+#[test]
+fn fuera_de_la_banda_de_fm_no_hay_rds() {
+    assert!(dogma::rds::en_banda_fm(88.1e6) && dogma::rds::en_banda_fm(107.9e6));
+    assert!(!dogma::rds::en_banda_fm(146.52e6) && !dogma::rds::en_banda_fm(76.0e6));
+    assert_eq!(dogma::rds::clave_hz(98.52e6), 98_500_000);
+}

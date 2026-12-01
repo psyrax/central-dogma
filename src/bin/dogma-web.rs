@@ -1,9 +1,12 @@
-//! dogma-web: ver el deck desde otro equipo de la red. Solo lectura.
+//! dogma-web: ver el deck desde otro equipo de la red, y la API `/api/v1/` para operarlo.
 //!
 //! Sirve una página con el estado del escáner, los contactos y las grabaciones (que demodula al
-//! vuelo para oírlas). No opera el receptor: lee la base, la carpeta de capturas y le pregunta
-//! `estado` a `dogma`. De fábrica escucha solo en este equipo; para la red hay que pedirlo con
-//! `--escucha 0.0.0.0:8737`, y entonces exige la ficha (`dogma-web --ficha` la muestra).
+//! vuelo para oírlas). La página no opera el receptor: lee la base, la carpeta de capturas y le
+//! pregunta `estado` a `dogma`. De fábrica escucha solo en este equipo; para la red hay que
+//! pedirlo con `--escucha 0.0.0.0:8737`, y entonces exige la ficha (`dogma-web --ficha` la muestra).
+//!
+//! La API de control (`POST`/`DELETE` en `/api/v1/`) exige otra ficha, la de control, que se crea
+//! con `dogma-web --renovar-ficha-control` y nunca se imprime. Sin ella, el control está apagado.
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -12,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "dogma-web", version, about = "Página de solo lectura del escáner: estado, contactos y grabaciones")]
+#[command(name = "dogma-web", version, about = "Página del escáner (solo lectura) y API /api/v1/ (control con ficha de control)")]
 struct Args {
     /// Base SQLite del escáner (la misma de `dogma --base`). Se abre en solo lectura.
     #[arg(long, default_value = "dogma.db")]
@@ -73,6 +76,37 @@ struct Args {
     /// Tope de conexiones atendidas a la vez.
     #[arg(long, default_value_t = web::MAX_CONEXIONES_DEFECTO)]
     max_conexiones: usize,
+
+    /// Archivo de la ficha de control de la API (POST/DELETE). Sin esto:
+    /// ~/.config/central-dogma/ficha-control. Si no existe, el control está apagado (503).
+    #[arg(long, value_name = "ARCHIVO")]
+    ficha_control_archivo: Option<PathBuf>,
+
+    /// Crea (o cambia) la ficha de control y sale. No la imprime: dice dónde quedó, su largo y
+    /// el principio de su huella sha256, para comparar con la copia del cliente. Vale sin reiniciar.
+    #[arg(long)]
+    renovar_ficha_control: bool,
+
+    /// Dice si hay ficha de control, su largo y su huella (no la ficha), y sale.
+    #[arg(long)]
+    ficha_control: bool,
+
+    /// El programa deck, para lanzar exploraciones desde la API. Sin esto: el deck que está
+    /// junto a este programa (target/release/deck).
+    #[arg(long, value_name = "RUTA")]
+    deck_bin: Option<PathBuf>,
+
+    /// La API no lanza exploraciones (POST /api/v1/exploracion da 503).
+    #[arg(long)]
+    sin_exploracion: bool,
+
+    /// (Pruebas.) Las exploraciones de la API corren con el Claude falso de DECK_CLAUDE.
+    #[arg(long, hide = true)]
+    explorar_ensayo: bool,
+
+    /// (Pruebas, solo con --explorar-ensayo.) El reloj de la exploración en segundos.
+    #[arg(long, hide = true)]
+    explorar_reloj_s: Option<f64>,
 }
 
 fn main() -> Result<()> {
@@ -88,6 +122,33 @@ fn main() -> Result<()> {
             eprintln!("reinicia dogma-web para que valga la nueva: systemctl --user restart dogma-web");
         }
         return Ok(());
+    }
+
+    let ruta_control = args.ficha_control_archivo.clone().unwrap_or_else(web::api::ruta_ficha_control);
+    if args.renovar_ficha_control || args.ficha_control {
+        // La ficha de control no sale en ninguna pantalla: se confirma con su largo y su huella.
+        let ficha = if args.renovar_ficha_control {
+            web::ficha_renovar(&ruta_control)?
+        } else {
+            match std::fs::metadata(&ruta_control) {
+                Ok(_) => web::ficha_leer_o_crear(&ruta_control)?,
+                Err(_) => {
+                    println!("no hay ficha de control en {}: el control de la API está apagado. Créala con: dogma-web --renovar-ficha-control", ruta_control.display());
+                    return Ok(());
+                }
+            }
+        };
+        println!("ficha de control en {} ({}, permisos 600)", ruta_control.display(), dogma::huella::de_ficha(&ficha));
+        println!("cópiala al cliente sin que pase por la pantalla, p. ej. desde la Mac:");
+        println!("  ssh <deck> cat {} > ~/.config/central-dogma/ficha-control-deck && chmod 600 ~/.config/central-dogma/ficha-control-deck", ruta_control.display());
+        println!("y compara la huella allá: shasum -a 256 ~/.config/central-dogma/ficha-control-deck (sin el salto de línea final: tr -d '\\n' < archivo | shasum -a 256)");
+        if args.renovar_ficha_control {
+            println!("vale desde ya (no hace falta reiniciar dogma-web); la anterior dejó de servir");
+        }
+        return Ok(());
+    }
+    if args.explorar_reloj_s.is_some() && !args.explorar_ensayo {
+        anyhow::bail!("--explorar-reloj-s solo vale con --explorar-ensayo");
     }
 
     let escucha: SocketAddr = args
@@ -145,6 +206,16 @@ fn main() -> Result<()> {
         }
     }
 
+    // De fábrica, el deck que está junto a este programa (los dos salen de cargo build).
+    let deck_bin = args.deck_bin.clone().or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("deck"))).filter(|d| d.is_file()));
+    let lanzador = match (args.sin_exploracion, deck_bin) {
+        (true, _) => None,
+        (false, None) => {
+            eprintln!("dogma-web: no encontré el programa deck junto a este: la API no lanzará exploraciones. Pasa --deck-bin <ruta>");
+            None
+        }
+        (false, Some(deck_bin)) => Some(web::api::Lanzador { deck_bin, ensayo: args.explorar_ensayo, reloj_s: args.explorar_reloj_s }),
+    };
     let servidor = web::servir(web::Opciones {
         base: args.base.clone(),
         capturas,
@@ -159,7 +230,16 @@ fn main() -> Result<()> {
         max_conexiones: args.max_conexiones,
         datos_de_vuelos,
         mapa,
+        ficha_control: Some(ruta_control.clone()),
+        lanzador,
     })?;
+    eprintln!(
+        "dogma-web: API en /api/v1/. Control (POST/DELETE): {}",
+        match std::fs::read_to_string(&ruta_control) {
+            Ok(f) => format!("encendido, ficha de control {} ({})", ruta_control.display(), dogma::huella::de_ficha(f.trim())),
+            Err(_) => format!("APAGADO hasta que exista {} (dogma-web --renovar-ficha-control)", ruta_control.display()),
+        }
+    );
     match ficha {
         None if args.sin_ficha && !escucha.ip().is_loopback() => {
             eprintln!("dogma-web: escuchando en http://{} SIN FICHA y sin TLS: lo ve cualquiera que alcance el puerto. Que el cortafuegos lo limite a la red de casa", servidor.direccion())

@@ -330,6 +330,20 @@ impl Muro {
         self.memorias.seguir_dial(t.dial().mhz);
     }
 
+    /// Tecla W: pide una escucha de alerta ya (`alerta ahora`) y enseña ALERTAS, que dice si
+    /// espera turno, escucha o ya terminó. Si ya va una, el aviso lo dice y no se pide otra.
+    fn pedir_alerta(&mut self, ahora: Instant) {
+        let ts = crate::registro::ahora();
+        let aviso = match self.tablero.alerta_pedir(ts) {
+            Ok(()) => "alerta a pedido: corre al terminar el plan en curso".to_string(),
+            Err(e) => format!("alerta a pedido: {e}"),
+        };
+        self.tablero.avisos(ts, &[aviso]);
+        if let Some(i) = crate::control::PANTALLAS.iter().position(|p| *p == "alertas") {
+            self.rot.alerta(i, ALERTA, ahora);
+        }
+    }
+
     /// Las teclas del sintonizador. Aquí las flechas mueven el dial y los dígitos teclean una
     /// frecuencia: nada de esto llega a la rotación de pantallas ni a AJUSTES.
     fn teclas_sintonizador(&mut self, ctx: &egui::Context) {
@@ -703,6 +717,11 @@ impl eframe::App for Muro {
         if tecla(egui::Key::B) {
             self.tablero.fijar(None);
             self.menu = false;
+        }
+        // W: escuchar la alerta ahora (la misma escucha del turno, al terminar el plan en curso).
+        // El muro pasa a ALERTAS, donde se ve si espera turno, escucha o ya terminó.
+        if tecla(egui::Key::W) && !self.menu && !self.ajustes_abierto {
+            self.pedir_alerta(ahora);
         }
         // X: no volver a detenerse en la señal seguida en lo que queda de la sesión.
         if tecla(egui::Key::X) && !self.menu && !self.ajustes_abierto {
@@ -1700,7 +1719,7 @@ impl Muro {
             Vista::Fija if e.seguida => "A AUDIO · + − VOLUMEN · B SALTAR · X EXCLUIR · M FIJAR OTRA · C AJUSTES".to_string(),
             Vista::Fija => "A AUDIO · + − VOLUMEN · B VOLVER A BARRER · M OTRA SEÑAL · C AJUSTES".to_string(),
             Vista::Rotacion if l.angosta => format!("{}/{} · {giro} · M SEÑALES · C AJUSTES · T AGENTE", self.rot.actual + 1, PANTALLAS.len()),
-            Vista::Rotacion => format!("PANTALLA {}/{} · {giro} · M SEÑALES · C AJUSTES · T AGENTE · E EXPLORAR", self.rot.actual + 1, PANTALLAS.len()),
+            Vista::Rotacion => format!("PANTALLA {}/{} · {giro} · M SEÑALES · C AJUSTES · T AGENTE · E EXPLORAR · W ALERTA", self.rot.actual + 1, PANTALLAS.len()),
         };
         // Cuando no se barre todo se dice aquí, en ámbar («SOLO: AVIONES», «3 DE 10 BANDAS»): junto
         // al segundo idioma si los dos caben; si no, en su lugar.
@@ -2040,6 +2059,9 @@ fn ficha_dial(l: &L, d: Rect, e: &Estado, fija: Option<&crate::tablero::Fija>, x
         }
         y = l.dato_cabe(pos2(x0, y), "NIVEL SOBRE EL PISO", &nivel, 64.0 * fz, color, ancho - l.s(110.0));
     }
+    if let Some(r) = fija.and_then(|f| f.rds.as_ref()) {
+        y = bloque_rds(l, x0, y, ancho, tope, fz, r);
+    }
     if l.cabe_dato(y, 38.0 * fz, tope) {
         let silenciador = if dial.silenciador_db > 0.0 { format!("+{:.0} dB", dial.silenciador_db) } else { "ABIERTO".into() };
         l.dato_cabe(pos2(x0, y), "SILENCIADOR", &silenciador, 38.0 * fz, VERDE, ancho * 0.4 - l.s(10.0));
@@ -2072,6 +2094,48 @@ fn ficha_dial(l: &L, d: Rect, e: &Estado, fija: Option<&crate::tablero::Fija>, x
         l.mono_cabe(pos2(x0, y), Align2::LEFT_TOP, linea, 14.0, 13.0, VERDE_MEDIO, ancho);
         y += l.s(21.0);
     }
+}
+
+/// El RDS de la estación (señal fija o sintonizador): el nombre grande, tipo, PI y calidad, y el
+/// texto en hasta dos renglones. Lo escribió la estación: se pinta tal cual, sin interpretarlo
+/// (ya viene sin caracteres de control y con su tope). Pone lo que quepa antes de `tope`.
+fn bloque_rds(l: &L, x: f32, mut y: f32, ancho: f32, tope: f32, fz: f32, r: &crate::rds::EnVivo) -> f32 {
+    use crate::rds::{del_aire, nombre_pty, MAX_PS, MAX_RT};
+    let lec = &r.lectura;
+    if !l.cabe_dato(y, 40.0 * fz, tope) {
+        return y;
+    }
+    let nombre = lec.ps.as_deref().map(|p| format!("«{}»", del_aire(p, MAX_PS))).unwrap_or_else(|| "SIN NOMBRE".into());
+    y = l.dato_cabe(pos2(x, y), "RDS · NOMBRE DE LA ESTACIÓN", &nombre, 40.0 * fz, AMBAR, ancho);
+    if y + l.s(21.0) <= tope {
+        let mut partes = Vec::new();
+        if let Some(p) = lec.pty.filter(|p| *p != 0) {
+            partes.push(nombre_pty(p).to_uppercase());
+        }
+        if let Some(pi) = lec.pi {
+            partes.push(format!("PI {pi:04X}"));
+        }
+        partes.push(format!("{:.0} % BLOQUES", lec.calidad()));
+        l.mono_cabe(pos2(x, y), Align2::LEFT_TOP, &partes.join(" · "), 15.0, 13.0, VERDE, ancho);
+        y += l.s(21.0);
+    }
+    let (texto, completo) = match (&lec.rt_completo, &lec.rt) {
+        (Some(t), _) => (Some(t), true),
+        (None, Some(t)) => (Some(t), false),
+        _ => (None, false),
+    };
+    if let Some(t) = texto {
+        let t = del_aire(t, MAX_RT) + if completo { "" } else { " …" };
+        let letras = ((ancho / (l.s(15.0) * 0.61)) as usize).clamp(12, 70);
+        for linea in partir(&t, letras).iter().take(2) {
+            if y + l.s(21.0) > tope {
+                break;
+            }
+            l.mono_cabe(pos2(x, y), Align2::LEFT_TOP, linea, 15.0, 13.0, AMBAR, ancho);
+            y += l.s(21.0);
+        }
+    }
+    y + l.s(8.0)
 }
 
 /// La lista de memorias del sintonizador: las propias primero (con su cuadro lleno, en ámbar) y
@@ -2197,6 +2261,9 @@ fn ficha_fija(l: &L, d: Rect, e: &Estado, f: &crate::tablero::Fija) {
             l.mono(pos2(cb.right(), y), Align2::RIGHT_TOP, if f.presente { "PRESENTE" } else { "SIN SEÑAL" }, 17.0, color);
         }
         y = l.dato_cabe(pos2(x, y), "NIVEL SOBRE EL PISO", &nivel, 78.0 * fz, color, ancho - l.s(110.0));
+    }
+    if let Some(r) = &f.rds {
+        y = bloque_rds(l, x, y, ancho, tope, fz, r);
     }
     if l.cabe_dato(y, 40.0 * fz, tope) {
         let desvio = if f.presente { format!("{:+.1} kHz", f.desvio_hz / 1e3) } else { "—".into() };
@@ -2686,7 +2753,7 @@ fn contactos(l: &L, r: Rect, e: &Estado, ts: i64, cat: &Catalogo) {
     for m in 0..mitades {
         let dm = Rect::from_min_size(pos2(d.left() + (w + entre) * m as f32, d.top()), vec2(w, d.height()));
         let desde = (m * caben).min(vistos.len());
-        tabla_contactos(l, dm, &vistos[desde..(desde + caben).min(vistos.len())], ts, cat);
+        tabla_contactos(l, dm, &vistos[desde..(desde + caben).min(vistos.len())], ts, cat, &e.rds_conocidos);
     }
     if e.vistos.is_empty() {
         l.vacio(Rect::from_min_max(pos2(d.left(), d.top() + l.s(28.0)), d.max), "SIN CONTACTOS", "nada ha pasado del umbral en esta sesión · sin antena el piso es plano y eso no es un hallazgo");
@@ -2716,7 +2783,7 @@ fn contactos(l: &L, r: Rect, e: &Estado, ts: i64, cat: &Catalogo) {
 }
 
 /// Una tabla de contactos dentro de `d`: encabezados y un renglón por señal.
-fn tabla_contactos(l: &L, d: Rect, filas: &[&crate::tablero::Visto], ts: i64, cat: &Catalogo) {
+fn tabla_contactos(l: &L, d: Rect, filas: &[&crate::tablero::Visto], ts: i64, cat: &Catalogo, rds: &[(i64, String)]) {
     let (alto, tam) = l.renglon();
     // Columnas medidas en letras, no en fracciones del ancho: las de la izquierda se cuentan desde la
     // izquierda, las de la derecha desde la derecha, y el nombre se queda con lo que sobre. Si al
@@ -2770,9 +2837,18 @@ fn tabla_contactos(l: &L, d: Rect, filas: &[&crate::tablero::Visto], ts: i64, ca
             l.p.rect_filled(barra, 0.0, if v.nuevo { AMBAR } else { VERDE_MEDIO });
         }
         l.mono(pos2(x_db, y), Align2::LEFT_CENTER, format!("+{:.0} dB", v.snr_db), tam, c);
-        // Si el catálogo la conoce, su nombre dice más que la clase.
-        let que = cat.buscar(v.canal_hz as f64).map(|s| s.nombre.as_str()).unwrap_or(&v.clase);
-        l.mono(pos2(x_nombre, y), Align2::LEFT_CENTER, recorta(que, letras_nombre), tam * 0.9, c);
+        // Si el catálogo la conoce, su nombre dice más que la clase; en FM, también el nombre que
+        // manda la estación por RDS (el último guardado en la base).
+        let hz = v.canal_hz as f64;
+        let del_catalogo = cat.buscar(hz).map(|s| s.nombre.as_str());
+        let del_rds = crate::rds::en_banda_fm(hz).then(|| rds.iter().find(|(h, _)| *h == crate::rds::clave_hz(hz)).map(|(_, n)| crate::rds::del_aire(n, crate::rds::MAX_PS))).flatten().filter(|n| !n.is_empty());
+        let que = match (del_catalogo, del_rds) {
+            (Some(n), Some(ps)) => format!("{n} «{ps}»"),
+            (None, Some(ps)) => format!("«{ps}»"),
+            (Some(n), None) => n.to_string(),
+            (None, None) => v.clase.clone(),
+        };
+        l.mono(pos2(x_nombre, y), Align2::LEFT_CENTER, recorta(&que, letras_nombre), tam * 0.9, c);
         if con_plan {
             l.mono(pos2(x_plan, y), Align2::LEFT_CENTER, recorta(&v.plan, 6), tam, c);
         }
@@ -2916,6 +2992,15 @@ fn lista_bandas(l: &L, r: Rect, e: &Estado, ahora: Instant, sel: &crate::selecci
 /// - apaisada: GPS a la izquierda (56 %) y recorrido a la derecha; vertical: uno sobre otro;
 /// - las cifras grandes se achican según el alto del panel para que quepan los tres renglones.
 fn posicion(l: &L, r: Rect, e: &Estado, ahora: Instant) {
+    // Con aviones oídos en la sesión, abajo va su lista (lo mismo que en la web, la API, la app,
+    // el MCP y dogma-remoto); lo demás se acomoda arriba.
+    let r = if e.aviones.recientes.is_empty() {
+        r
+    } else {
+        let corte = r.bottom() - (r.height() * 0.34).max(l.s(130.0));
+        aviones_muro(l, Rect::from_min_max(pos2(r.left(), corte + l.s(16.0)), r.max), e);
+        Rect::from_min_max(r.min, pos2(r.right(), corte))
+    };
     let fix = e.posicion.as_ref().and_then(|p| p.vigente_en(ahora));
     // Sin fix la pantalla es otra: lo que el receptor dice de sí mismo (`gps::sin_fix`).
     if let (None, Some(p)) = (&fix, &e.posicion) {
@@ -2954,6 +3039,38 @@ fn posicion(l: &L, r: Rect, e: &Estado, ahora: Instant) {
         }
     }
     recorrido(l, dd, e);
+}
+
+/// Los aviones de la sesión, los más recientes primero: dirección, indicativo (validado), altitud,
+/// velocidad, distancia y código. Lo que no cabe se queda fuera; el detalle con su traza está en
+/// la web, la API, la app, el MCP y `dogma-remoto avion <ICAO>`.
+fn aviones_muro(l: &L, r: Rect, e: &Estado) {
+    let a = &e.aviones;
+    let d = l.panel(r, "D-03", &format!("AVIONES / {}", l.l2("航空機", "AIRCRAFT")), VERDE_MEDIO);
+    let alto = l.s(21.0).max(12.0);
+    let mut y = d.top();
+    let cabeza = format!("{} EN LA SESIÓN · {} EN LA BASE", a.en_sesion, a.en_base.map_or("—".into(), |n| n.to_string()));
+    l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, &cabeza, 15.0, 13.0, VERDE_MEDIO, d.width());
+    y += alto + l.s(4.0);
+    for v in a.recientes.iter().filter(|v| crate::adsb::icao_valido(&v.icao)) {
+        if y + alto > d.bottom() {
+            break;
+        }
+        let indicativo = v.indicativo.as_deref().filter(|i| crate::adsb::indicativo_valido(i)).unwrap_or("—");
+        let codigo = v.codigo.as_deref().filter(|k| crate::adsb::codigo_valido(k));
+        let emergencia = codigo.is_some_and(|k| ["7500", "7600", "7700"].contains(&k));
+        let linea = format!(
+            "{} {:<8} {:>6} ft {:>4} kt {:>6} km {}",
+            v.icao,
+            indicativo,
+            v.altitud_ft.map_or("—".into(), |x| x.to_string()),
+            v.velocidad_kt.map_or("—".into(), |x| format!("{x:.0}")),
+            v.distancia_km.map_or("—".into(), |x| format!("{x:.1}")),
+            codigo.unwrap_or("")
+        );
+        l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, linea.trim_end(), 15.0, 13.0, if emergencia { ROJO } else { VERDE }, d.width());
+        y += alto;
+    }
 }
 
 /// El recorrido guardado en la base, dentro de `dd`: la línea, dónde quedó el deck y la escala.
@@ -3244,6 +3361,19 @@ fn alertas(l: &L, r: Rect, e: &Estado, ts: i64) {
     boletin_alerta(l, db, &e.alerta, ts);
 }
 
+/// El renglón «A PEDIDO» de ALERTAS: la escucha pedida con W (o `alerta ahora`) y cómo acabó la última.
+fn texto_pedida(a: &EstadoAlerta, ts: i64) -> String {
+    match (a.pedida, a.escuchando, &a.ultima_pedida) {
+        (true, false, _) => "esperando turno".into(),
+        (true, true, _) => "escuchando".into(),
+        (false, _, Some(p)) => match &p.error {
+            Some(_) => format!("no corrió · hace {}", hace(ts - p.fin_ts)),
+            None => format!("hace {} · {} boletín{}", hace(ts - p.fin_ts), p.boletines, if p.boletines == 1 { "" } else { "es" }),
+        },
+        (false, _, None) => "W la escucha ya".into(),
+    }
+}
+
 /// Tope de la barra de nivel de un canal de alerta, en dB sobre el piso.
 const ALERTA_BARRA_DB: f32 = 30.0;
 
@@ -3255,6 +3385,8 @@ fn escucha_alerta(l: &L, d: Rect, a: &EstadoAlerta, ts: i64) {
         ("APAGADA".to_string(), VERDE_TENUE)
     } else if let Some(mhz) = a.canal_abierto.filter(|_| a.escuchando) {
         (format!("OYENDO {mhz:.3}"), VERDE)
+    } else if a.pedida && !a.escuchando {
+        ("ESPERANDO TURNO".to_string(), AMBAR)
     } else if a.escuchando {
         ("ESCUCHANDO".to_string(), VERDE)
     } else if a.continuo {
@@ -3340,6 +3472,7 @@ fn escucha_alerta(l: &L, d: Rect, a: &EstadoAlerta, ts: i64) {
 
     let filas = [
         ("ÚLTIMA ESCUCHA", a.ultima_escucha.map(|t| format!("hace {}", hace(ts - t))).unwrap_or_else(|| "todavía no".into())),
+        ("A PEDIDO (W)", texto_pedida(a, ts)),
         (
             "BOLETINES",
             format!("{} sesión · {} base", a.boletines, a.boletines_en_base.map(|n| n.to_string()).unwrap_or_else(|| "sin".into())),
@@ -3675,6 +3808,48 @@ pub fn fija_ejemplo() -> crate::tablero::Fija {
         presentes: 963,
         desde: ahora,
         seguida: None,
+        rds: None,
+    }
+}
+
+/// Una estación de FM fija del estado de ejemplo, con su RDS. Inventada.
+pub fn fija_fm_ejemplo() -> crate::tablero::Fija {
+    let mut f = fija_ejemplo();
+    f.senal = Senal {
+        mhz: 98.5,
+        nombre: "Estación de ejemplo con nombre largo".into(),
+        indicativo: "XX-FM".into(),
+        modulacion: "wfm".into(),
+        ancho_khz: 200.0,
+        nota: "Inventada para revisar el diseño; no corresponde a ninguna estación.".into(),
+        confirmada: false,
+    };
+    f.vista = plan_ejemplo(4, "fija", "Acercamiento de ejemplo", 98.4, 98.6, 2.0, "wfm", Instant::now());
+    let ts = crate::registro::ahora();
+    f.rds = Some(rds_ejemplo(98.5e6, ts));
+    f
+}
+
+/// Un RDS inventado con todo lleno y el texto más largo que permite la norma.
+pub fn rds_ejemplo(hz: f64, ts: i64) -> crate::rds::EnVivo {
+    crate::rds::EnVivo {
+        hz,
+        desde: ts - 95,
+        ultima: ts - 1,
+        lectura: crate::rds::Lectura {
+            pi: Some(0x1A2B),
+            ps: Some("EJEMPLO ".into()),
+            pty: Some(25),
+            rt: Some("Texto de ejemplo del RDS: sesenta y cuatro caracteres justos aqu".into()),
+            rt_completo: Some("Texto de ejemplo del RDS: sesenta y cuatro caracteres justos aqu".into()),
+            rt_ab: Some('A'),
+            ct: Some("2026-12-01 18:30 UTC (local UTC-06:00)".into()),
+            af_mhz: vec![88.0, 90.1],
+            grupos: 240,
+            bloques_buenos: 950,
+            bloques: 960,
+            tipos: Default::default(),
+        },
     }
 }
 
@@ -3816,6 +3991,9 @@ pub fn estado_ejemplo(con_fija: bool) -> Estado {
         excluidas: Vec::new(),
         ordenes: Default::default(),
         muro: None,
+        ruta_base: None,
+        rds_por_guardar: Vec::new(),
+        rds_conocidos: vec![(crate::rds::clave_hz(98.5e6), "EJEMPLO ".into())],
         aviso_agente: Some((ts, "revisando la banda aérea de ejemplo y comparando los contactos nuevos contra el catálogo antes de proponer cuáles conviene seguir de cerca durante la próxima vuelta completa del barrido de todas las bandas".into())),
         radio: Default::default(),
         alerta: alerta_ejemplo(ts),
@@ -3977,6 +4155,18 @@ pub fn alerta_ejemplo(ts: i64) -> EstadoAlerta {
         cola: 1,
         transcribiendo: Some(42),
         aviso: Some("multimon-ng de ejemplo no está instalado: se usa solo el decodificador propio".into()),
+        pedida: false,
+        pedida_ts: None,
+        ultima_pedida: Some(crate::tablero::PedidaHecha {
+            pedida_ts: ts - 1560,
+            inicio_ts: Some(ts - 1520),
+            fin_ts: ts - 1460,
+            segundos: 60.0,
+            boletines: 1,
+            mas_fuerte_mhz: Some(162.55),
+            mas_fuerte_db: Some(18.4),
+            error: None,
+        }),
     }
 }
 

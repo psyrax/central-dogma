@@ -487,3 +487,28 @@ fn bandas_toml_del_repo_declara_las_tres_sondas() {
     assert!(Config::de_texto(&format!("{una}caduca_rotativas_h = 12\n")).is_ok());
     assert!(format!("{:#}", Config::de_texto(&format!("{una}caduca_rotativas_h = -1\n")).unwrap_err()).contains("caduca_rotativas_h"));
 }
+
+/// Si el motor sale por un error y el vigía lo vuelve a lanzar, las sondas de la corrida anterior
+/// se apagan al soltarlas: no se quedan con el radio (2026-12-01, el GPS «caído» que sí hablaba).
+#[test]
+fn soltar_las_sondas_las_apaga_y_la_siguiente_corrida_toma_el_radio() {
+    let marca = format!("dogma-suelta-{}", std::process::id());
+    let dir = temporal("suelta");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gps.txt"), format!("{RMC}\n{GGA}\n")).unwrap();
+    // Como el gps.sh de verdad: un candado sobre el radio (aquí un directorio: la Mac no trae flock); la segunda que
+    // llegue con el candado tomado sale con 2.
+    let guion = format!(
+        "mkdir {d}/radio.lock 2>/dev/null || exit 2; exec 3<&0; (while :; do cat {d}/gps.txt; sleep 0.1; done) & H=$!; cat <&3 >/dev/null; kill $H; rmdir {d}/radio.lock; exit 0 # {marca}",
+        d = dir.display()
+    );
+    let primera = lanzar(&[sonda("gps", FormatoSonda::Nmea, guion.clone())], None, rapido());
+    assert!(espera(5.0, || primera.posicion.vigente().is_some()), "la primera corrida no dio fix");
+    drop(primera);
+    assert!(espera(2.0, || vivos(&marca).is_empty()), "al soltarla quedaron procesos: {}", vivos(&marca));
+    let segunda = lanzar(&[sonda("gps", FormatoSonda::Nmea, guion)], None, rapido());
+    assert!(espera(5.0, || segunda.posicion.vigente().is_some()), "la segunda no tomó el radio: {}", segunda.resumen());
+    assert_eq!(segunda.cuenta("gps").unwrap().caidas, 0, "{}", segunda.resumen());
+    drop(segunda);
+    let _ = std::fs::remove_dir_all(&dir);
+}

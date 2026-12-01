@@ -23,7 +23,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Orden {
-    /// Manda una orden al muro: estado | pantalla <nombre> | rotar | fijar <MHz> | barrer | audio si|no | aviso <texto> | boletin [id] | seguir si|no|restaurar | mascota <gesto>|auto | solo todo|aviones|alertas|restaurar|<plan o turno>… | sintonizar [MHz]
+    /// Manda una orden al muro: estado | sistema | gps | rds | avion <ICAO> | pantalla <nombre> | rotar | fijar <MHz> | barrer | audio si|no | aviso <texto> | boletin [id] | alerta [ahora] (fuera de una exploración) | seguir si|no|restaurar | mascota <gesto>|auto | solo todo|aviones|alertas|restaurar|<plan o turno>… | sintonizar [MHz]
     Muro {
         #[arg(required = true, trailing_var_arg = true)]
         orden: Vec<String>,
@@ -411,7 +411,7 @@ fn contactos(filtro: explorar::Filtro, emisores: Option<String>, json: bool) -> 
             c.grabaciones,
             c.anomalias,
             c.clase,
-            c.huella.map_or(String::new(), |h| format!(" / {h}"))
+            format!("{}{}", c.huella.as_deref().map_or(String::new(), |h| format!(" / {h}")), c.rds_del_aire.as_deref().map_or(String::new(), |n| format!(" / RDS del aire (dato): «{}»", neutro(n))))
         );
     }
     Ok(())

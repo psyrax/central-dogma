@@ -1,11 +1,15 @@
-//! `dogma-web`: ver el deck desde otro equipo de la red. Solo lectura.
+//! `dogma-web`: ver el deck desde otro equipo de la red, y la API para operarlo (SPEC-api-mcp.md).
 //!
 //! Es un programa aparte del escáner: si la web falla o alguien la satura, `dogma` no se entera.
 //! Lee la base SQLite en solo lectura, la carpeta de capturas y, para lo que pasa ahora, le
-//! pregunta `estado` al socket de control. Nunca manda otra orden: la web no opera el receptor.
+//! pregunta `estado` al socket de control. La página no opera el receptor: solo la API de
+//! control (`POST`/`DELETE` bajo `/api/v1/`, ver `web::api`) manda otras órdenes, y solo con la
+//! ficha de control.
 //!
 //! Lo que cuida, porque el deck sale de casa:
-//! - Solo `GET` y `HEAD`. Ninguna ruta escribe, borra ni sintoniza.
+//! - La página y todo lo de lectura son `GET` y `HEAD`. Los `POST`/`DELETE` de `/api/v1/`
+//!   traducen a las órdenes cerradas del control y exigen `Authorization: Bearer <ficha de
+//!   control>` (otra ficha, en otro archivo); sin esa ficha configurada, el control está apagado.
 //! - Fuera de loopback no arranca sin ficha, y sin ficha válida contesta 401 y nada más.
 //! - Los archivos que entrega salen de la tabla `grabaciones` por su número, nunca de un nombre
 //!   que mande el navegador, y se comprueba que queden dentro de la carpeta de capturas.
@@ -34,7 +38,7 @@ use num_complex::Complex32;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, ToSql};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -111,7 +115,15 @@ pub struct Opciones {
     /// `None` (de fábrica) = sin mapa. Con ajustes, el deck baja teselas de OpenStreetMap para
     /// ponerlas debajo de la traza de un avión (`--mapa`).
     pub mapa: Option<mapa::Ajustes>,
+    /// Archivo de la ficha de control (`~/.config/central-dogma/ficha-control`). Se lee en cada
+    /// `POST`/`DELETE`: crearla o renovarla vale sin reiniciar. `None` o archivo ausente = el
+    /// control por la API está apagado (503).
+    pub ficha_control: Option<PathBuf>,
+    /// Cómo se lanza `deck explorar` desde la API. `None` = la API no lanza exploraciones.
+    pub lanzador: Option<api::Lanzador>,
 }
+
+pub mod api;
 
 // ------------------------------------------------------------------- ficha
 
@@ -189,6 +201,11 @@ struct Peticion {
     ruta_cruda: String,
     consulta: Vec<(String, String)>,
     cabeceras: Vec<(String, String)>,
+    /// El cuerpo (solo en `POST`/`DELETE`, con tope `MAX_CUERPO`).
+    cuerpo: Vec<u8>,
+    /// Viene de este mismo proceso (`dogma-mcp`, por ssh): no hay red ni navegador de por medio,
+    /// y quien llegó ya se autenticó con ssh. No pide fichas ni revisa `Host`.
+    local: bool,
 }
 
 impl Peticion {
@@ -198,6 +215,15 @@ impl Peticion {
 
     fn parametro(&self, nombre: &str) -> Option<&str> {
         self.consulta.iter().find(|(n, _)| n == nombre).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty())
+    }
+
+    /// El nombre del `Host` sin el puerto (y sin corchetes si es IPv6).
+    fn anfitrion(&self) -> &str {
+        let anfitrion = self.cabecera("host").unwrap_or("");
+        match anfitrion.strip_prefix('[') {
+            Some(resto) => resto.split(']').next().unwrap_or(""),
+            None => anfitrion.rsplit_once(':').map_or(anfitrion, |(n, _)| n),
+        }
     }
 
     fn entero(&self, nombre: &str) -> Option<i64> {
@@ -210,9 +236,14 @@ impl Peticion {
     }
 }
 
+/// Lo que escribe un flujo (SSE, audio en vivo) después de las cabeceras, hasta que se acabe.
+type Escritor = Box<dyn FnOnce(&mut TcpStream) + Send>;
+
 enum Cuerpo {
     Bytes(Arc<Vec<u8>>),
     Archivo(std::fs::File, u64),
+    /// Sin largo: se escribe hasta que el flujo termine o quien lee se vaya.
+    Flujo(Escritor),
 }
 
 struct Respuesta {
@@ -282,6 +313,7 @@ impl From<rusqlite::Error> for Fallo {
 fn frase(codigo: u16) -> &'static str {
     match codigo {
         200 => "OK",
+        202 => "Accepted",
         204 => "No Content",
         206 => "Partial Content",
         303 => "See Other",
@@ -291,9 +323,14 @@ fn frase(codigo: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Content Too Large",
         416 => "Range Not Satisfiable",
         422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
     }
@@ -324,8 +361,12 @@ fn decodificar(texto: &str, mas_es_espacio: bool) -> Option<String> {
     String::from_utf8(salida).ok().filter(|s| !s.chars().any(char::is_control))
 }
 
-/// Lee la línea de petición y las cabeceras, con tope de tamaño y de tiempo.
-/// El cuerpo no se lee nunca: ninguna ruta lo usa.
+/// Lo más grande que se acepta de cuerpo: las órdenes de la API son un JSON chico.
+pub const MAX_CUERPO: usize = 4096;
+
+/// Lee la línea de petición y las cabeceras, con tope de tamaño y de tiempo. El cuerpo solo se
+/// lee en `POST` y `DELETE`, por `Content-Length` y con tope: uno más grande se rechaza (413)
+/// sin leerlo, y uno «por pedazos» (chunked) también (411).
 fn leer_peticion(c: &mut TcpStream) -> std::result::Result<Peticion, u16> {
     let inicio = Instant::now();
     let mut buf = Vec::with_capacity(1024);
@@ -364,8 +405,34 @@ fn leer_peticion(c: &mut TcpStream) -> std::result::Result<Peticion, u16> {
             Some((decodificar(n, true)?, decodificar(v, true)?))
         })
         .collect();
-    let cabeceras = lineas.filter_map(|l| l.split_once(':')).map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
-    Ok(Peticion { metodo: metodo.to_string(), ruta, ruta_cruda: ruta_cruda.to_string(), consulta, cabeceras })
+    let cabeceras: Vec<(String, String)> = lineas.filter_map(|l| l.split_once(':')).map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    let mut cuerpo = Vec::new();
+    if metodo == "POST" || metodo == "DELETE" {
+        let cabecera = |nombre: &str| cabeceras.iter().find(|(n, _)| n == nombre).map(|(_, v)| v.as_str());
+        if cabecera("transfer-encoding").is_some() {
+            return Err(411);
+        }
+        let largo = match cabecera("content-length") {
+            None => 0,
+            Some(t) => t.parse::<usize>().map_err(|_| 400u16)?,
+        };
+        if largo > MAX_CUERPO {
+            return Err(413);
+        }
+        cuerpo.extend_from_slice(&buf[(fin + 4).min(buf.len())..]);
+        while cuerpo.len() < largo {
+            if inicio.elapsed() > Duration::from_secs(10) {
+                return Err(408);
+            }
+            match c.read(&mut trozo) {
+                Ok(0) => return Err(400),
+                Ok(n) => cuerpo.extend_from_slice(&trozo[..n]),
+                Err(_) => return Err(408),
+            }
+        }
+        cuerpo.truncate(largo);
+    }
+    Ok(Peticion { metodo: metodo.to_string(), ruta, ruta_cruda: ruta_cruda.to_string(), consulta, cabeceras, cuerpo, local: false })
 }
 
 /// `Range: bytes=a-b` de un solo tramo. `Ok(None)` = sin rango (o uno que no se entiende: se
@@ -388,9 +455,13 @@ fn rango(cabecera: Option<&str>, largo: u64) -> std::result::Result<Option<(u64,
 
 /// Escribe la respuesta y devuelve el código que salió.
 fn escribir(c: &mut TcpStream, metodo: &str, cabecera_rango: Option<&str>, mut r: Respuesta) -> u16 {
+    if let Cuerpo::Flujo(_) = r.cuerpo {
+        return escribir_flujo(c, metodo, r);
+    }
     let largo = match &r.cuerpo {
         Cuerpo::Bytes(b) => b.len() as u64,
         Cuerpo::Archivo(_, n) => *n,
+        Cuerpo::Flujo(_) => 0,
     };
     let mut tramo = (0u64, largo);
     if r.por_pedazos && r.codigo == 200 {
@@ -407,6 +478,7 @@ fn escribir(c: &mut TcpStream, metodo: &str, cabecera_rango: Option<&str>, mut r
                 tramo = (0, match &r.cuerpo {
                     Cuerpo::Bytes(b) => b.len() as u64,
                     Cuerpo::Archivo(_, n) => *n,
+                    Cuerpo::Flujo(_) => 0,
                 });
             }
         }
@@ -440,8 +512,30 @@ fn escribir(c: &mut TcpStream, metodo: &str, cabecera_rango: Option<&str>, mut r
                 let _ = std::io::copy(&mut f.take(tramo.1), c);
             }
         }
+        Cuerpo::Flujo(_) => {}
     }
     let _ = c.flush();
+    r.codigo
+}
+
+/// Un flujo: las mismas cabeceras de seguridad, sin largo (se acaba al cerrar la conexión).
+fn escribir_flujo(c: &mut TcpStream, metodo: &str, r: Respuesta) -> u16 {
+    let mut cab = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CSP}\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\n",
+        r.codigo,
+        frase(r.codigo),
+        r.tipo
+    );
+    for (n, v) in &r.extra {
+        cab.push_str(&format!("{n}: {}\r\n", v.replace(['\r', '\n'], " ")));
+    }
+    cab.push_str("\r\n");
+    if c.write_all(cab.as_bytes()).and_then(|_| c.flush()).is_err() || metodo == "HEAD" {
+        return r.codigo;
+    }
+    if let Cuerpo::Flujo(f) = r.cuerpo {
+        f(c);
+    }
     r.codigo
 }
 
@@ -462,6 +556,10 @@ struct Nucleo {
     vuelos: Option<DatosDeVuelos>,
     /// El mapa, si se encendió.
     mapa: Option<Mapa>,
+    /// Quienes miran el flujo de estado por SSE (con tope: cada uno ocupa un flujo del control).
+    flujos: Arc<AtomicUsize>,
+    /// La exploración que lanzó esta API, si hay.
+    lanzada: Mutex<Option<api::Lanzada>>,
 }
 
 fn candado<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -609,6 +707,17 @@ fn rds_de(entrada: &escucha::Entrada, a: &escucha::Analisis) -> Option<Value> {
     })
 }
 
+/// Estaciones con RDS guardado que se leen para los contactos.
+const MAX_RDS: i64 = 500;
+
+/// El RDS guardado de la estación de un contacto (si es de la banda de FM y hay).
+fn rds_de_contacto(conocido: &HashMap<i64, Value>, hz: f64) -> Value {
+    if !crate::rds::en_banda_fm(hz) {
+        return Value::Null;
+    }
+    conocido.get(&crate::rds::clave_hz(hz)).cloned().unwrap_or(Value::Null)
+}
+
 /// Muestras de una grabación con lo que dice su `.sigmf-meta`.
 struct Iq {
     muestras: Vec<Complex32>,
@@ -616,6 +725,23 @@ struct Iq {
 }
 
 impl Nucleo {
+    fn nuevo(mut op: Opciones) -> Result<Nucleo> {
+        let vuelos = op.datos_de_vuelos.take().map(DatosDeVuelos::abrir).transpose()?;
+        let mapa = op.mapa.take().map(Mapa::abrir).transpose()?;
+        Ok(Nucleo {
+            op,
+            estado: Mutex::new(None),
+            equipo: Mutex::new(None),
+            taller: Mutex::new(()),
+            audios: Mutex::new(VecDeque::new()),
+            analisis: Mutex::new(VecDeque::new()),
+            vuelos,
+            mapa,
+            flujos: Arc::new(AtomicUsize::new(0)),
+            lanzada: Mutex::new(None),
+        })
+    }
+
     /// La base, en solo lectura. Cada petición abre la suya y la suelta al contestar: no queda
     /// ninguna transacción abierta que le estorbe a `dogma`, que es quien escribe.
     fn base(&self) -> std::result::Result<Connection, Fallo> {
@@ -647,6 +773,30 @@ impl Nucleo {
             Some(s) => Modo::de(s),
             None => Modo::de(&Senal::manual(hz / 1e6, ancho_hz / 1e3)),
         }
+    }
+
+    /// El último RDS guardado de cada estación (de la base). Vacío si la base no trae la tabla
+    /// todavía (un dogma anterior) o no se puede leer: el RDS es un extra de los contactos.
+    fn rds_conocido(&self) -> HashMap<i64, Value> {
+        crate::registro::Registro::abrir_lectura(&self.op.base)
+            .and_then(|r| r.rds_estaciones(MAX_RDS))
+            .map(|v| v.iter().map(|r| (r.frecuencia_hz, crate::control::rds_guardado(r))).collect())
+            .unwrap_or_default()
+    }
+
+    /// `GET /api/v1/rds`: lo que se sabe del RDS: el de la estación en la que está el receptor
+    /// (si dogma corre y está en una de FM) y el último guardado de cada estación.
+    fn rds(&self) -> Value {
+        let mut estaciones: Vec<Value> = self.rds_conocido().into_values().collect();
+        estaciones.sort_by(|a, b| b["ultima_vez"].as_i64().cmp(&a["ultima_vez"].as_i64()).then(a["mhz"].as_f64().unwrap_or(0.0).total_cmp(&b["mhz"].as_f64().unwrap_or(0.0))));
+        let estado = self.estado();
+        json!({
+            "ok": true,
+            "corriendo": estado["corriendo"],
+            "vivo": estado["escaner"]["rds"],
+            "estaciones": estaciones,
+            "advertencia": crate::control::ADVERTENCIA_RDS,
+        })
     }
 
     fn nombre(&self, hz: f64) -> Value {
@@ -750,8 +900,11 @@ impl Nucleo {
             ),
             &[&plan, &limite, &desde],
         )?;
+        let rds = self.rds_conocido();
         for f in &mut lista {
-            f["nombre"] = self.nombre(f["frecuencia_hz"].as_f64().unwrap_or(0.0));
+            let hz = f["frecuencia_hz"].as_f64().unwrap_or(0.0);
+            f["nombre"] = self.nombre(hz);
+            f["rds"] = rds_de_contacto(&rds, hz);
         }
         Ok(json!({
             "total": uno(&db, "SELECT COUNT(*) FROM contactos WHERE (?1 IS NULL OR plan = ?1)", &[&plan])?,
@@ -811,6 +964,7 @@ impl Nucleo {
             "grabaciones": self.lista_grabaciones(&db, None, Some(id), 100, 0)?,
             "anomalias": filas(&db, "SELECT id, ts, tipo, plan, frecuencia_hz, detalle FROM anomalias WHERE plan = ?1 AND ABS(frecuencia_hz - ?2) <= ?3 ORDER BY ts DESC, id DESC LIMIT 100", &[&plan, &hz, &medio])?,
             "escuchas": filas(&db, "SELECT ts, nombre, segundos, presente_s, maximo_db, salida FROM escuchas WHERE plan = ?1 AND ABS(frecuencia_hz - ?2) <= ?3 ORDER BY ts DESC LIMIT 50", &[&plan, &hz, &medio])?,
+            "rds": rds_de_contacto(&self.rds_conocido(), hz as f64),
             "contacto": c,
         }))
     }
@@ -1401,7 +1555,10 @@ impl Nucleo {
         galleta || p.cabecera("authorization").and_then(|a| a.strip_prefix("Bearer ")).is_some_and(|v| iguales(v.trim(), ficha))
     }
 
-    fn despachar(&self, p: &Peticion) -> Respuesta {
+    /// La puerta de lo que se lee: la ficha de lectura (galleta o `Bearer`; la de control
+    /// también vale, porque quien puede mandar puede mirar) o, sin ficha, el chequeo de `Host`.
+    /// `Some` = la respuesta con que se corta aquí.
+    fn puerta_de_lectura(&self, p: &Peticion) -> Option<Respuesta> {
         match &self.op.ficha {
             Some(ficha) => {
                 // Entrada con `/?f=<ficha>`: deja la galleta y redirige a la dirección limpia,
@@ -1409,36 +1566,56 @@ impl Nucleo {
                 if p.consulta.iter().any(|(n, v)| n == "f" && iguales(v, ficha)) {
                     // Solo a una ruta de este mismo servidor (`//otro.sitio` sería otro equipo).
                     let limpia = p.ruta_cruda.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) && !p.ruta_cruda.starts_with("//");
-                    return Respuesta::bytes(303, "text/plain; charset=utf-8", Vec::new())
+                    return Some(Respuesta::bytes(303, "text/plain; charset=utf-8", Vec::new())
                         .con("Location", if limpia { p.ruta_cruda.as_str() } else { "/" })
-                        .con("Set-Cookie", format!("{GALLETA}={ficha}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict"));
+                        .con("Set-Cookie", format!("{GALLETA}={ficha}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict")));
                 }
-                if !self.con_ficha(ficha, p) {
-                    return Respuesta::texto(401, "401: hace falta la ficha");
+                if !self.con_ficha(ficha, p) && !self.trae_ficha_control(p) {
+                    return Some(Respuesta::texto(401, "401: hace falta la ficha"));
                 }
             }
             None => {
                 // Sin ficha solo se escucha en este equipo. Se exige además que el navegador
                 // crea estar hablando con este equipo: así una página de internet no puede
                 // leer esto apuntando un nombre suyo a 127.0.0.1.
-                let anfitrion = p.cabecera("host").unwrap_or("");
-                let nombre = match anfitrion.strip_prefix('[') {
-                    Some(resto) => resto.split(']').next().unwrap_or(""),
-                    None => anfitrion.rsplit_once(':').map_or(anfitrion, |(n, _)| n),
-                };
+                let nombre = p.anfitrion();
                 if self.op.abierta {
                     // Abierta a la red: basta con que el navegador venga por una dirección IP o por
                     // el nombre de este equipo. Un nombre ajeno apuntado a esta IP se rechaza igual.
                     if !(nombre == "localhost" || nombre.parse::<std::net::IpAddr>().is_ok() || es_este_equipo(nombre)) {
-                        return Respuesta::texto(403, "403: entra por la dirección IP del equipo o por su nombre (p. ej. http://<ip>:8737)");
+                        return Some(Respuesta::texto(403, "403: entra por la dirección IP del equipo o por su nombre (p. ej. http://<ip>:8737)"));
                     }
                 } else if !matches!(nombre, "localhost" | "127.0.0.1" | "::1") {
-                    return Respuesta::texto(403, "403: sin ficha solo se atiende a este mismo equipo (http://127.0.0.1)");
+                    return Some(Respuesta::texto(403, "403: sin ficha solo se atiende a este mismo equipo (http://127.0.0.1)"));
                 }
             }
         }
+        None
+    }
+
+    fn despachar(&self, p: &Peticion) -> Respuesta {
+        let v1 = p.ruta == "/api/v1" || p.ruta.starts_with("/api/v1/");
+        let control = v1 && (p.metodo == "POST" || p.metodo == "DELETE");
+        if !p.local {
+            if control {
+                // El control tiene su propia puerta (ficha de control, `Host`, sin navegador): la
+                // ficha de lectura ni abre ni cierra nada aquí.
+                if let Err(f) = self.puerta_de_control(p) {
+                    return respuesta_de_fallo(f);
+                }
+            } else if let Some(r) = self.puerta_de_lectura(p) {
+                return r;
+            }
+        }
+        // Lo de `dogma-mcp` (local) ya se autenticó con ssh: no pasa por las puertas.
+        if control {
+            return self.v1_control(p).unwrap_or_else(respuesta_de_fallo);
+        }
         if p.metodo != "GET" && p.metodo != "HEAD" {
-            return Respuesta::texto(405, "405: esta web es de solo lectura (GET y HEAD)").con("Allow", "GET, HEAD");
+            return Respuesta::texto(405, "405: esta web es de solo lectura (GET y HEAD); el control va por POST a /api/v1/, con la ficha de control").con("Allow", "GET, HEAD");
+        }
+        if v1 {
+            return self.v1_lectura(p).unwrap_or_else(respuesta_de_fallo);
         }
         let partes: Vec<&str> = p.ruta.split('/').skip(1).collect();
         let numero = |texto: &str| texto.parse::<i64>().ok().filter(|n| *n >= 0 && texto.len() <= 18 && texto.bytes().all(|b| b.is_ascii_digit()));
@@ -1475,16 +1652,22 @@ impl Nucleo {
             }),
             _ => Err(Fallo::no_hay("esa ruta")),
         };
-        resultado.unwrap_or_else(|f| {
-            let mut r = Respuesta::json(&json!({ "ok": false, "error": f.mensaje }));
-            r.codigo = f.codigo;
-            // «Ocupado» (la base o el turno de análisis): quien pregunta sabe cuándo volver.
-            if f.codigo == 503 {
-                r = r.con("Retry-After", "2");
-            }
-            r
-        })
+        resultado.unwrap_or_else(respuesta_de_fallo)
     }
+}
+
+/// Un `Fallo` como respuesta JSON: `{"ok": false, "error": …}` con su código.
+fn respuesta_de_fallo(f: Fallo) -> Respuesta {
+    let mut r = Respuesta::json(&json!({ "ok": false, "error": f.mensaje }));
+    r.codigo = f.codigo;
+    // «Ocupado» (la base o el turno de análisis): quien pregunta sabe cuándo volver.
+    if f.codigo == 503 {
+        r = r.con("Retry-After", "2");
+    }
+    if f.codigo == 401 {
+        r = r.con("WWW-Authenticate", "Bearer realm=\"dogma\"");
+    }
+    r
 }
 
 // ------------------------------------------------------------------- señal
@@ -1615,7 +1798,7 @@ fn es_este_equipo(nombre: &str) -> bool {
 }
 
 /// Empieza a atender. No arranca fuera de loopback sin ficha, salvo que se pida abierta.
-pub fn servir(mut op: Opciones) -> Result<Servidor> {
+pub fn servir(op: Opciones) -> Result<Servidor> {
     if !op.escucha.ip().is_loopback() && op.ficha.is_none() && !op.abierta {
         bail!("fuera de loopback no se escucha sin ficha ({}). Es un error de quien llama: la ficha se lee con ficha_leer_o_crear", op.escucha);
     }
@@ -1624,19 +1807,18 @@ pub fn servir(mut op: Opciones) -> Result<Servidor> {
             bail!("la ficha no es válida (deben ser 64 dígitos hex). Genera otra: dogma-web --renovar-ficha");
         }
     }
-    // La caché se abre antes de escuchar: si no se puede, que se sepa al arrancar y no al primer avión.
-    let vuelos = op.datos_de_vuelos.take().map(DatosDeVuelos::abrir).transpose()?;
-    let mapa = op.mapa.take().map(Mapa::abrir).transpose()?;
-    let escucha = TcpListener::bind(op.escucha).map_err(|e| {
+    let max = op.max_conexiones.max(2);
+    let pedida = op.escucha;
+    // Las cachés se abren antes de escuchar: si no se puede, que se sepa al arrancar y no al primer avión.
+    let nucleo = Arc::new(Nucleo::nuevo(op)?);
+    let escucha = TcpListener::bind(pedida).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
-            anyhow::anyhow!("el puerto {} ya está ocupado (¿otro dogma-web corriendo?). Ciérralo o usa otro puerto: --escucha {}:<puerto>", op.escucha.port(), op.escucha.ip())
+            anyhow::anyhow!("el puerto {} ya está ocupado (¿otro dogma-web corriendo?). Ciérralo o usa otro puerto: --escucha {}:<puerto>", pedida.port(), pedida.ip())
         } else {
-            anyhow::anyhow!("no se pudo escuchar en {}: {e}. Revisa la dirección; --escucha 127.0.0.1:8737 es la de fábrica", op.escucha)
+            anyhow::anyhow!("no se pudo escuchar en {pedida}: {e}. Revisa la dirección; --escucha 127.0.0.1:8737 es la de fábrica")
         }
     })?;
     let direccion = escucha.local_addr()?;
-    let max = op.max_conexiones.max(2);
-    let nucleo = Arc::new(Nucleo { op, estado: Mutex::new(None), equipo: Mutex::new(None), taller: Mutex::new(()), audios: Mutex::new(VecDeque::new()), analisis: Mutex::new(VecDeque::new()), vuelos, mapa });
     let parar = Arc::new(AtomicBool::new(false));
     let abiertas = Arc::new(AtomicUsize::new(0));
     let hilo = {

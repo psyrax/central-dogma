@@ -36,6 +36,20 @@
                ReferencedContainer = "container:CentralDogma.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "1E8764FE6E3E2D6F2D777BAA"
+               BuildableName = "CentralDogmaUITests.xctest"
+               BlueprintName = "CentralDogmaUITests"
+               ReferencedContainer = "container:CentralDogma.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction
@@ -62,6 +76,17 @@
                BlueprintIdentifier = "15638C589830D90387CDC823"
                BuildableName = "CentralDogmaTests.xctest"
                BlueprintName = "CentralDogmaTests"
+               ReferencedContainer = "container:CentralDogma.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "1E8764FE6E3E2D6F2D777BAA"
+               BuildableName = "CentralDogmaUITests.xctest"
+               BlueprintName = "CentralDogmaUITests"
                ReferencedContainer = "container:CentralDogma.xcodeproj">
             </BuildableReference>
          </TestableReference>

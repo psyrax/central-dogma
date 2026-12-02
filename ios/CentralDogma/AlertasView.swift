@@ -25,6 +25,7 @@ struct AlertasView: View {
                     }
                 }
                 ForEach(boletines) { b in TarjetaBoletin(boletin: b) }
+                FinDeSeccion()
             }
             .padding(12)
         }

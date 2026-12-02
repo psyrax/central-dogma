@@ -264,11 +264,12 @@ Sin TLS: la API es para la red de casa; fuera, se entra por ssh (MCP o `dogma-re
 `ios/` es una app nativa (SwiftUI, iOS 17+, sin dependencias) que usa esta API: estado en vivo, dial, bandas,
 aviones (con su detalle, traza y sitios de rastreo), alertas, exploraciones (bitácora legible e informe en Markdown
 renderizado), SISTEMA y GPS (cielo y tabla de satélites) y **el audio en vivo** (en segundo plano y con la pantalla
-bloqueada). Se instala
-desde Xcode con tu Apple ID; los pasos están en [`ios/LEEME.md`](ios/LEEME.md).
+bloqueada). Se navega con un menú lateral (☰) y abajo hay una sola barra de audio que no tapa nada; el texto sigue
+el tamaño de letra del sistema. Se instala desde Xcode con tu Apple ID; los pasos están en [`ios/LEEME.md`](ios/LEEME.md).
 
 | | | |
 |---|---|---|
+| <img src="docs/capturas/ios-menu.png" width="220" alt="Menú"> | <img src="docs/capturas/ios-17e-letra-grande-muro.png" width="220" alt="Muro con letra grande en el iPhone 17e"> | <img src="docs/capturas/ios-17e-letra-grande-aviso.png" width="220" alt="Aviso largo arriba de la barra de audio"> |
 | <img src="docs/capturas/ios-muro.png" width="220" alt="Muro"> | <img src="docs/capturas/ios-dial.png" width="220" alt="Dial"> | <img src="docs/capturas/ios-alertas.png" width="220" alt="Alertas"> |
 | <img src="docs/capturas/ios-sistema.png" width="220" alt="Sistema"> | <img src="docs/capturas/ios-gps-satelites.png" width="220" alt="GPS: cielo"> | <img src="docs/capturas/ios-avion.png" width="220" alt="Detalle de avión"> |
 | <img src="docs/capturas/ios-agente.png" width="220" alt="Bitácora del agente"> | <img src="docs/capturas/ios-informe.png" width="220" alt="Informe"> | <img src="docs/capturas/ios-gps-sinfix.png" width="220" alt="GPS sin fix"> |

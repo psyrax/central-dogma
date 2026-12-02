@@ -41,6 +41,9 @@ struct AvionesView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparatorTint(Tema.rejilla)
             }
+            FinDeSeccion()
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)

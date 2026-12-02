@@ -6,22 +6,29 @@ central-dogma desde el iPhone, en la red de casa. Es solo un cliente de la API `
 
 ## Qué trae
 
-| Pestaña | Qué hace |
+Se navega con el **menú (☰)** de arriba a la izquierda: un panel lateral con todas las secciones, cada una con un
+dato vivo (fase, frecuencia, aviones en sesión, «RADIO CAÍDO», etc.) y la activa marcada. Se cierra con **CERRAR**,
+tocando fuera o deslizándolo a la izquierda. No hay barra de pestañas.
+
+| Sección | Qué hace |
 |---|---|
-| MURO | Estado en vivo (SSE): fase, frecuencia, plan, vuelta, radio, GPS, alerta, aviones, aviso del agente, últimos contactos. Bandas a barrer: TODO / AVIONES / ALERTAS, o planes y turnos sueltos. Barrer, seguir. Desde el panel EQUIPO se abren **SISTEMA** y **GPS**. |
-| ↳ SISTEMA | Temperatura de la CPU, cargas (1/5/15), memoria, disco, ventilador, tiempo encendido, consumo; gráficas de los últimos minutos (las junta la app mientras la pantalla está abierta); el radio y su escala de recuperación (caídas, reinicios USB, turnos suspendidos); sondas, turnos y los últimos avisos. `GET /api/v1/sistema`. |
-| ↳ GPS | Fix y tipo, lat/lon/alt, DOP, satélites a la vista/con señal/en uso por constelación, cielo polar, tabla de satélites (número, elevación, azimut, señal), PPS, módulo, firmware, tramas/s, errores, las últimas tramas NMEA y, sin fix, el diagnóstico en una frase. `GET /api/v1/gps`. |
+| MURO | Estado en vivo (SSE): fase, frecuencia, plan, vuelta, radio, GPS, alerta, aviones, aviso del agente, últimos contactos. Bandas a barrer: TODO / AVIONES / ALERTAS, o planes y turnos sueltos. Barrer, seguir. Los botones del panel EQUIPO llevan a **SISTEMA** y **GPS**. |
+| SISTEMA | Temperatura de la CPU, cargas (1/5/15), memoria, disco, ventilador, tiempo encendido, consumo; gráficas de los últimos minutos (las junta la app mientras la pantalla está abierta); el radio y su escala de recuperación (caídas, reinicios USB, turnos suspendidos); sondas, turnos y los últimos avisos. `GET /api/v1/sistema`. |
+| GPS | Fix y tipo, lat/lon/alt, DOP, satélites a la vista/con señal/en uso por constelación, cielo polar, tabla de satélites (número, elevación, azimut, señal), PPS, módulo, firmware, tramas/s, errores, las últimas tramas NMEA y, sin fix, el diagnóstico en una frase. `GET /api/v1/gps`. |
 | DIAL | Sintonizador: frecuencia grande, regla que se arrastra para girar, botones de paso, teclear frecuencia (sintonizar o fijar), modo, silenciador, buscar, memorias (tocar una la sintoniza; guardar). |
 | AVIONES | Lista (indicativo, altitud, velocidad, distancia) y mapa. Al tocar uno: indicativo, ICAO, país, categoría, squawk (7500/7600/7700 en rojo), altitud mín/máx, velocidad, rumbo, vertical, distancia y marcación, primera/última vez, tramas, mapa con la traza y los enlaces a sitios de rastreo (los mismos que la web; se abren en Safari). |
-| ALERTAS | Boletines con su transcripción automática y el WAV. |
+| ALERTAS | ESCUCHAR ALERTA AHORA (a pedido) y los boletines con su transcripción automática y el WAV. |
 | AGENTE | Lanzar una exploración (con confirmación: gasta tu cuenta de Claude), parar, informes. La bitácora en vivo va en tarjetas: AGENTE (narración, letra grande), ORDEN con su RESPUESTA plegable (cerrada, tres líneas; abierta, el JSON con sangría), errores y negaciones de la guardia en rojo; la más nueva arriba y el texto se puede seleccionar. El informe se lee en Markdown renderizado (títulos, listas y cada fila de tabla como tarjeta). |
+| RDS | Solo aparece en el menú si la estación que suena manda RDS: nombre, tipo, texto, PI, calidad (dato del aire, como texto). |
+| CONEXIÓN | Deck, ficha (enmascarada, con su huella), tasa de audio, volumen local y el retardo medido. También la abre la llave de arriba; sin ficha y sin deck guardado, la app empieza aquí. |
 
-Todas las hojas (Conexión, detalle de avión, informe) llevan un botón **CERRAR** visible arriba a la derecha,
+Las hojas (detalle de avión, informe) llevan un botón **CERRAR** visible arriba a la derecha,
 además del gesto de bajarlas.
 
-Abajo, en todas las pestañas, la **barra de audio**: play/stop, qué suena, nivel, y si está en vivo, callado,
-sintonizando o si se cortó. La llave de arriba abre **Conexión** (deck, ficha, tasa de audio, volumen local y
-el retardo medido).
+Abajo, en todas las secciones, **una sola barra de audio fija** (fuera de lo que se desplaza: cada sección termina
+arriba de ella, nada queda debajo): play/stop, qué suena, nivel, y si está en vivo, callado, sintonizando o si se
+cortó. Si el nombre no cabe, el estado baja a una segunda línea. Con el teclado arriba la barra se esconde. El texto
+sigue el tamaño de letra del sistema (Dynamic Type) hasta 1.35× (las cifras grandes, hasta 1.1×).
 
 ## El audio en vivo
 
@@ -80,6 +87,17 @@ xcodegen generate            # solo si cambiaste project.yml; el .xcodeproj ya e
 SIM=$(xcrun simctl list devices available | grep -m1 "iPhone 17 Pro (" | grep -oE '[0-9A-F-]{36}')
 xcodebuild -project CentralDogma.xcodeproj -scheme CentralDogma -destination "id=$SIM" test
 ```
+
+Eso corre también las pruebas de UI (`CentralDogmaUITests`, XCUITest, ~3 min): el menú abre y cierra (botón,
+tocando fuera, deslizando) y marca la sección activa; en cada sección, desplazada hasta el final, la raya de cierre
+queda arriba de la barra de audio y abajo de la cabecera; con el teclado arriba la barra se esconde. Sin deck las
+secciones están casi vacías; con las variables de abajo se llenan y la prueba vale más. Solo las de unidad:
+`-only-testing:CentralDogmaTests`.
+
+Para revisar encimados con letra grande: `xcrun simctl ui booted content_size extra-extra-extra-large` (y
+`… content_size large` para volver). Al lanzar con `simctl`, `SIMCTL_CHILD_DOGMA_PANTALLA=<sección>` (muro, dial,
+aviones, alertas, agente, sistema, gps, rds, conexion) abre esa sección, `SIMCTL_CHILD_DOGMA_MENU=1` abre el menú y
+`SIMCTL_CHILD_DOGMA_FIN=1` abre la sección desplazada hasta el final (solo en compilaciones Debug).
 
 Las pruebas de integración (`IntegracionTests`) corren contra un `dogma-web` de verdad si se les da dónde y la
 ficha (en un archivo, no en la línea de órdenes):

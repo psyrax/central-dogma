@@ -4,30 +4,7 @@ import SwiftUI
 /// El estado en vivo del deck y qué bandas se barren.
 struct MuroView: View {
     @Environment(ModeloApp.self) private var modelo
-    @State private var ruta: [DestinoMuro] = []
-
-    var body: some View {
-        NavigationStack(path: $ruta) {
-            contenido
-                .toolbar(.hidden, for: .navigationBar)
-                .navigationDestination(for: DestinoMuro.self) { d in
-                    switch d {
-                    case .sistema: SistemaView()
-                    case .gps: GpsView()
-                    }
-                }
-        }
-        .onAppear {
-            #if DEBUG
-            // Para capturar pantallas: abrir SISTEMA o GPS directo.
-            switch ProcessInfo.processInfo.environment["DOGMA_PANTALLA"] {
-            case "sistema": if ruta.isEmpty { ruta = [.sistema] }
-            case "gps": if ruta.isEmpty { ruta = [.gps] }
-            default: break
-            }
-            #endif
-        }
-    }
+    var body: some View { contenido }
 
     private var contenido: some View {
         ScrollView {
@@ -52,6 +29,7 @@ struct MuroView: View {
                         Text("Buscando \(modelo.conexion.texto)…").font(Tema.mono(13)).foregroundStyle(Tema.tenue)
                     }
                 }
+                FinDeSeccion()
             }
             .padding(12)
         }
@@ -89,9 +67,6 @@ struct PanelRds: View {
         }
     }
 }
-
-/// Las pantallas que se abren desde el MURO.
-enum DestinoMuro: Hashable { case sistema, gps }
 
 /// «El deck no está en esta red», en vez de reintentar sin fin.
 struct FueraDeRed: View {
@@ -164,15 +139,16 @@ struct PanelEscaner: View {
 }
 
 struct PanelEquipo: View {
+    @Environment(\.irASeccion) private var ir
     let estado: EstadoEscaner
 
     var body: some View {
         Panel(titulo: "Equipo") {
             HStack(spacing: 8) {
-                NavigationLink(value: DestinoMuro.sistema) {
+                Button { ir(.sistema) } label: {
                     EtiquetaIr(titulo: "Sistema", detalle: estado.radio?.caido == true ? "RADIO CAÍDO" : "equipo · radio", alarma: estado.radio?.caido == true)
                 }
-                NavigationLink(value: DestinoMuro.gps) {
+                Button { ir(.gps) } label: {
                     EtiquetaIr(titulo: "GPS", detalle: estado.gps != nil ? "con posición" : "sin posición", alarma: false)
                 }
             }
@@ -235,10 +211,17 @@ struct BandasView: View {
             }
             Text("PLANES Y TURNOS").font(Tema.mono(11)).foregroundStyle(Tema.tenue).padding(.top, 4)
             let vigentes = Set((s?.planes ?? []) + (s?.turnos ?? []))
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 6)], spacing: 6) {
+            // Celdas del mismo ancho y el nombre en una línea: con letra grande no se parte a media
+            // palabra («SENSORE / S-433»); la celda mínima crece con el texto.
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104 * Tema.factorDeTexto), spacing: 6)], spacing: 6) {
                 ForEach(oferta, id: \.self) { p in
-                    Button((vigentes.contains(p) ? "■ " : "□ ") + p) {
+                    Button {
                         if elegidos.contains(p) { elegidos.remove(p) } else { elegidos.insert(p) }
+                    } label: {
+                        Text((vigentes.contains(p) ? "■ " : "□ ") + p)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(BotonMuro(color: elegidos.contains(p) ? Tema.ambar : (vigentes.contains(p) ? Tema.fosforo : Tema.tenue), lleno: elegidos.contains(p)))
                 }

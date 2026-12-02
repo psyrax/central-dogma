@@ -15,7 +15,21 @@ enum Tema {
     static let claro = Color(red: 0.86, green: 1.0, blue: 0.89)
 
     static func mono(_ tamano: CGFloat, _ peso: Font.Weight = .regular) -> Font {
-        .system(size: tamano, weight: peso, design: .monospaced).width(.condensed)
+        .system(size: escalado(tamano), weight: peso, design: .monospaced).width(.condensed)
+    }
+
+    /// Sigue el tamaño de texto del sistema (Dynamic Type), con tope: el texto chico crece hasta
+    /// 1.35× y las cifras grandes (≥ 24 pt, ya legibles) solo hasta 1.1×, para que el dial y las
+    /// frecuencias quepan. Nunca encoge por debajo de 0.9×.
+    static func escalado(_ tamano: CGFloat) -> CGFloat {
+        let f = factorDeTexto
+        return tamano >= 24 ? tamano * min(f, 1.1) : (tamano * f).rounded()
+    }
+
+    static var factorDeTexto: CGFloat {
+        let rasgos = UITraitCollection(preferredContentSizeCategory: UIApplication.shared.preferredContentSizeCategory)
+        let f = UIFontMetrics(forTextStyle: .body).scaledValue(for: 17, compatibleWith: rasgos) / 17
+        return min(max(f, 0.9), 1.35)
     }
 }
 

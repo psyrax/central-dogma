@@ -46,6 +46,7 @@ struct DialView: View {
                     silenciadorYBusqueda
                 }
                 memorias(abierto: dial != nil)
+                FinDeSeccion()
             }
             .padding(12)
             .disabled(!modelo.hayControl)

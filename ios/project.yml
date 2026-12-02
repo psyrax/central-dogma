@@ -76,12 +76,25 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/CentralDogma.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CentralDogma"
         BUNDLE_LOADER: "$(TEST_HOST)"
+  # Pruebas de UI (XCUITest): el menú y que la barra de audio no tape el final de ninguna sección.
+  CentralDogmaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [CentralDogmaUITests]
+    dependencies:
+      - target: CentralDogma
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cc.psyrax.centraldogma.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: CentralDogma
 schemes:
   CentralDogma:
     build:
       targets:
         CentralDogma: all
         CentralDogmaTests: [test]
+        CentralDogmaUITests: [test]
     test:
-      targets: [CentralDogmaTests]
+      targets: [CentralDogmaTests, CentralDogmaUITests]
       gatherCoverageData: false

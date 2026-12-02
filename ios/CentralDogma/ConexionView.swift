@@ -2,10 +2,10 @@ import DogmaKit
 import SwiftUI
 
 /// A qué deck se habla y la ficha de control (solo en el Llavero; aquí se ve enmascarada y con
-/// su huella, para compararla con la que imprime `dogma-web --ficha-control` en el deck).
+/// su huella, para compararla con la que imprime `dogma-web --ficha-control` en el deck). Es una
+/// sección del menú (antes era una hoja); la llave de la cabecera también lleva aquí.
 struct ConexionView: View {
     @Environment(ModeloApp.self) private var modelo
-    @Environment(\.dismiss) private var cerrar
     @State private var direccion = ""
     @State private var fichaTexto = ""
     @State private var resultado: String?
@@ -92,10 +92,11 @@ struct ConexionView: View {
                     }
                 }
                 Text("Solo recepción: esta app no transmite nada.").font(Tema.mono(11)).foregroundStyle(Tema.tenue)
+                FinDeSeccion()
             }
             .padding(12)
         }
-        .hoja("Conexión", subtitulo: modelo.conexion.texto) { cerrar() }
+        .scrollDismissesKeyboard(.interactively)
         .onAppear { direccion = modelo.conexion.texto }
     }
 

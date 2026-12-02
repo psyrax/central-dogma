@@ -29,6 +29,7 @@ struct SistemaView: View {
                 } else if error == nil {
                     Panel(titulo: "Sistema") { Text("Leyendo el equipo…").font(Tema.mono(13)).foregroundStyle(Tema.tenue) }
                 }
+                FinDeSeccion()
             }
             .padding(12)
         }
@@ -43,10 +44,6 @@ struct SistemaView: View {
         #endif
         }
         .fondoMuro()
-        .navigationTitle("SISTEMA")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(Tema.fondo, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .refreshable { await leer() }
         .task {
             // Mientras la pantalla está a la vista: cada 5 s (el deck guarda la lectura 10 s).
@@ -73,7 +70,8 @@ struct PanelEquipoSistema: View {
     var body: some View {
         let e = equipo
         Panel(titulo: "Equipo") {
-            HStack(alignment: .top) {
+            // Separación fija: con letra grande «SIN DATO» y la carga quedaban pegados.
+            HStack(alignment: .top, spacing: 14) {
                 Cifra(rotulo: "Temperatura CPU", valor: Formato.numero(e.temperaturaC, "%.1f", "°C"), color: e.temperaturaC == nil ? Tema.tenue : (e.caliente ? Tema.alarma : Tema.fosforo), tamano: 34)
                 Cifra(rotulo: "Carga 1 min", valor: Formato.numero(e.carga1, "%.2f"), color: e.carga1 == nil ? Tema.tenue : Tema.fosforo, tamano: 34)
             }
@@ -153,9 +151,10 @@ struct PanelHistoria: View {
                 }
             }
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                // 3 marcas en 24 h («17:07»): con «5:07 p.m.» y 4 marcas se enciman en un teléfono chico.
+                AxisMarks(values: .automatic(desiredCount: 3)) { _ in
                     AxisGridLine().foregroundStyle(Tema.rejilla)
-                    AxisValueLabel(format: .dateTime.hour().minute()).font(Tema.mono(9)).foregroundStyle(Tema.tenue)
+                    AxisValueLabel(format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute()).font(Tema.mono(9)).foregroundStyle(Tema.tenue)
                 }
             }
             .chartYAxis {

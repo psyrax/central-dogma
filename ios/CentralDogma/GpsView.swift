@@ -24,6 +24,7 @@ struct GpsView: View {
                 } else if error == nil {
                     Panel(titulo: "GPS") { Text("Preguntándole al receptor…").font(Tema.mono(13)).foregroundStyle(Tema.tenue) }
                 }
+                FinDeSeccion()
             }
             .padding(12)
         }
@@ -38,10 +39,6 @@ struct GpsView: View {
         #endif
         }
         .fondoMuro()
-        .navigationTitle("GPS")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(Tema.fondo, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .refreshable { await leer() }
         .task {
             // El receptor habla cada segundo: cada 2 s basta para verlo moverse.

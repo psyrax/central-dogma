@@ -25,6 +25,7 @@ struct AgenteView: View {
                 if let error { Text(error).font(Tema.mono(13)).foregroundStyle(Tema.ambar) }
                 panelBitacora
                 panelInformes
+                FinDeSeccion()
             }
             .padding(12)
         }

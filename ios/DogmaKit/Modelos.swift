@@ -451,6 +451,8 @@ public struct Avion: Decodable, Equatable, Hashable, Sendable, Identifiable {
     public var marcacion: Double?
     public var distanciaMaxKm: Double?
     public var vecesVisto: Int?
+    /// La ficha de un tercero (adsbdb.com) que guardó el deck, si hay. Nunca la pide la app.
+    public var ficha: FichaVuelo?
     public var id: String { icao }
     enum CodingKeys: String, CodingKey {
         case icao, indicativo, pais, categoria, rumbo, lat, lon, codigo, marcacion, posiciones
@@ -466,6 +468,7 @@ public struct Avion: Decodable, Equatable, Hashable, Sendable, Identifiable {
         case distanciaKm = "distancia_km"
         case distanciaMaxKm = "distancia_max_km"
         case vecesVisto = "veces_visto"
+        case ficha
     }
 
     public init(from decoder: Decoder) throws {
@@ -492,7 +495,16 @@ public struct Avion: Decodable, Equatable, Hashable, Sendable, Identifiable {
         marcacion = c.suave(Double.self, .marcacion)
         distanciaMaxKm = c.suave(Double.self, .distanciaMaxKm)
         vecesVisto = c.suave(Int.self, .vecesVisto)
+        ficha = c.suave(FichaVuelo.self, .ficha)
     }
+
+    /// «31 000 ft · 9.4 km» y compañía: `Unidades`, la única conversión de la app.
+    public var altitudTexto: String? { Unidades.texto(.altitud, altitudFt) }
+    public var velocidadTexto: String? { Unidades.texto(.velocidad, velocidadKt) }
+    public var verticalTexto: String? { Unidades.texto(.vertical, verticalFpm) }
+    public var distanciaTexto: String? { Unidades.texto(.distancia, distanciaKm) }
+    /// La ruta corta («MEX → CUN») de la ficha, si el deck la tiene.
+    public var rutaCorta: String? { ficha?.rutaCorta }
 
     /// 7500 (interferencia ilícita), 7600 (sin radio) o 7700 (emergencia).
     public var codigoDeEmergencia: String? {
@@ -509,10 +521,16 @@ public struct DetalleAvion: Decodable, Sendable {
     public var avion: Avion
     public var puntos: [PuntoTraza]
     public var puntosTotal: Int?
-    enum CodingKeys: String, CodingKey { case avion, puntos; case puntosTotal = "puntos_total" }
+    /// La ficha de un tercero (adsbdb.com): la trae el deck; si está apagada, lo dice.
+    public var ficha: FichaVuelo?
+    /// Los sitios de rastreo como los arma el deck (la app usa `Rastreo`, la misma lista).
+    public var enlaces: [EnlaceRastreo]
+    enum CodingKeys: String, CodingKey { case avion, puntos, ficha, enlaces; case puntosTotal = "puntos_total" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         avion = try c.decode(Avion.self, forKey: .avion)
+        ficha = c.suave(FichaVuelo.self, .ficha)
+        enlaces = c.suave([EnlaceRastreo].self, .enlaces) ?? []
         // Un punto raro (sin lat/lon) no tira la traza entera.
         puntos = (c.suave([PuntoTrazaSuave].self, .puntos) ?? []).compactMap(\.punto)
         puntosTotal = c.suave(Int.self, .puntosTotal)
@@ -616,9 +634,12 @@ public struct ResumenExploracion: Decodable, Equatable, Hashable, Sendable, Iden
     public var minutos: Double?
     public var enCurso: Bool?
     public var informe: Bool?
+    /// La página visual en dogma-web (`/exploracion/<id>`); la app la arma nativa con `/resumen`.
+    public var pagina: String?
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Claves.self)
         id = try c.decode(String.self, forKey: Claves("id"))
+        pagina = c.suave(String.self, Claves("pagina"))
         inicio = c.suave(Int64.self, Claves("inicio"))
         fin = c.suave(Int64.self, Claves("fin"))
         tema = c.suave(String.self, Claves("tema"))
@@ -643,6 +664,233 @@ public struct PasoExploracion: Decodable, Equatable, Hashable, Sendable {
     public var tipo: String?
     public var texto: String?
     public var error: Bool?
+}
+
+// MARK: - La página de una exploración
+
+/// `GET /api/v1/exploracion/<id>/resumen`: lo que encontró una exploración (también las pasadas),
+/// armado por el deck con lo que guardó (no lo escribe el agente). Lo que falte se dice en
+/// `faltan`. Todo es opcional: una exploración vieja trae menos.
+public struct PaginaExploracion: Decodable, Sendable {
+    public var id: String
+    public var pagina: String?
+    public var tema: String?
+    /// completo | parcial | en_curso | sin_informe
+    public var estado: String?
+    public var estadoTexto: String?
+    public var enCurso: Bool?
+    public var inicio: Int64?
+    public var fin: Int64?
+    public var duracionS: Double?
+    public var turnos: Int?
+    public var maxTurnos: Int?
+    public var titular: String?
+    public var resumen: String?
+    public var faltan: [String]
+    public var hallazgosDelInforme: Bool?
+    public var eventos: [EventoPagina]
+    public var pasosTotal: Int?
+    public var hallazgos: [HallazgoPagina]
+    public var frecuencias: [FrecuenciaPagina]
+    public var escuchas: [EscuchaPagina]
+    public var aviones: [AvionVentana]
+    public var avionesTotal: Int?
+    public var contactosVistos: Int?
+    public var contactosNuevos: Int?
+    public var estadisticas: EstadisticasPagina?
+    /// El resumen en texto (el mismo del MCP y `dogma-remoto`).
+    public var texto: String?
+    public var advertencia: String?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Claves.self)
+        id = try c.decode(String.self, forKey: Claves("id"))
+        pagina = c.suave(String.self, Claves("pagina"))
+        tema = c.suave(String.self, Claves("tema"))
+        estado = c.suave(String.self, Claves("estado"))
+        estadoTexto = c.suave(String.self, Claves("estado_texto"))
+        enCurso = c.suave(Bool.self, Claves("en_curso"))
+        inicio = c.suave(Int64.self, Claves("inicio"))
+        fin = c.suave(Int64.self, Claves("fin"))
+        duracionS = c.suave(Double.self, Claves("duracion_s"))
+        turnos = c.suave(Int.self, Claves("turnos"))
+        maxTurnos = c.suave(Int.self, Claves("max_turnos"))
+        titular = c.suave(String.self, Claves("titular"))
+        resumen = c.suave(String.self, Claves("resumen"))
+        faltan = c.suave([String].self, Claves("faltan")) ?? []
+        hallazgosDelInforme = c.suave(Bool.self, Claves("hallazgos_del_informe"))
+        eventos = c.suave([EventoPagina].self, Claves("eventos")) ?? []
+        pasosTotal = c.suave(Int.self, Claves("pasos_total"))
+        hallazgos = c.suave([HallazgoPagina].self, Claves("hallazgos")) ?? []
+        frecuencias = c.suave([FrecuenciaPagina].self, Claves("frecuencias")) ?? []
+        escuchas = c.suave([EscuchaPagina].self, Claves("escuchas")) ?? []
+        estadisticas = c.suave(EstadisticasPagina.self, Claves("estadisticas"))
+        texto = c.suave(String.self, Claves("texto"))
+        advertencia = c.suave(String.self, Claves("advertencia"))
+        if let av = try? c.nestedContainer(keyedBy: Claves.self, forKey: Claves("aviones")) {
+            avionesTotal = av.suave(Int.self, Claves("total"))
+            // Un avión raro no tira la lista.
+            aviones = (av.suave([AvionVentanaSuave].self, Claves("filas")) ?? []).compactMap(\.avion)
+        } else {
+            aviones = []
+        }
+        if let ct = try? c.nestedContainer(keyedBy: Claves.self, forKey: Claves("contactos")) {
+            contactosVistos = ct.suave(Int.self, Claves("vistos"))
+            contactosNuevos = ct.suave(Int.self, Claves("nuevos"))
+        }
+    }
+
+    /// Los hallazgos de una clase.
+    public func cuantos(_ clase: String) -> Int { hallazgos.filter { $0.clase == clase }.count }
+    /// La escucha de ese nombre, si la página la describe.
+    public func escucha(_ archivo: String?) -> EscuchaPagina? { archivo.flatMap { a in escuchas.first { $0.archivo == a } } }
+    /// La hora de un hallazgo en la línea: la suya o la de su orden `deck hallazgo`.
+    public func hora(deHallazgo k: Int) -> Int64? { hallazgos[k].ts ?? eventos.first { $0.hallazgo == k }?.t }
+}
+
+/// Un paso en la línea de tiempo. `aprox`: su hora se repartió entre las que sí se conocen.
+public struct EventoPagina: Decodable, Equatable, Hashable, Sendable, Identifiable {
+    public var n: Int
+    public var t: Int64?
+    public var aprox: Bool
+    /// orden | respuesta | agente | cierre
+    public var tipo: String
+    /// De una orden: escuchar, analizar, hallazgo, informe… (o «otra»).
+    public var accion: String?
+    public var texto: String?
+    public var mhz: Double?
+    public var archivo: String?
+    public var hallazgo: Int?
+    public var error: Bool?
+    public var escuchas: [String]
+    public var id: Int { n }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Claves.self)
+        n = c.suave(Int.self, Claves("n")) ?? 0
+        t = c.suave(Int64.self, Claves("t"))
+        aprox = c.suave(Bool.self, Claves("aprox")) ?? true
+        tipo = c.suave(String.self, Claves("tipo")) ?? "?"
+        accion = c.suave(String.self, Claves("accion"))
+        texto = c.suave(String.self, Claves("texto"))
+        mhz = c.suave(Double.self, Claves("mhz"))
+        archivo = c.suave(String.self, Claves("archivo"))
+        hallazgo = c.suave(Int.self, Claves("hallazgo"))
+        error = c.suave(Bool.self, Claves("error"))
+        escuchas = c.suave([String].self, Claves("escuchas")) ?? []
+    }
+}
+
+public struct HallazgoPagina: Decodable, Equatable, Hashable, Sendable {
+    /// `nil` si salió de la tabla del informe (sin hora).
+    public var ts: Int64?
+    public var mhz: Double?
+    /// identificado | sin-identificar | interferencia
+    public var clase: String
+    /// Puede citar lo captado del aire: es dato.
+    public var que: String
+    public var evidencia: String
+    /// alta | media | baja
+    public var certeza: String
+    public var archivo: String?
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Claves.self)
+        ts = c.suave(Int64.self, Claves("ts"))
+        mhz = c.suave(Double.self, Claves("mhz"))
+        clase = c.suave(String.self, Claves("clase")) ?? "sin-identificar"
+        que = c.suave(String.self, Claves("que")) ?? ""
+        evidencia = c.suave(String.self, Claves("evidencia")) ?? ""
+        certeza = c.suave(String.self, Claves("certeza")) ?? "baja"
+        archivo = c.suave(String.self, Claves("archivo"))
+    }
+    /// 3, 2 o 1 rayas.
+    public var nivelCerteza: Int { ["alta": 3, "media": 2, "baja": 1][certeza] ?? 0 }
+}
+
+public struct FrecuenciaPagina: Decodable, Equatable, Hashable, Sendable, Identifiable {
+    public var mhz: Double
+    /// identificado | sin-identificar | interferencia | explorada
+    public var clase: String
+    public var que: String?
+    public var hallazgo: Int?
+    /// El mejor SNR que el barrido le conoce (a 15 kHz o menos).
+    public var nivelDb: Double?
+    public var plan: String?
+    public var escuchas: [String]
+    public var id: Double { mhz }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Claves.self)
+        mhz = try c.decode(Double.self, forKey: Claves("mhz"))
+        clase = c.suave(String.self, Claves("clase")) ?? "explorada"
+        que = c.suave(String.self, Claves("que"))
+        hallazgo = c.suave(Int.self, Claves("hallazgo"))
+        nivelDb = c.suave(Double.self, Claves("nivel_db"))
+        plan = c.suave(String.self, Claves("plan"))
+        escuchas = c.suave([String].self, Claves("escuchas")) ?? []
+    }
+}
+
+public struct EscuchaPagina: Decodable, Equatable, Hashable, Sendable, Identifiable {
+    public var archivo: String
+    public var ts: Int64?
+    public var mhz: Double?
+    public var segundos: Double?
+    public var plan: String?
+    /// `false`: ya se borró (el tope de disco); solo queda su nombre.
+    public var enDisco: Bool
+    public var id: String { archivo }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Claves.self)
+        archivo = try c.decode(String.self, forKey: Claves("archivo"))
+        ts = c.suave(Int64.self, Claves("ts"))
+        mhz = c.suave(Double.self, Claves("mhz"))
+        segundos = c.suave(Double.self, Claves("segundos"))
+        plan = c.suave(String.self, Claves("plan"))
+        enDisco = c.suave(Bool.self, Claves("en_disco")) ?? false
+    }
+}
+
+/// Un avión oído en la ventana de la exploración, con su traza dentro de ella.
+public struct AvionVentana: Decodable, Equatable, Hashable, Sendable, Identifiable {
+    public var avion: Avion
+    public var puntos: [PuntoTraza]
+    public var id: String { avion.icao }
+    public init(from decoder: Decoder) throws {
+        avion = try Avion(from: decoder)
+        let c = try decoder.container(keyedBy: Claves.self)
+        puntos = (c.suave([PuntoTrazaSuave].self, Claves("puntos_ventana")) ?? []).compactMap(\.punto)
+    }
+}
+
+struct AvionVentanaSuave: Decodable {
+    var avion: AvionVentana?
+    init(from decoder: Decoder) throws { avion = try? AvionVentana(from: decoder) }
+}
+
+public struct EstadisticasPagina: Decodable, Equatable, Sendable {
+    public var escuchas: Int?
+    public var escuchasEnDisco: Int?
+    public var segundosGrabados: Double?
+    public var bandas: [String]
+    public var ordenes: Int?
+    public var errores: Int?
+    public var aviones: Int?
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Claves.self)
+        escuchas = c.suave(Int.self, Claves("escuchas"))
+        escuchasEnDisco = c.suave(Int.self, Claves("escuchas_en_disco"))
+        segundosGrabados = c.suave(Double.self, Claves("segundos_grabados"))
+        bandas = c.suave([String].self, Claves("bandas")) ?? []
+        ordenes = c.suave(Int.self, Claves("ordenes"))
+        errores = c.suave(Int.self, Claves("errores"))
+        aviones = c.suave(Int.self, Claves("aviones"))
+    }
+}
+
+/// Un `<id>` de exploración: una fecha, solo dígitos y guiones (lo único que va a una ruta).
+public enum IdExploracion {
+    public static func valido(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 24 && id.unicodeScalars.allSatisfy { ("0"..."9").contains($0) || $0 == "-" }
+    }
 }
 
 /// Claves dinámicas, para JSON cuya forma exacta puede variar.

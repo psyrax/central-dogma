@@ -763,6 +763,14 @@ pub struct Explorar {
     /// Planes cuya voz sí se puede pasar a texto: emisiones públicas por naturaleza. De todo lo
     /// demás (radios de dos vías, enlaces) solo se anotan metadatos.
     pub transcribir: Vec<String>,
+    /// Planes cuyas escuchas grabadas se pueden oír (WAV por la web, la app y `dogma-remoto`).
+    /// `["*"]` (de fábrica) = todos. Una escucha que el análisis marca `privada` se entrega solo si
+    /// `oir_privadas` (ver abajo).
+    pub escuchar: Vec<String>,
+    /// ¿Se pueden reproducir las escuchas que el análisis marca como comunicación privada? Sí de
+    /// fábrica por decisión del usuario (2026-12-02); van con la etiqueta «COMUNICACIÓN PRIVADA».
+    /// Aun así nunca se transcriben ni se decodifican, y al agente solo le llegan metadatos.
+    pub oir_privadas: bool,
     /// Lo que dura una exploración si no se dice (el tope es `MAX_MINUTOS_EXPLORAR`).
     pub minutos: f64,
     /// Tope de turnos del agente en una exploración.
@@ -786,12 +794,22 @@ impl Default for Explorar {
     fn default() -> Self {
         Explorar {
             transcribir: vec!["fm".into(), "alerta".into()],
+            escuchar: vec!["*".into()],
+            oir_privadas: true,
             minutos: 20.0,
             max_turnos: 150,
             directorio: "~/dogma/escucha".into(),
             max_mb: 300.0,
             segundos: 20.0,
         }
+    }
+}
+
+impl Explorar {
+    /// ¿Se pueden oír las escuchas de este plan? `*` en la lista = todos. Sin plan, solo con `*`.
+    /// (Lo privado se niega aparte, con el análisis de cada escucha.)
+    pub fn plan_audible(&self, plan: Option<&str>) -> bool {
+        self.escuchar.iter().any(|p| p == "*") || plan.is_some_and(|plan| self.escuchar.iter().any(|p| p == plan))
     }
 }
 

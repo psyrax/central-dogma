@@ -265,3 +265,186 @@ final class AlertaPedidaTests: XCTestCase {
         XCTAssertTrue(PedidaHecha(finTs: 10, error: "dogma corre con --sin-turnos").resumen.hasPrefix("NO CORRIÓ"))
     }
 }
+
+/// Ampliación 2026-12-02 (SPEC-adsb): unidades métricas junto a las de aviación y la ficha del
+/// vuelo de un tercero. `avion_ficha.json` y `aviones_ficha.json` son respuestas reales de
+/// `dogma-web` contra un adsbdb falso local, con datos inventados (las deja
+/// `DOGMA_MUESTRAS=… cargo test --test web la_api_v1_trae_la_ficha`).
+final class UnidadesYFichaTests: XCTestCase {
+    /// Los mismos valores que las pruebas de `src/unidades.rs`.
+    func testUnidadesConLosValoresDelDeck() {
+        XCTAssertEqual(Unidades.texto(.altitud, 7500), "7 500 ft · 2.3 km")
+        XCTAssertEqual(Unidades.texto(.altitud, 31000), "31 000 ft · 9.4 km")
+        XCTAssertEqual(Unidades.texto(.altitud, 35000), "35 000 ft · 10.7 km")
+        XCTAssertEqual(Unidades.texto(.altitud, 900), "900 ft · 274 m")
+        XCTAssertEqual(Unidades.texto(.altitud, 3280), "3 280 ft · 1.0 km")
+        XCTAssertEqual(Unidades.texto(.altitud, 3275), "3 275 ft · 998 m")
+        XCTAssertEqual(Unidades.texto(.altitud, -1000), "-1 000 ft · -305 m")
+        XCTAssertEqual(Unidades.texto(.altitud, 4921), "4 921 ft · 1.5 km")
+        XCTAssertEqual(Unidades.texto(.velocidad, 452.5), "453 kt · 838 km/h")
+        XCTAssertEqual(Unidades.texto(.velocidad, 280), "280 kt · 519 km/h")
+        XCTAssertEqual(Unidades.texto(.vertical, 1280), "+1 280 ft/min · +6.5 m/s")
+        XCTAssertEqual(Unidades.texto(.vertical, -640), "-640 ft/min · -3.3 m/s")
+        XCTAssertEqual(Unidades.texto(.vertical, 0), "0 ft/min · 0.0 m/s")
+        XCTAssertEqual(Unidades.texto(.vertical, -5), "-5 ft/min · 0.0 m/s")
+        XCTAssertEqual(Unidades.texto(.distancia, 51.2), "51.2 km · 27.6 NM")
+        XCTAssertEqual(Unidades.texto(.distancia, 1.852), "1.9 km · 1.0 NM")
+        XCTAssertNil(Unidades.texto(.altitud, nil))
+        XCTAssertNil(Unidades.texto(.altitud, .nan))
+    }
+
+    /// La conversión de la app da lo mismo que la del deck sobre un JSON real: cada `unidades`
+    /// que manda el deck es igual a lo que calcula `Unidades` con las cifras crudas.
+    func testLaAppConvierteIgualQueElDeck() throws {
+        let datos = try muestra("avion_ficha.json")
+        let crudo = try XCTUnwrap(JSONSerialization.jsonObject(with: datos) as? [String: Any])
+        let avion = try XCTUnwrap(crudo["avion"] as? [String: Any])
+        let u = try XCTUnwrap(avion["unidades"] as? [String: String])
+        let d = try JSONDecoder().decode(DetalleAvion.self, from: datos)
+        XCTAssertEqual(d.avion.altitudTexto, u["altitud"])
+        XCTAssertEqual(d.avion.velocidadTexto, u["velocidad"])
+        XCTAssertEqual(d.avion.verticalTexto, u["vertical"])
+        XCTAssertEqual(d.avion.distanciaTexto, u["distancia"])
+        XCTAssertEqual(Unidades.texto(.altitud, d.avion.altitudMinFt), u["altitud_min"])
+        XCTAssertEqual(Unidades.texto(.distancia, d.avion.distanciaMaxKm), u["distancia_max"])
+        for (i, p) in ((crudo["puntos"] as? [[String: Any]]) ?? []).enumerated() {
+            let pu = p["unidades"] as? [String: String]
+            XCTAssertEqual(Unidades.texto(.altitud, d.puntos[i].altitudFt), pu?["altitud"], "punto \(i)")
+            XCTAssertEqual(Unidades.texto(.velocidad, d.puntos[i].velocidadKt), pu?["velocidad"], "punto \(i)")
+        }
+    }
+
+    func testFichaDelVueloConRutaTipoMatriculaYFoto() throws {
+        let d = try JSONDecoder().decode(DetalleAvion.self, from: muestra("avion_ficha.json"))
+        let f = try XCTUnwrap(d.ficha)
+        XCTAssertEqual(f.estado, "ok")
+        XCTAssertEqual(f.fuente, "adsbdb.com")
+        XCTAssertTrue(f.advertencia?.contains("tercero") ?? false)
+        XCTAssertEqual(f.rutaCorta, "EJA → EJB")
+        XCTAssertEqual(f.ruta?.aerolinea, "Aerolínea de Ejemplo")
+        XCTAssertEqual(f.ruta?.origen?.descripcion, "Aeropuerto de Ejemplo, Ciudad Ejemplo, México (EJA / EJAA)")
+        XCTAssertEqual(f.aeronave?.matricula, "XA-PRB")
+        XCTAssertEqual(f.aeronave?.tipoCompleto, "Fábrica de Ejemplo Modelo 100 (EJ10)")
+        XCTAssertEqual(f.aeronave?.operador, "Aerolínea de Ejemplo S.A.")
+        XCTAssertEqual(f.aeronave?.foto?.host, "airport-data.com")
+        // Los enlaces que manda el deck son los mismos que arma la app.
+        XCTAssertEqual(d.enlaces.map(\.url), Rastreo.enlaces(icao: d.avion.icao, indicativo: d.avion.indicativo).map(\.url.absoluteString))
+    }
+
+    func testLaListaTraeLaRutaCorta() throws {
+        let l = try JSONDecoder().decode(ListaAviones.self, from: muestra("aviones_ficha.json"))
+        XCTAssertEqual(l.filas.first { $0.icao == "0D0123" }?.rutaCorta, "EJA → EJB")
+        XCTAssertNil(l.filas.first { $0.icao == "A00123" }?.rutaCorta, "sin ficha guardada no se inventa ruta")
+    }
+
+    func testFichaApagadaYFotoAjena() throws {
+        let apagada = #"{"avion":{"icao":"0D0123"},"puntos":[],"ficha":{"estado":"apagada","mensaje":"la ficha de vuelos está apagada: se enciende con dogma-web --datos-de-vuelos","fuente":"adsbdb.com","aeronave":null,"ruta":null}}"#
+        let d = try JSONDecoder().decode(DetalleAvion.self, from: Data(apagada.utf8))
+        XCTAssertEqual(d.ficha?.apagada, true)
+        XCTAssertNil(d.ficha?.aeronave)
+        XCTAssertNil(d.avion.rutaCorta)
+        for mala in ["http://airport-data.com/a.jpg", "https://otro.example/a.jpg", "https://airport-data.com.otro.example/a.jpg", "https://airport-data.com/a.jpg?x=1", "https://airport-data.com/../a.jpg", "https://airport-data.com:8443/a.jpg", "https://evilairport-data.com/a.jpg"] {
+            XCTAssertNil(AeronaveFicha.fotoValida(mala), mala)
+        }
+        XCTAssertNotNil(AeronaveFicha.fotoValida("https://image.airport-data.com/aircraft/1.jpg"))
+        let conControl = #"{"matricula":"XA\u0007PRB","foto":"https://otro.example/1.jpg"}"#
+        let a = try JSONDecoder().decode(AeronaveFicha.self, from: Data(conControl.utf8))
+        XCTAssertEqual(a.matricula, "XA PRB", "sin caracteres de control")
+        XCTAssertNil(a.foto)
+    }
+}
+
+/// Ampliación del 2026-12-02 (SPEC-explorar-en-vivo): Markdown en la bitácora y oír las escuchas.
+final class AgenteMarkdownYEscuchasTests: XCTestCase {
+    let ficha = Ficha("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")!
+    let deck = Conexion(anfitrion: "192.0.2.20", puerto: 8737)
+
+    /// La narración del agente en bloques: negritas, listas, tabla, código; y lo del aire es texto.
+    func testNarracionEnMarkdown() {
+        let md = """
+        Oí una **baliza** en `442.6375`:
+        - subtono 233.6 Hz
+        - morse «PRUEBA»
+
+        | MHz | Qué |
+        |---|---|
+        | 442.6375 | baliza <script>alert(1)</script> |
+
+        ```
+        deck analizar a.sigmf-data
+        ```
+        """
+        let b = Markdown.bloques(md)
+        XCTAssertEqual(b, [
+            .parrafo("Oí una **baliza** en `442.6375`:"),
+            .lista(ordenada: false, elementos: ["subtono 233.6 Hz", "morse «PRUEBA»"]),
+            .tabla(cabecera: ["MHz", "Qué"], filas: [["442.6375", "baliza <script>alert(1)</script>"]]),
+            .codigo("deck analizar a.sigmf-data"),
+        ])
+        // El «<script>» se queda como texto (en SwiftUI no hay HTML que interpretar).
+        let celda = MarkdownEnLinea.atribuido("baliza <script>alert(1)</script>")
+        XCTAssertEqual(String(celda.characters), "baliza <script>alert(1)</script>")
+        let parrafo = MarkdownEnLinea.atribuido("Oí una **baliza** en `442.6375`")
+        XCTAssertEqual(String(parrafo.characters), "Oí una baliza en 442.6375")
+        XCTAssertTrue(parrafo.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+    }
+
+    func testRespuestaQueEsMarkdown() {
+        XCTAssertTrue(Markdown.pareceMarkdown("## Resumen\nalgo"))
+        XCTAssertTrue(Markdown.pareceMarkdown("| a | b |\n|---|---|\n| 1 | 2 |"))
+        XCTAssertTrue(Markdown.pareceMarkdown("- uno\n- dos"))
+        XCTAssertTrue(Markdown.pareceMarkdown("esto es **importante**"))
+        XCTAssertFalse(Markdown.pareceMarkdown(#"{"ok": true, "lista": ["- a", "- b"]}"#))
+        XCTAssertFalse(Markdown.pareceMarkdown("EXPLORACIÓN: quedan 2 min\nlisto"))
+        XCTAssertFalse(Markdown.pareceMarkdown("- uno solo"))
+    }
+
+    /// Las escuchas citadas: las del informe y las de una respuesta, sin repetir; nada raro pasa.
+    func testEscuchasCitadas() throws {
+        // Como lo escribe `informe_md`: la tabla de hallazgos y la lista «Escuchas grabadas».
+        let informe = String(decoding: try muestra("informe.md"), as: UTF8.self)
+            + "\n| 442.6375 | baliza | morse | alta | 20270115T080000Z-442p6375.sigmf-data |\n\n## Escuchas grabadas\n\n- 20270115T080000Z-442p6375.sigmf-data (1.5 MB)\n- 20270115T081500Z-462p5625.sigmf-data (0.8 MB)\n"
+        XCTAssertEqual(Escuchas.citadas(informe), ["20270115T080000Z-442p6375.sigmf-data", "20270115T081500Z-462p5625.sigmf-data"])
+        let texto = "grabé 20270115T080000Z-442p6375.sigmf-data (2 MB); otra vez 20270115T080000Z-442p6375.sigmf-data y ../../etc/x.sigmf-data y .oculta.sigmf-data"
+        XCTAssertEqual(Escuchas.citadas(texto), ["20270115T080000Z-442p6375.sigmf-data", "x.sigmf-data", "oculta.sigmf-data"])
+        for malo in ["../a.sigmf-data", ".a.sigmf-data", "a b.sigmf-data", "a.sigmf-meta", "ñ.sigmf-data", String(repeating: "a", count: 90) + ".sigmf-data"] {
+            XCTAssertFalse(Escuchas.nombreValido(malo), malo)
+        }
+    }
+
+    func cliente() -> ClienteAPI { ClienteAPI(conexion: deck, ficha: ficha, configuracion: DeckFalso.configuracion()) }
+
+    /// El WAV llega por la ruta de la API, con la ficha de control.
+    func testAudioDeUnaEscuchaPublica() async throws {
+        let wav = Data("RIFF....WAVE".utf8)
+        DeckFalso.reiniciar { _ in .init(cabeceras: ["Content-Type": "audio/wav"], pedazos: [wav]) }
+        let d = try await cliente().audioEscucha("20270115T080000Z-442p6375.sigmf-data")
+        XCTAssertEqual(d, wav)
+        let p = try XCTUnwrap(DeckFalso.pedidas.first)
+        XCTAssertEqual(p.url?.path, "/api/v1/escucha/20270115T080000Z-442p6375.sigmf-data/audio")
+        XCTAssertEqual(p.value(forHTTPHeaderField: "Authorization"), ficha.cabecera)
+        XCTAssertGreaterThanOrEqual(p.timeoutInterval, 60)
+    }
+
+    /// Lo privado: 403 del deck → `prohibido` con el porqué (la app pinta el candado).
+    func testAudioDeUnaEscuchaPrivadaEsProhibido() async throws {
+        let motivo = "comunicación privada: solo metadatos (el análisis dice: radio de dos vías: voz en FM con subtono (comunicación privada))"
+        DeckFalso.reiniciar { _ in .init(codigo: 403, pedazos: [try! JSONEncoder().encode(["ok": JSONValor.booleano(false), "error": .texto(motivo)])]) }
+        do {
+            _ = try await cliente().audioEscucha("20270115T081500Z-462p5625.sigmf-data")
+            XCTFail("debió negarse")
+        } catch let e as ErrorAPI {
+            XCTAssertEqual(e, .prohibido(motivo))
+            XCTAssertTrue(e.mensaje.hasPrefix(Escuchas.privada))
+        }
+        // Un nombre que no es de escucha ni sale a la red.
+        DeckFalso.reiniciar { _ in .init() }
+        do {
+            _ = try await cliente().audioEscucha("../../etc/passwd")
+            XCTFail("debió negarse")
+        } catch let e as ErrorAPI {
+            if case .noExiste = e {} else { XCTFail("\(e)") }
+        }
+        XCTAssertTrue(DeckFalso.pedidas.isEmpty)
+    }
+}

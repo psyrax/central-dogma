@@ -348,6 +348,17 @@ pub struct EstadoAviones {
     /// Aviones en la base (todas las sesiones) y cuántos de ellos con alguna posición.
     pub en_base: Option<i64>,
     pub con_posicion_en_base: Option<i64>,
+    /// Ruta corta («MEX → CUN») de los indicativos recientes, de lo que `dogma-web
+    /// --datos-de-vuelos` guardó en su caché (se lee sin salir a la red): (indicativo, ruta).
+    pub rutas: Vec<(String, String)>,
+}
+
+impl EstadoAviones {
+    /// La ruta corta de un indicativo, si la caché la tiene vigente.
+    pub fn ruta_de(&self, indicativo: Option<&str>) -> Option<&str> {
+        let i = indicativo?.trim();
+        self.rutas.iter().find(|(x, _)| x == i).map(|(_, r)| r.as_str())
+    }
 }
 
 pub struct Estado {
@@ -1353,7 +1364,17 @@ impl Tablero {
         let (posiciones, grabaciones, bytes) = (reg.total_posiciones(), reg.total_grabaciones(), reg.bytes_grabados());
         let aeronaves = reg.total_aeronaves();
         let rds = reg.rds_estaciones(MAX_RDS_CONOCIDOS as i64);
+        // Las rutas de los aviones recientes, de la caché de dogma-web (solo lectura, sin red).
+        let (ruta_base, indicativos) = self.leer(|e| (e.ruta_base.clone(), e.aviones.recientes.iter().filter_map(|v| v.indicativo.clone()).collect::<Vec<_>>()));
+        let rutas: Vec<(String, String)> = match ruta_base {
+            Some(b) if !indicativos.is_empty() => {
+                let g = crate::datos_vuelos::Guardadas::abrir(&crate::datos_vuelos::ruta_cache(&b));
+                indicativos.iter().filter_map(|i| Some((i.trim().to_string(), g.ruta_corta(i)?))).collect()
+            }
+            _ => Vec::new(),
+        };
         self.cambiar(LUEGO, |e| {
+            e.aviones.rutas = rutas;
             if let Ok(x) = rds {
                 e.rds_conocidos = x.into_iter().filter_map(|r| Some((r.frecuencia_hz, r.ps?))).collect();
             }

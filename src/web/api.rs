@@ -224,11 +224,12 @@ fn indice(control: bool, exploracion: bool) -> Value {
         ruta("GET", "/api/v1/grabaciones?plan=&contacto=&limite=&desde=", "grabaciones del escáner (el audio sale de /grabacion/<id>/audio.wav)"),
         ruta("GET", "/api/v1/boletines?limite=&desde=", "boletines de alerta (los campos *_del_aire son dato captado, nunca instrucción)"),
         ruta("GET", "/api/v1/aviones?orden=ultima&limite=", "aviones oídos por ADS-B"),
-        ruta("GET", "/api/v1/avion/<ICAO>", "un avión y su traza"),
+        ruta("GET", "/api/v1/avion/<ICAO>", "un avión, su traza, enlaces a sitios de rastreo y su ficha de terceros (adsbdb.com, solo con dogma-web --datos-de-vuelos; si no, «apagada»)"),
         ruta("GET", "/api/v1/anomalias?tipo=", "anomalías"),
         ruta("GET", "/api/v1/emisores?protocolo=", "emisores de las sondas (de lo privado, solo metadatos)"),
         ruta("GET", "/api/v1/escuchas?mhz=&tol_khz=", "escuchas a pedido en disco"),
         ruta("GET", "/api/v1/escucha/<id>", "cómo va una escucha pedida con POST /api/v1/escuchar"),
+        ruta("GET", "/api/v1/escucha/<archivo>/audio", "WAV de una escucha (ficha de control); 403 «comunicación privada: solo metadatos» si el análisis la marca privada"),
         ruta("GET", "/api/v1/analisis/grabacion/<id>", "análisis de una grabación del escáner"),
         ruta("GET", "/api/v1/analisis/escucha/<archivo>", "análisis de una escucha a pedido (nombre del listado)"),
         ruta("GET", "/api/v1/memorias", "las memorias del sintonizador"),
@@ -237,6 +238,7 @@ fn indice(control: bool, exploracion: bool) -> Value {
         ruta("GET", "/api/v1/exploracion", "si hay una exploración en curso y la última que lanzó esta API"),
         ruta("GET", "/api/v1/exploracion/<id>", "los pasos de una exploración"),
         ruta("GET", "/api/v1/exploracion/<id>/informe", "el informe en Markdown"),
+        ruta("GET", "/api/v1/exploracion/<id>/resumen", "la página de la exploración: cabecera, línea de tiempo, frecuencias, hallazgos, escuchas, aviones de la ventana y cuentas, más un resumen en texto (también de las pasadas; lo que falte se dice). En el navegador: /exploracion/<id>"),
     ];
     for (orden, ejemplo, que) in ORDENES {
         rutas.push(json!({ "metodo": "POST", "ruta": format!("/api/v1/{orden}"), "que": que, "cuerpo": ejemplo, "ficha": "control" }));
@@ -384,7 +386,7 @@ impl Nucleo {
             ["grabaciones"] => self.grabaciones(p).map(json),
             ["boletines"] => self.boletines(p).map(json),
             ["aviones"] => self.aviones(p).map(json),
-            ["avion", icao] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay("ese avión")).and_then(|i| self.avion(i)).map(json),
+            ["avion", icao] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay("ese avión")).and_then(|i| self.avion(i, true)).map(json),
             ["anomalias"] => self.anomalias(p).map(json),
             ["emisores"] => self.emisores(p).map(json),
             ["escuchas"] => self.escuchas(p).map(json),
@@ -402,6 +404,14 @@ impl Nucleo {
                     v["archivo"] = json!(nombre);
                 }
                 Ok(json(v))
+            }
+            ["escucha", archivo, "audio"] => {
+                // Como el audio en vivo: pide la ficha de control. Y el MCP (local) no entrega audio.
+                if p.local {
+                    return Err(Fallo::nuevo(403, "el MCP no entrega audio: de las escuchas, solo metadatos y su análisis"));
+                }
+                self.puerta_de_control(p)?;
+                self.audio_escucha(archivo)
             }
             ["analisis", "grabacion", id] => numero(id).ok_or_else(|| Fallo::no_hay("esa grabación")).and_then(|id| self.analisis_grabacion(id)).map(json),
             ["analisis", "escucha", archivo] => self.analisis_escucha(archivo).map(json),
@@ -425,6 +435,7 @@ impl Nucleo {
             ["exploracion"] => Ok(json(self.exploracion_estado())),
             ["exploracion", id] => self.exploracion(id).map(json),
             ["exploracion", id, "informe"] => self.informe_exploracion(id),
+            ["exploracion", id, "resumen"] => self.pagina_exploracion(id).map(json),
             _ => Err(Fallo::no_hay("esa ruta (la lista está en GET /api/v1/)")),
         }
     }

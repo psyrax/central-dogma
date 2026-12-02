@@ -183,3 +183,44 @@ public enum MarkdownEnLinea {
         return a
     }
 }
+
+extension Markdown {
+    /// ¿Una respuesta de orden parece Markdown (y no JSON ni salida de terminal)? Títulos, tablas,
+    /// negritas o una lista de dos o más elementos.
+    public static func pareceMarkdown(_ t: String) -> Bool {
+        let s = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, s.first != "{", s.first != "[" else { return false }
+        let lineas = s.components(separatedBy: "\n")
+        let titulo = lineas.contains { nivelDeTitulo($0.trimmingCharacters(in: .whitespaces)) != nil }
+        let tabla = zip(lineas, lineas.dropFirst()).contains { $0.contains("|") && esFilaDeGuiones($1) }
+        let negrita = s.range(of: #"\*\*[^*\n]+\*\*"#, options: .regularExpression) != nil
+        let lista = lineas.filter { elementoDeLista($0.trimmingCharacters(in: .whitespaces)) != nil }.count >= 2
+        return titulo || tabla || negrita || lista
+    }
+}
+
+/// Las escuchas grabadas (`deck escuchar`) que cita un texto de la bitácora o del informe.
+public enum Escuchas {
+    /// El nombre de una escucha: letras, dígitos, punto, guion y guion bajo, sin punto al principio
+    /// y terminado en `.sigmf-data` (la misma regla del deck). Solo eso va a parar a una ruta.
+    public static func nombreValido(_ n: String) -> Bool {
+        n.utf8.count <= 96 && n.hasSuffix(".sigmf-data") && !n.hasPrefix(".")
+            && n.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0)) }
+    }
+
+    /// Los nombres citados, en orden y sin repetir (tope 12).
+    public static func citadas(_ texto: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: #"[A-Za-z0-9_-][A-Za-z0-9._-]{0,84}\.sigmf-data"#) else { return [] }
+        var vistos: [String] = []
+        for m in re.matches(in: texto, range: NSRange(texto.startIndex..., in: texto)) {
+            guard let r = Range(m.range, in: texto) else { continue }
+            let n = String(texto[r])
+            if nombreValido(n), !vistos.contains(n) { vistos.append(n) }
+            if vistos.count >= 12 { break }
+        }
+        return vistos
+    }
+
+    /// El principio de la negativa del deck para lo privado.
+    public static let privada = "comunicación privada: solo metadatos"
+}

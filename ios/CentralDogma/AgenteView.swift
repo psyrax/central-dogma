@@ -1,3 +1,4 @@
+import AVFoundation
 import DogmaKit
 import SwiftUI
 
@@ -15,19 +16,36 @@ struct AgenteView: View {
     @State private var error: String?
     @State private var masNuevaArriba = true
     @State private var cuantas = 40
+    /// Las escuchas citadas que se oyen (una a la vez).
+    @State private var oido = ReproductorEscuchas()
 
     struct InformeAbierto: Identifiable { let id: String; let texto: String }
+    struct PaginaAbierta: Identifiable { let id: String }
+    @State private var paginaAbierta: PaginaAbierta?
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                if enCurso?.enCurso == true { panelEnCurso } else { panelLanzar }
-                if let error { Text(error).font(Tema.mono(13)).foregroundStyle(Tema.ambar) }
-                panelBitacora
-                panelInformes
-                FinDeSeccion()
+        ScrollViewReader { desplazar in
+            ScrollView {
+                VStack(spacing: 14) {
+                    if enCurso?.enCurso == true { panelEnCurso } else { panelLanzar }
+                    if let error { Text(error).font(Tema.mono(13)).foregroundStyle(Tema.ambar) }
+                    panelBitacora.id("bitacora")
+                    panelInformes
+                    FinDeSeccion()
+                }
+                .padding(12)
             }
-            .padding(12)
+            #if DEBUG
+            .task {
+                // Para capturar pantallas: la bitácora de la más vieja a la más nueva, a la vista.
+                let a = ProcessInfo.processInfo.environment["DOGMA_DESPLAZAR"]
+                if a == "bitacora" || a == "fin-bitacora" {
+                    masNuevaArriba = false
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    desplazar.scrollTo("bitacora", anchor: a == "bitacora" ? .top : .bottom)
+                }
+            }
+            #endif
         }
         .task {
             // Mientras la pestaña está a la vista: cómo va, cada 3 s.
@@ -42,9 +60,17 @@ struct AgenteView: View {
         } message: {
             Text("El agente maneja el receptor (solo recepción) durante \(Int(minutos)) minutos y gasta tu cuenta de Claude. Se puede parar cuando quieras.")
         }
-        .sheet(item: $informe) { i in InformeView(id: i.id, texto: i.texto) }
+        .environment(oido)
+        .sheet(item: $informe) { i in InformeView(id: i.id, texto: i.texto).environment(modelo).environment(oido) }
+        .sheet(item: $paginaAbierta) { p in ExploracionPaginaView(id: p.id).environment(modelo) }
+        .onDisappear { oido.parar(modelo) }
         #if DEBUG
         .task {
+            // Para capturar pantallas: abrir la página de una exploración (DOGMA_PAGINA=<id>).
+            if let id = ProcessInfo.processInfo.environment["DOGMA_PAGINA"], IdExploracion.valido(id) {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                paginaAbierta = PaginaAbierta(id: id)
+            }
             // Para capturar pantallas: abrir el informe más reciente.
             if ProcessInfo.processInfo.environment["DOGMA_INFORME"] == "1" {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -129,25 +155,36 @@ struct AgenteView: View {
         Panel(titulo: "Informes") {
             if lista.isEmpty { Text("Todavía no hay exploraciones.").font(.system(size: 16)).foregroundStyle(Tema.tenue) }
             ForEach(lista) { e in
-                Button {
-                    Task { await abrirInforme(e.id) }
-                } label: {
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(e.id).font(Tema.mono(16, .bold)).foregroundStyle(Tema.fosforo)
-                            Text(verbatim: "\(e.tema ?? "sin tema") · \(e.minutos.map { "\(Int($0)) min" } ?? "—") · \(Formato.hora(e.inicio))")
-                                .font(.system(size: 14)).foregroundStyle(Tema.claro.opacity(0.8))
+                HStack(alignment: .center, spacing: 8) {
+                    Button {
+                        Task { await abrirInforme(e.id) }
+                    } label: {
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(e.id).font(Tema.mono(16, .bold)).foregroundStyle(Tema.fosforo)
+                                Text(verbatim: "\(e.tema ?? "sin tema") · \(e.minutos.map { "\(Int($0)) min" } ?? "—") · \(Formato.hora(e.inicio))")
+                                    .font(.system(size: 14)).foregroundStyle(Tema.claro.opacity(0.8))
+                            }
+                            Spacer()
+                            Text(e.enCurso == true ? "EN CURSO" : (e.informe == true ? "LEER ▶" : "SIN INFORME"))
+                                .font(Tema.mono(13, .bold))
+                                .foregroundStyle(e.enCurso == true ? Tema.ambar : (e.informe == true ? Tema.fosforo : Tema.tenue))
                         }
-                        Spacer()
-                        Text(e.enCurso == true ? "EN CURSO" : (e.informe == true ? "LEER ▶" : "SIN INFORME"))
-                            .font(Tema.mono(13, .bold))
-                            .foregroundStyle(e.enCurso == true ? Tema.ambar : (e.informe == true ? Tema.fosforo : Tema.tenue))
+                        .frame(minHeight: 48)
+                        .contentShape(Rectangle())
                     }
-                    .frame(minHeight: 48)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .disabled(e.informe != true)
+                    // La página visual: la arma el deck con lo que guardó, también sin informe.
+                    Button {
+                        paginaAbierta = PaginaAbierta(id: e.id)
+                    } label: {
+                        Image(systemName: "chart.dots.scatter").font(.system(size: 17, weight: .bold)).frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(BotonMuro(color: Tema.ambar))
+                    .accessibilityLabel("Página de la exploración \(e.id)")
+                    .accessibilityIdentifier("pagina-\(e.id)")
                 }
-                .buttonStyle(.plain)
-                .disabled(e.informe != true)
                 Rectangle().fill(Tema.rejilla).frame(height: 1)
             }
         }
@@ -213,8 +250,9 @@ struct TarjetaAgente: View {
         case .narracion(_, let texto):
             marco(color: Tema.fosforo) {
                 rotulo("AGENTE", "text.bubble.fill", Tema.fosforo)
-                Text(verbatim: texto).font(.system(size: 17)).foregroundStyle(Tema.claro).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
+                // Lo que narra el agente es Markdown: negritas, listas, código; enlaces apagados.
+                TextoMarkdown(texto: texto)
+                EscuchasCitadas(texto: texto)
             }
         case .orden(_, let orden, let respuesta, let error):
             marco(color: Tema.ambar) {
@@ -227,9 +265,13 @@ struct TarjetaAgente: View {
                 } else {
                     Text("esperando respuesta…").font(Tema.mono(13)).foregroundStyle(Tema.tenue)
                 }
+                EscuchasCitadas(texto: orden + "\n" + (respuesta ?? ""))
             }
         case .respuesta(_, let texto, let error):
-            marco(color: error ? Tema.alarma : Tema.tenue) { bloqueRespuesta(texto, error: error) }
+            marco(color: error ? Tema.alarma : Tema.tenue) {
+                bloqueRespuesta(texto, error: error)
+                EscuchasCitadas(texto: texto)
+            }
         case .cierre(_, let texto, let error):
             marco(color: error ? Tema.alarma : Tema.fosforo) {
                 rotulo("CIERRE", "flag.checkered", error ? Tema.alarma : Tema.fosforo)
@@ -261,12 +303,15 @@ struct TarjetaAgente: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint(larga ? (abierta ? "Plegar la respuesta" : "Ver la respuesta completa") : "")
-        if abierta {
+        if abierta || (!larga && !error && Markdown.pareceMarkdown(texto)) {
             if let json = Bitacora.jsonLegible(texto) {
                 // JSON con sangría: a lo ancho se desplaza en vez de partirse.
                 ScrollView(.horizontal, showsIndicators: true) {
                     Text(verbatim: json).font(Tema.mono(13)).foregroundStyle(color).fixedSize()
                 }
+            } else if !error, Markdown.pareceMarkdown(texto) {
+                // Una respuesta en Markdown (p. ej. `deck informe`) se lee renderizada.
+                TextoMarkdown(texto: texto, tamano: 15)
             } else {
                 Text(verbatim: texto).font(Tema.mono(14)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
             }
@@ -300,6 +345,17 @@ struct InformeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(Array(Markdown.bloques(texto).enumerated()), id: \.offset) { _, b in BloqueVista(bloque: b) }
+                // Las escuchas que cita el informe (su lista «Escuchas grabadas» y los archivos de
+                // los hallazgos), cada una con su botón; las privadas, con candado.
+                let escuchas = Escuchas.citadas(texto)
+                if !escuchas.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: "OÍR LAS ESCUCHAS").font(Tema.mono(19, .bold)).foregroundStyle(Tema.ambar)
+                        Rectangle().fill(Tema.ambar.opacity(0.5)).frame(height: 1)
+                    }
+                    .padding(.top, 6)
+                    ForEach(escuchas, id: \.self) { FilaEscucha(nombre: $0) }
+                }
             }
             .padding(14)
             .textSelection(.enabled)
@@ -394,5 +450,247 @@ struct TablaMarkdown: View {
             }
             .overlay(Rectangle().stroke(Tema.rejilla, lineWidth: 1))
         }
+    }
+}
+
+// MARK: - Markdown de la bitácora y escuchas que se oyen
+
+/// Texto del agente en Markdown, con los mismos bloques que el informe. Un párrafo solo se pinta
+/// como texto corrido (negritas, cursivas y código en línea; enlaces apagados).
+struct TextoMarkdown: View {
+    let texto: String
+    var tamano: CGFloat = 17
+
+    var body: some View {
+        let bloques = Markdown.bloques(texto)
+        if bloques.count == 1, case .parrafo(let t) = bloques[0] {
+            Text(MarkdownEnLinea.atribuido(t)).font(.system(size: tamano)).foregroundStyle(Tema.claro).lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(bloques.enumerated()), id: \.offset) { _, b in BloqueVista(bloque: b) }
+            }
+        }
+    }
+}
+
+/// Un reproductor por cada escucha que cite el texto (o nada).
+struct EscuchasCitadas: View {
+    let texto: String
+
+    var body: some View {
+        let nombres = Escuchas.citadas(texto)
+        if !nombres.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(nombres, id: \.self) { FilaEscucha(nombre: $0) }
+            }
+            .padding(.top, 2)
+        }
+    }
+}
+
+/// Una escucha grabada: ▶ para oírla (el deck la demodula), barra de avance que se puede
+/// arrastrar, y si el deck dice que es privada, el candado con el porqué en vez del botón.
+struct FilaEscucha: View {
+    @Environment(ModeloApp.self) private var modelo
+    @Environment(ReproductorEscuchas.self) private var oido
+    let nombre: String
+
+    var body: some View {
+        let estado = oido.estado(nombre)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                switch estado {
+                case .negado:
+                    Image(systemName: "lock.fill").font(.system(size: 18, weight: .bold)).foregroundStyle(Tema.alarma)
+                        .frame(width: 44, height: 44)
+                        .accessibilityLabel("Candado: comunicación privada")
+                default:
+                    Button {
+                        Task { await oido.alternar(nombre, cliente: modelo.cliente, modelo: modelo) }
+                    } label: {
+                        Group {
+                            if estado == .bajando { ProgressView().tint(Tema.ambar) } else {
+                                Image(systemName: oido.sonando(nombre) ? "pause.fill" : "play.fill").font(.system(size: 18, weight: .bold))
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(Tema.fondo)
+                        .background(Tema.ambar)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(estado == .bajando || !modelo.hayControl)
+                    .accessibilityLabel(oido.sonando(nombre) ? "Pausar la escucha" : "Oír la escucha")
+                    .accessibilityIdentifier("oir-\(nombre)")
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: "ESCUCHA").font(Tema.mono(11, .bold)).tracking(1).foregroundStyle(estado.esNegado ? Tema.alarma : Tema.ambar)
+                    Text(verbatim: nombre).font(Tema.mono(13)).foregroundStyle(Tema.claro).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            switch estado {
+            case .negado(let motivo):
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("SIN AUDIO").font(Tema.mono(12, .bold)).foregroundStyle(Tema.alarma)
+                    Text(verbatim: motivo).font(.system(size: 14)).foregroundStyle(Tema.claro.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("candado-\(nombre)")
+            case .error(let m):
+                Text(verbatim: m).font(Tema.mono(12)).foregroundStyle(Tema.ambar).fixedSize(horizontal: false, vertical: true)
+            case .bajando:
+                Text("el deck la está demodulando…").font(Tema.mono(12)).foregroundStyle(Tema.tenue)
+            case .listo(let duracion):
+                if oido.actual == nombre {
+                    let avance = oido.avance
+                    HStack(spacing: 8) {
+                        Text(Self.tiempo(avance)).font(Tema.mono(12)).foregroundStyle(Tema.claro)
+                        Slider(value: Binding(get: { min(avance, duracion) }, set: { oido.ir(a: $0) }), in: 0...max(duracion, 0.1))
+                            .tint(Tema.ambar)
+                            .accessibilityIdentifier("avance-\(nombre)")
+                        Text(Self.tiempo(duracion)).font(Tema.mono(12)).foregroundStyle(Tema.tenue)
+                    }
+                }
+            case .nada:
+                if !modelo.hayControl {
+                    Text("Para oírla falta la ficha de control (Conexión).").font(Tema.mono(12)).foregroundStyle(Tema.tenue)
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(Rectangle().stroke(estado.esNegado ? Tema.alarma.opacity(0.8) : Tema.rejilla, lineWidth: 1))
+        #if DEBUG
+        .task {
+            // Para capturar pantallas: pedir cada escucha citada al abrir.
+            if ProcessInfo.processInfo.environment["DOGMA_OIR"] == "1", oido.estado(nombre) == .nada {
+                await oido.alternar(nombre, cliente: modelo.cliente, modelo: modelo)
+            }
+        }
+        #endif
+    }
+
+    static func tiempo(_ s: Double) -> String {
+        let t = Int(s.rounded(.down))
+        return String(format: "%d:%02d", t / 60, t % 60)
+    }
+}
+
+/// Las escuchas de la exploración que se oyen: baja el WAV del deck (`GET /api/v1/escucha/<archivo>/audio`),
+/// lo toca con `AVAudioPlayer` y lleva el avance. Una a la vez. Mientras suena, el audio en vivo
+/// (la barra de abajo) se baja a cero y vuelve a su volumen al pausar o terminar: no se corta.
+@MainActor
+@Observable
+final class ReproductorEscuchas {
+    enum Estado: Equatable {
+        case nada
+        case bajando
+        case listo(duracion: Double)
+        /// El deck dijo 403: comunicación privada, solo metadatos (con su porqué).
+        case negado(String)
+        case error(String)
+
+        var esNegado: Bool { if case .negado = self { return true } else { return false } }
+    }
+
+    private(set) var estados: [String: Estado] = [:]
+    private(set) var actual: String?
+    private(set) var avance: Double = 0
+    private var reproductor: AVAudioPlayer?
+    private var reloj: Task<Void, Never>?
+    private var volumenEnVivo: Float?
+    /// Los últimos WAV bajados (pesan: 48 kHz × 2 B × segundos).
+    private var bajados: [(String, Data)] = []
+
+    func estado(_ n: String) -> Estado { estados[n] ?? .nada }
+    func sonando(_ n: String) -> Bool { actual == n && reproductor?.isPlaying == true }
+
+    func alternar(_ nombre: String, cliente: ClienteAPI, modelo: ModeloApp) async {
+        if actual == nombre, let r = reproductor {
+            if r.isPlaying { r.pause(); devolverVolumen(modelo) } else { bajarVolumen(modelo); r.play() }
+            avance = r.currentTime
+            return
+        }
+        let datos: Data
+        if let d = bajados.first(where: { $0.0 == nombre })?.1 {
+            datos = d
+        } else {
+            estados[nombre] = .bajando
+            do {
+                datos = try await cliente.audioEscucha(nombre)
+            } catch let e as ErrorAPI {
+                if case .prohibido(let m) = e { estados[nombre] = .negado(m) } else { estados[nombre] = .error(e.mensaje) }
+                return
+            } catch {
+                estados[nombre] = .error("\(error.localizedDescription)")
+                return
+            }
+            bajados.append((nombre, datos))
+            if bajados.count > 3 { bajados.removeFirst() }
+        }
+        do {
+            parar(modelo)
+            try AVAudioSession.sharedInstance().setCategory(.playback)
+            try AVAudioSession.sharedInstance().setActive(true)
+            let r = try AVAudioPlayer(data: datos)
+            r.prepareToPlay()
+            reproductor = r
+            actual = nombre
+            avance = 0
+            estados[nombre] = .listo(duracion: r.duration)
+            bajarVolumen(modelo)
+            guard r.play() else {
+                devolverVolumen(modelo)
+                estados[nombre] = .error("el teléfono no pudo empezar a tocarla (¿otra app tiene el audio?)")
+                return
+            }
+            seguir(modelo)
+        } catch {
+            estados[nombre] = .error("no se pudo tocar el WAV: \(error.localizedDescription)")
+        }
+    }
+
+    func ir(a segundos: Double) {
+        guard let r = reproductor else { return }
+        r.currentTime = max(0, min(segundos, r.duration))
+        avance = r.currentTime
+    }
+
+    func parar(_ modelo: ModeloApp) {
+        reloj?.cancel()
+        reloj = nil
+        reproductor?.stop()
+        reproductor = nil
+        actual = nil
+        avance = 0
+        devolverVolumen(modelo)
+    }
+
+    /// Lleva el avance cada 0.2 s; al terminar, vuelve el volumen del audio en vivo.
+    private func seguir(_ modelo: ModeloApp) {
+        reloj?.cancel()
+        reloj = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard let self, let r = self.reproductor else { return }
+                self.avance = r.currentTime
+                if !r.isPlaying, r.currentTime == 0 || r.currentTime >= r.duration - 0.05 {
+                    // Terminó: se queda al final con su barra, y el en vivo vuelve.
+                    if self.volumenEnVivo != nil { self.avance = r.duration }
+                    self.devolverVolumen(modelo)
+                }
+            }
+        }
+    }
+
+    private func bajarVolumen(_ modelo: ModeloApp) {
+        guard volumenEnVivo == nil else { return }
+        volumenEnVivo = modelo.volumenLocal
+        modelo.volumenLocal = 0
+    }
+
+    private func devolverVolumen(_ modelo: ModeloApp) {
+        guard let v = volumenEnVivo else { return }
+        modelo.volumenLocal = v
+        volumenEnVivo = nil
     }
 }

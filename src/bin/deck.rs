@@ -442,6 +442,9 @@ fn informe(carpeta: &Path, tema: String, resumen: String) -> Result<()> {
     // Avisar en el muro es cortesía: si dogma no corre, el informe ya quedó escrito.
     let _ = dogma::control::pedir(&dogma::control::ruta(), &format!("aviso INFORME LISTO: {}", ruta.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
     println!("informe guardado en {} ({} hallazgos, {} escuchas)", ruta.display(), datos.hallazgos.len(), datos.escuchas.len());
+    if explorar::id_valido(&id) {
+        println!("página de la exploración (la arma dogma-web): {}", explorar::pagina::ruta_pagina(&id));
+    }
     Ok(())
 }
 

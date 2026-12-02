@@ -7,6 +7,10 @@
 //! - `dogma-remoto <host> <orden…>`: pasa la orden al control y muestra la respuesta. `sistema`,
 //!   `gps`, `rds`, `aviones` y `avion <ICAO>` se muestran en texto; `ctl <orden…>` da el JSON tal cual.
 //! - `dogma-remoto <host> escuchar [MHz]`: fija (si se da) y reproduce aquí hasta Ctrl-C.
+//! - `dogma-remoto <host> oir <archivo>`: reproduce aquí una escucha grabada del deck
+//!   (`dogma --ctl-escucha`). Lo que el análisis marca privado no se entrega: solo metadatos.
+//! - `dogma-remoto <host> exploracion [id]`: la página de una exploración del agente en texto (la
+//!   más reciente sin id), con su enlace en dogma-web (`dogma --ctl-exploracion`).
 //! - `dogma-remoto <host>`: consola en la terminal con el estado en vivo y las teclas del muro.
 
 use anyhow::{bail, Result};
@@ -29,7 +33,7 @@ use std::time::{Duration, Instant};
 
 /// Control y escucha de un deck central-dogma sin pantalla, por ssh. Solo recepción.
 #[derive(Parser, Debug, Clone)]
-#[command(name = "dogma-remoto", version, after_help = "Ejemplos:\n  dogma-remoto terminal-dogma estado\n  dogma-remoto terminal-dogma fijar 96.1\n  dogma-remoto terminal-dogma escuchar 96.1\n  dogma-remoto terminal-dogma                  (consola)\n  dogma-remoto --ssh \"mi-ssh ssh\" terminal-dogma estado\n\nÓrdenes del deck: estado | fijar <MHz> | barrer | audio si|no | solo … | sintonizar [MHz] | dial … | memoria … | volumen … | seguir … (ver «dogma-remoto <host> ayuda»). «ctl <orden…>» pasa la orden tal cual (p. ej. la escucha grabada del deck: ctl escuchar 96.1 30).")]
+#[command(name = "dogma-remoto", version, after_help = "Ejemplos:\n  dogma-remoto terminal-dogma estado\n  dogma-remoto terminal-dogma fijar 96.1\n  dogma-remoto terminal-dogma escuchar 96.1\n  dogma-remoto terminal-dogma                  (consola)\n  dogma-remoto --ssh \"mi-ssh ssh\" terminal-dogma estado\n\nÓrdenes del deck: estado | fijar <MHz> | barrer | audio si|no | solo … | sintonizar [MHz] | dial … | memoria … | volumen … | seguir … (ver «dogma-remoto <host> ayuda»). «exploracion [id]» da la página de una exploración del agente en texto. «ctl <orden…>» pasa la orden tal cual (p. ej. la escucha grabada del deck: ctl escuchar 96.1 30).")]
 struct Args {
     /// Con qué se llega al deck. Se le agregan el host y la línea a correr allá.
     #[arg(long, default_value = "ssh", value_name = "COMANDO")]
@@ -102,6 +106,10 @@ fn correr(args: &Args) -> Result<i32> {
             Err(_) => bail!("escuchar lleva una frecuencia en MHz o nada (oye lo que ya esté fijo), p. ej.: escuchar 96.1"),
         },
         ["escuchar", ..] => bail!("escuchar lleva solo la frecuencia en MHz. La escucha grabada del deck es otra orden: ctl escuchar <MHz> [segundos] [ancha]"),
+        ["oir" | "oír", archivo] => oir(args, &deck, archivo),
+        ["oir" | "oír", ..] => bail!("oir lleva el nombre de una escucha grabada, p. ej.: oir 20261129T051500Z-96p1000.sigmf-data (los nombres: ctl escuchas)"),
+        ["exploracion" | "exploración"] => exploracion(&deck, ""),
+        ["exploracion" | "exploración", id] => exploracion(&deck, id),
         ["ctl", resto @ ..] if !resto.is_empty() => orden_suelta(&deck, resto),
         ["sistema"] | ["gps"] | ["rds"] | ["avion" | "avión", _] => en_texto(&deck, &palabras),
         ["aviones"] => en_texto(&deck, &["estado"]),
@@ -175,6 +183,36 @@ fn en_texto(deck: &Deck, orden: &[&str]) -> Result<i32> {
     };
     for l in lineas {
         println!("{l}");
+    }
+    Ok(0)
+}
+
+/// `exploracion [id]`: la página de una exploración en texto, armada en el deck con lo que guardó
+/// (`dogma --ctl-exploracion`). Lo que cita del aire llega como texto y así se muestra.
+fn exploracion(deck: &Deck, id: &str) -> Result<i32> {
+    if !id.is_empty() && !dogma::explorar::id_valido(id) {
+        bail!("«{}» no es el nombre de una exploración (una fecha: AAAAMMDD-HHMMSS, como las lista «ctl estado» o la web)", remoto::limpio(id));
+    }
+    let mut argumentos = vec!["--ctl-exploracion".to_string()];
+    if !id.is_empty() {
+        argumentos.push(id.to_string());
+    }
+    let salida = deck.comando(&argumentos).stdin(Stdio::null()).output().map_err(|e| anyhow::anyhow!("no pude lanzar «{}» ({e}). Revisa --ssh", deck.lanzador.join(" ")))?;
+    let error = String::from_utf8_lossy(&salida.stderr);
+    let texto_salida = String::from_utf8_lossy(&salida.stdout);
+    let v: Value = match serde_json::from_str(texto_salida.trim()) {
+        Ok(v) if salida.status.success() => v,
+        _ => {
+            eprintln!("dogma-remoto: {}", remoto::explicar_fallo(&deck.host, &deck.bin, salida.status.code(), &error));
+            return Ok(SIN_DECK);
+        }
+    };
+    if v["ok"] != true {
+        eprintln!("dogma-remoto: el deck dijo que no: {}", remoto::limpio(v["error"].as_str().unwrap_or("sin motivo")));
+        return Ok(NO_ACEPTADA);
+    }
+    for l in v["texto"].as_str().unwrap_or("").lines() {
+        println!("{}", remoto::limpio(l));
     }
     Ok(0)
 }
@@ -437,6 +475,78 @@ fn bandera_de_parada(args: &Args) -> Result<Arc<AtomicBool>> {
         });
     }
     Ok(parar)
+}
+
+/// `oir <archivo>`: una escucha grabada, demodulada en el deck y reproducida aquí a 48 kHz.
+/// El deck decide si se puede (la regla de `dogma::oir`); su «no» se muestra tal cual.
+fn oir(args: &Args, deck: &Deck, archivo: &str) -> Result<i32> {
+    if !dogma::oir::nombre_valido(archivo) {
+        bail!("«{}» no es el nombre de una escucha (letras, dígitos, punto y guiones, terminado en .sigmf-data)", remoto::limpio(archivo));
+    }
+    let tasa = dogma::audio::TASA_AUDIO;
+    let r = reproductor(&Args { tasa, ..args.clone() })?;
+    let mut bocina = Bocina::abrir(r.as_ref()).map_err(anyhow::Error::msg)?;
+    let parar = bandera_de_parada(args)?;
+    let mut hijo = deck.lanzar(&["--ctl-escucha", archivo]).map_err(anyhow::Error::msg)?;
+    drop(hijo.stdin.take());
+    let error: Arc<Mutex<String>> = Default::default();
+    let lector_error = hijo.stderr.take().map(|e| {
+        let error = error.clone();
+        std::thread::spawn(move || {
+            for l in BufReader::new(e).lines().map_while(Result::ok) {
+                match serde_json::from_str::<Value>(l.trim()) {
+                    Ok(v) if v.get("formato").is_some() => eprintln!("dogma-remoto: oyendo {} · {} · {:.1} s · Ctrl-C para salir", "la escucha", v["modo"].as_str().unwrap_or("?"), v["segundos"].as_f64().unwrap_or(0.0)),
+                    _ => {
+                        let mut e = error.lock().unwrap_or_else(|e| e.into_inner());
+                        e.push_str(&l);
+                        e.push('\n');
+                    }
+                }
+            }
+        })
+    });
+    let mut medidor = Medidor::nuevo(tasa);
+    let (mut bytes, mut impar) = (0u64, None::<u8>);
+    if let Some(mut salida) = hijo.stdout.take() {
+        let mut b = vec![0u8; 9600];
+        while !parar.load(Ordering::SeqCst) {
+            let n = match salida.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let mut crudo = b[..n].to_vec();
+            if let Some(x) = impar.take() {
+                crudo.insert(0, x);
+            }
+            if crudo.len() % 2 == 1 {
+                impar = crudo.pop();
+            }
+            bytes += crudo.len() as u64;
+            let _ = medidor.meter(&crudo);
+            remoto::aplicar_volumen(&mut crudo, args.volumen);
+            if let Err(e) = bocina.escribir(&crudo) {
+                eprintln!("dogma-remoto: {e}");
+                return Ok(SIN_DECK);
+            }
+        }
+    }
+    let _ = hijo.kill();
+    let codigo = hijo.wait().ok().and_then(|s| s.code());
+    if let Some(h) = lector_error {
+        let _ = h.join();
+    }
+    if bytes == 0 && !parar.load(Ordering::SeqCst) {
+        let dijo = error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let limpio = remoto::limpio(dijo.trim().trim_start_matches("dogma: "));
+        if limpio.contains(dogma::oir::PRIVADA) || limpio.starts_with("esa escucha") || limpio.starts_with("el plan") || limpio.starts_with("pesa") || limpio.starts_with("no es SigMF") {
+            eprintln!("dogma-remoto: el deck dijo que no: {limpio}");
+            return Ok(NO_ACEPTADA);
+        }
+        eprintln!("dogma-remoto: {}", remoto::explicar_fallo(&deck.host, &deck.bin, codigo, &dijo));
+        return Ok(SIN_DECK);
+    }
+    eprintln!("dogma-remoto: fin de la escucha ({:.1} s)", bytes as f64 / 2.0 / tasa as f64);
+    Ok(0)
 }
 
 fn escuchar(args: &Args, deck: &Deck, mhz: Option<f64>) -> Result<i32> {
@@ -1215,45 +1325,99 @@ fn lineas_rds_todas(v: &Value) -> Vec<String> {
     l
 }
 
+/// Las cifras de un avión con sus dos unidades, tal como las dejó el deck en `unidades` (o, si
+/// el deck es anterior y no las trae, con la misma función: `dogma::unidades`).
+fn medida(a: &Value, clave: &str) -> String {
+    match a["unidades"][clave].as_str() {
+        Some(t) => remoto::limpio(t),
+        None => dogma::unidades::de_avion(a)[clave].as_str().unwrap_or("—").to_string(),
+    }
+}
+
 /// Los aviones recientes de `estado`, uno por línea.
 fn lineas_aviones(av: &Value, cuantos: usize) -> Vec<String> {
     let mut l = vec![format!("AVIONES   {} en la sesión · {} en la base · tramas válidas {}", av["en_sesion"], av["en_base"], av["tramas"]["validas"])];
     for a in av["recientes"].as_array().into_iter().flatten().take(cuantos) {
+        let ruta = a["ruta"].as_str().map(|r| format!("  {}", remoto::limpio(r))).unwrap_or_default();
         l.push(format!(
-            "  {} {:<8} {:>6} ft {:>4} kt  rumbo {:>4}  {:>6} km  código {}",
+            "  {} {:<8} {:>18} {:>17}  rumbo {:>4}  {:>18}  código {}{ruta}",
             texto(&a["icao"]),
             texto(&a["indicativo"]),
-            a["altitud_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
-            numero(&a["velocidad_kt"], 0, ""),
+            medida(a, "altitud"),
+            medida(a, "velocidad"),
             numero(&a["rumbo"], 0, "°"),
-            numero(&a["distancia_km"], 1, ""),
+            medida(a, "distancia"),
             texto(&a["codigo"])
         ));
     }
     l
 }
 
-/// `avion <ICAO>` en texto: el avión y su traza resumida.
+/// Un texto del JSON, o «—» si no hay.
+fn guion(v: &Value) -> String {
+    let t = texto(v);
+    if t.trim().is_empty() { "—".into() } else { t }
+}
+
+/// La ficha de terceros de `avion <ICAO>` (lo que dogma-web --datos-de-vuelos guardó).
+fn lineas_ficha(f: &Value) -> Vec<String> {
+    let mut l = Vec::new();
+    let estado = f["estado"].as_str().unwrap_or("");
+    if f.is_null() || estado == "apagada" {
+        l.push(format!("FICHA     apagada: {}", texto(&f["mensaje"])));
+        return l;
+    }
+    l.push(format!("FICHA     {} · {}", texto(&f["fuente"]), texto(&f["advertencia"])));
+    if estado != "ok" {
+        l.push(format!("          {estado}: {}", texto(&f["mensaje"])));
+    }
+    let a = &f["aeronave"];
+    if a.is_object() {
+        l.push(format!(
+            "          matrícula {} · tipo {} {} ({}) · operador {} · {}",
+            guion(&a["matricula"]),
+            guion(&a["fabricante"]),
+            guion(&a["tipo"]),
+            guion(&a["tipo_icao"]),
+            guion(&a["operador"]),
+            guion(&a["pais"])
+        ));
+        if let Some(foto) = a["foto"].as_str() {
+            l.push(format!("          foto {}", remoto::limpio(foto)));
+        }
+    } else if f["aeronave_consultada"] == true {
+        l.push("          la fuente no conoce esta aeronave".into());
+    }
+    let r = &f["ruta"];
+    if r.is_object() {
+        let lugar = |x: &Value| format!("{} ({}, {})", guion(&x["nombre"]), guion(&x["ciudad"]), guion(&x["pais"]));
+        l.push(format!("          ruta {} · {}", texto(&f["ruta_corta"]), guion(&r["aerolinea"])));
+        l.push(format!("          de {} a {}", lugar(&r["origen"]), lugar(&r["destino"])));
+    } else if f["ruta_consultada"] == true {
+        l.push("          la fuente no conoce la ruta de ese indicativo".into());
+    }
+    l
+}
+
+/// `avion <ICAO>` en texto: el avión, su ficha de terceros, los enlaces y su traza resumida.
 fn lineas_avion(v: &Value) -> Vec<String> {
     let a = &v["avion"];
     let mut l = vec![
         format!("AVIÓN     {} {} · {} · {}", texto(&a["icao"]), texto(&a["indicativo"]), texto(&a["pais"]), texto(&a["categoria"])),
-        format!(
-            "          altitud {} ft (mín {} · máx {}) · {} kt · rumbo {} · vertical {} ft/min · código {}",
-            a["altitud_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
-            a["altitud_min_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
-            a["altitud_max_ft"].as_i64().map_or("—".into(), |x| x.to_string()),
-            numero(&a["velocidad_kt"], 0, ""),
-            numero(&a["rumbo"], 0, "°"),
-            a["vertical_fpm"].as_i64().map_or("—".into(), |x| x.to_string()),
-            texto(&a["codigo"])
-        ),
-        format!("          distancia {} km (máx {}) · visto {} veces · {} posiciones", numero(&a["distancia_km"], 1, ""), numero(&a["distancia_max_km"], 1, ""), a["veces"], a["posiciones"]),
+        format!("          altitud {} (mín {} · máx {})", medida(a, "altitud"), medida(a, "altitud_min"), medida(a, "altitud_max")),
+        format!("          velocidad {} · rumbo {} · vertical {} · código {}", medida(a, "velocidad"), numero(&a["rumbo"], 0, "°"), medida(a, "vertical"), texto(&a["codigo"])),
+        format!("          distancia {} (máx {}) · visto {} veces · {} posiciones", medida(a, "distancia"), medida(a, "distancia_max"), a["veces"], a["posiciones"]),
     ];
+    l.extend(lineas_ficha(&v["ficha"]));
+    let sitios: Vec<String> = v["enlaces"].as_array().into_iter().flatten().filter_map(|e| Some(format!("{}: {}", remoto::limpio(e["sitio"].as_str()?), remoto::limpio(e["url"].as_str()?)))).collect();
+    if !sitios.is_empty() {
+        l.push("RASTREO   (los abre tu navegador; el sitio ve tu IP y qué avión buscas)".into());
+        l.extend(sitios.into_iter().map(|s| format!("          {s}")));
+    }
     let puntos = v["puntos"].as_array().cloned().unwrap_or_default();
     l.push(format!("TRAZA     {} puntos (de {})", puntos.len(), v["puntos_total"]));
     for p in puntos.iter().rev().take(5) {
-        l.push(format!("  {:.5}, {:.5}  {} ft", p["lat"].as_f64().unwrap_or(0.0), p["lon"].as_f64().unwrap_or(0.0), p["altitud_ft"].as_i64().map_or("—".into(), |x| x.to_string())));
+        l.push(format!("  {:.5}, {:.5}  {}", p["lat"].as_f64().unwrap_or(0.0), p["lon"].as_f64().unwrap_or(0.0), medida(p, "altitud")));
     }
     l
 }

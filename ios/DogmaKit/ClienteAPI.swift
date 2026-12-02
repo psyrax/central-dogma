@@ -124,6 +124,7 @@ public final class ClienteAPI: @unchecked Sendable {
     public let conexion: Conexion
     let ficha: Ficha?
     let sesion: URLSession
+    let sesionLarga: URLSession
 
     public var tieneFicha: Bool { ficha != nil }
 
@@ -144,9 +145,17 @@ public final class ClienteAPI: @unchecked Sendable {
         self.conexion = conexion
         self.ficha = ficha
         self.sesion = URLSession(configuration: configuracion)
+        // Para lo que tarda (demodular una escucha): la misma configuración con más tiempo.
+        let larga = configuracion.copy() as! URLSessionConfiguration
+        larga.timeoutIntervalForRequest = 90
+        larga.timeoutIntervalForResource = 120
+        self.sesionLarga = URLSession(configuration: larga)
     }
 
-    deinit { sesion.finishTasksAndInvalidate() }
+    deinit {
+        sesion.finishTasksAndInvalidate()
+        sesionLarga.finishTasksAndInvalidate()
+    }
 
     /// La petición armada: URL bajo `/api/v1/`, cabeceras, cuerpo JSON.
     public func peticion(_ metodo: String, _ ruta: String, cuerpo: JSONValor? = nil, consulta: [URLQueryItem] = []) -> URLRequest {
@@ -203,6 +212,26 @@ public final class ClienteAPI: @unchecked Sendable {
     /// Descarga un archivo del deck (p. ej. el WAV de un boletín).
     public func descargar(_ rutaAbsoluta: String) async throws -> Data {
         try await pedir("GET", rutaAbsoluta)
+    }
+
+    /// El WAV de una escucha grabada (`GET /api/v1/escucha/<archivo>/audio`). El deck lo
+    /// demodula (y antes la analiza): se le da hasta 90 s. Si el análisis la marca privada, el
+    /// deck contesta 403 «comunicación privada: solo metadatos» → `ErrorAPI.prohibido`.
+    public func audioEscucha(_ archivo: String) async throws -> Data {
+        guard Escuchas.nombreValido(archivo) else { throw ErrorAPI.noExiste("«\(archivo)» no es el nombre de una escucha") }
+        var r = peticion("GET", "escucha/\(archivo)/audio")
+        r.setValue("audio/wav", forHTTPHeaderField: "Accept")
+        r.timeoutInterval = 90
+        let datos: Data
+        let respuesta: URLResponse
+        do {
+            (datos, respuesta) = try await sesionLarga.data(for: r)
+        } catch {
+            throw ErrorAPI.de(error, conexion: conexion)
+        }
+        guard let http = respuesta as? HTTPURLResponse else { throw ErrorAPI.respuestaRara("el deck contestó algo que no es HTTP") }
+        guard (200..<300).contains(http.statusCode) else { throw ErrorAPI.de(codigo: http.statusCode, cuerpo: datos) }
+        return datos
     }
 
     /// La petición del flujo de estado (SSE).

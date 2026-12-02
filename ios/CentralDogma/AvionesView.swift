@@ -76,12 +76,26 @@ struct FilaAvion: View {
                 Spacer()
                 Text(Formato.hace(avion.ultimaVez)).font(Tema.mono(11)).foregroundStyle(Tema.tenue)
             }
+            // Cada cifra con su valor métrico (`Unidades`): «31 000 ft · 9.4 km».
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    Text(avion.altitudTexto ?? "— ft")
+                    Text(avion.velocidadTexto ?? "— kt")
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(avion.altitudTexto ?? "— ft")
+                    Text(avion.velocidadTexto ?? "— kt")
+                }
+            }
+            .font(Tema.mono(13))
+            .foregroundStyle(Tema.ambar)
             HStack(spacing: 12) {
-                Text(avion.altitudFt.map { String(format: "%.0f ft", $0) } ?? "— ft")
-                Text(avion.velocidadKt.map { String(format: "%.0f kt", $0) } ?? "— kt")
-                Text(avion.distanciaKm.map { String(format: "%.1f km", $0) } ?? "— km")
-                Spacer()
-                Text(avion.pais ?? "").foregroundStyle(Tema.tenue)
+                Text(avion.distanciaTexto ?? "— km")
+                // La ruta de la ficha (un tercero, adsbdb.com), si el deck la guardó.
+                if let r = avion.rutaCorta { Text(verbatim: r).foregroundStyle(Tema.fosforo).accessibilityLabel("ruta \(r)") }
+                Spacer(minLength: 0)
+                Text(avion.pais ?? "").foregroundStyle(Tema.tenue).lineLimit(1)
             }
             .font(Tema.mono(13))
             .foregroundStyle(Tema.ambar)
@@ -121,21 +135,25 @@ struct DetalleAvionView: View {
 
     var body: some View {
         let a = detalle?.avion ?? avion
+        ScrollViewReader { desplazar in
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 encabezado(a)
                 if let error { Text(error).font(Tema.mono(13)).foregroundStyle(Tema.ambar) }
                 mapa(a)
+                // La ficha (ruta, aerolínea, tipo…) va arriba: es lo primero que se busca.
+                fichaVuelo(detalle?.ficha ?? avion.ficha).id("ficha")
                 Panel(titulo: "Vuelo") {
-                    Dato(rotulo: "Altitud", valor: a.altitudFt.map { String(format: "%.0f ft", $0) } ?? "—")
+                    Dato(rotulo: "Altitud", valor: a.altitudTexto ?? "—")
                     if a.altitudMinFt != nil || a.altitudMaxFt != nil {
-                        Dato(rotulo: "Mín · máx oídas", valor: "\(a.altitudMinFt.map { String(format: "%.0f", $0) } ?? "—") · \(a.altitudMaxFt.map { String(format: "%.0f ft", $0) } ?? "—")")
+                        Dato(rotulo: "Mínima oída", valor: Unidades.texto(.altitud, a.altitudMinFt) ?? "—")
+                        Dato(rotulo: "Máxima oída", valor: Unidades.texto(.altitud, a.altitudMaxFt) ?? "—")
                     }
-                    Dato(rotulo: "Velocidad", valor: a.velocidadKt.map { String(format: "%.0f kt (%.0f km/h)", $0, $0 * 1.852) } ?? "—")
+                    Dato(rotulo: "Velocidad", valor: a.velocidadTexto ?? "—")
                     Dato(rotulo: "Rumbo", valor: a.rumbo.map { String(format: "%03.0f° %@", $0, Formato.puntoCardinal($0)) } ?? "—")
                     Dato(rotulo: "Vertical", valor: vertical(a), color: (a.verticalFpm ?? 0) == 0 ? Tema.fosforo : Tema.ambar)
-                    Dato(rotulo: "Distancia", valor: a.distanciaKm.map { String(format: "%.1f km", $0) + (a.marcacion.map { String(format: " al %03.0f° (%@)", $0, Formato.puntoCardinal($0)) } ?? "") } ?? "— (sin GPS o sin posición)")
-                    if let m = a.distanciaMaxKm { Dato(rotulo: "Lo más lejos oído", valor: String(format: "%.1f km", m)) }
+                    Dato(rotulo: "Distancia", valor: a.distanciaTexto.map { $0 + (a.marcacion.map { String(format: " al %03.0f° (%@)", $0, Formato.puntoCardinal($0)) } ?? "") } ?? "— (sin GPS o sin posición)")
+                    if let m = Unidades.texto(.distancia, a.distanciaMaxKm) { Dato(rotulo: "Lo más lejos oído", valor: m) }
                     if let lat = a.lat, let lon = a.lon {
                         Dato(rotulo: "Última posición", valor: String(format: "%.4f, %.4f", lat, lon))
                         if let t = a.tsPosicion { Dato(rotulo: "Posición de", valor: Formato.hace(t)) }
@@ -159,6 +177,16 @@ struct DetalleAvionView: View {
                 enlaces(a)
             }
             .padding(12)
+        }
+        #if DEBUG
+        .task {
+            // Para capturar pantallas: bajar hasta la ficha del vuelo.
+            if ProcessInfo.processInfo.environment["DOGMA_DESPLAZAR"] == "ficha" {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                desplazar.scrollTo("ficha", anchor: .top)
+            }
+        }
+        #endif
         }
         .hoja("Avión \(avion.icao)", subtitulo: avion.indicativo.map { "indicativo \($0)" }, color: a.codigoDeEmergencia != nil ? Tema.alarma : Tema.fosforo) { cerrar() }
         .presentationDetents([.large])
@@ -235,9 +263,66 @@ struct DetalleAvionView: View {
     }
 
     private func vertical(_ a: Avion) -> String {
-        guard let v = a.verticalFpm else { return "—" }
-        if v == 0 { return "nivelado" }
-        return String(format: "%@ %.0f ft/min", v > 0 ? "▲ sube" : "▼ baja", abs(v))
+        guard let v = a.verticalFpm, let t = a.verticalTexto else { return "—" }
+        if v == 0 { return "nivelado · \(t)" }
+        return "\(v > 0 ? "▲ sube" : "▼ baja") \(t)"
+    }
+
+    /// La ficha de un tercero (adsbdb.com) que trae el deck. Si está apagada o no hay datos, se
+    /// dice; nada se inventa. La foto (si la fuente la da) se carga de su sitio solo aquí.
+    @ViewBuilder
+    private func fichaVuelo(_ f: FichaVuelo?) -> some View {
+        Panel(titulo: "Ficha del vuelo · \(f?.fuente ?? "adsbdb.com")") {
+            if detalle == nil && f == nil {
+                Text("Cargando…").font(Tema.mono(13)).foregroundStyle(Tema.tenue)
+            } else if let f, !f.apagada {
+                if f.estado != "ok" {
+                    Text(verbatim: "Sin datos externos\(f.aeronave != nil || f.ruta != nil ? " nuevos" : ""): \(f.mensaje ?? "el servicio no contestó").")
+                        .font(Tema.mono(12)).foregroundStyle(Tema.ambar)
+                }
+                if let r = f.ruta {
+                    Dato(rotulo: "Ruta", valor: f.rutaCorta ?? "—", color: Tema.ambar)
+                    if let al = r.aerolinea { Dato(rotulo: "Aerolínea", valor: al) }
+                    if let o = r.origen { Dato(rotulo: "Origen", valor: o.descripcion) }
+                    if let d = r.destino { Dato(rotulo: "Destino", valor: d.descripcion) }
+                } else if f.rutaConsultada == true {
+                    Dato(rotulo: "Ruta", valor: "la fuente no conoce ese indicativo", color: Tema.tenue)
+                }
+                if let a = f.aeronave {
+                    Dato(rotulo: "Tipo", valor: a.tipoCompleto ?? "—")
+                    Dato(rotulo: "Matrícula", valor: a.matricula ?? "—")
+                    Dato(rotulo: "Operador", valor: a.operador ?? "—")
+                    if let p = a.pais { Dato(rotulo: "País del registro", valor: p) }
+                    if let foto = a.foto { FotoAvion(url: foto) }
+                } else if f.aeronaveConsultada == true {
+                    Dato(rotulo: "Aeronave", valor: "la fuente no conoce esta dirección", color: Tema.tenue)
+                }
+                if let adv = f.advertencia {
+                    Text(verbatim: "Es \(adv).").font(Tema.mono(11)).foregroundStyle(Tema.tenue)
+                }
+            } else {
+                Text(verbatim: f?.mensaje ?? "El deck no trae ficha de este avión.").font(Tema.mono(12)).foregroundStyle(Tema.tenue)
+            }
+        }
+    }
+}
+
+/// La foto que da la fuente de la ficha (airport-data.com). La app la carga de ahí, y solo al
+/// abrir el detalle; si no llega, lo dice.
+struct FotoAvion: View {
+    let url: URL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            AsyncImage(url: url) { fase in
+                switch fase {
+                case let .success(imagen): imagen.resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 220)
+                case .failure: Text("La foto no llegó.").font(Tema.mono(12)).foregroundStyle(Tema.tenue)
+                default: ProgressView().tint(Tema.fosforo).frame(maxWidth: .infinity, minHeight: 60)
+                }
+            }
+            Text(verbatim: "Foto: \(url.host ?? "") (la carga el teléfono)").font(Tema.mono(11)).foregroundStyle(Tema.tenue)
+        }
     }
 }
 

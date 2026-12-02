@@ -54,7 +54,7 @@ fn abrir_deck(dir: &Path) -> Deck {
     let base = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("bandas.toml")).unwrap();
     let corte = base.find("[[sonda]]").unwrap_or(base.len());
     let sonda = format!(
-        "[[sonda]]\nnombre = \"gps\"\ntitulo = \"GPS de prueba\"\nprotocolo = \"gps\"\nformato = \"nmea\"\ncomando = \"cat '{}'; exec cat > /dev/null\"\n",
+        "[[sonda]]\nnombre = \"gps\"\ntitulo = \"GPS de prueba\"\nprotocolo = \"gps\"\nformato = \"nmea\"\ncomando = \"while :; do cat '{}'; sleep 1; done\"\n",
         dir.join("gps.nmea").display()
     );
     std::fs::write(dir.join("bandas.toml"), format!("{}{sonda}", &base[..corte])).unwrap();
@@ -93,6 +93,22 @@ fn con_avion(base: &Path) {
             ('0D0ABC', 1050, 12.49, -98.51, 31000, 452.5, 44.8);",
     )
     .unwrap();
+}
+
+/// Lo que `dogma-web --datos-de-vuelos` habría guardado de ese avión (datos inventados), en la
+/// caché junto a la base. Ninguna interfaz de esta prueba tiene la opción: todas leen esto.
+fn con_ficha(dir: &Path) {
+    let db = rusqlite::Connection::open(dir.join("aviones-ficha.db")).unwrap();
+    let ahora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS aeronaves (icao TEXT PRIMARY KEY, ts INTEGER NOT NULL, datos TEXT);
+         CREATE TABLE IF NOT EXISTS rutas (indicativo TEXT PRIMARY KEY, ts INTEGER NOT NULL, datos TEXT);",
+    )
+    .unwrap();
+    let aeronave = json!({ "matricula": "XA-PRB", "tipo": "Modelo 100", "tipo_icao": "EJ10", "fabricante": "Fábrica de Ejemplo", "operador": "Aerolínea de Ejemplo", "pais": "México", "foto": "https://airport-data.com/images/aircraft/000/000/000001.jpg" });
+    let ruta = json!({ "aerolinea": "Aerolínea de Ejemplo", "origen": { "icao": "EJAA", "iata": "EJA", "nombre": "Aeropuerto de Ejemplo", "ciudad": "Ciudad Ejemplo", "pais": "México" }, "destino": { "icao": "EJBB", "iata": "EJB", "nombre": "Aeropuerto del Puerto", "ciudad": "Puerto Ejemplo", "pais": "México" } });
+    db.execute("INSERT INTO aeronaves (icao, ts, datos) VALUES ('0D0ABC', ?1, ?2)", rusqlite::params![ahora, aeronave.to_string()]).unwrap();
+    db.execute("INSERT INTO rutas (indicativo, ts, datos) VALUES ('PRB123', ?1, ?2)", rusqlite::params![ahora, ruta.to_string()]).unwrap();
 }
 
 fn opciones(dir: &Path) -> Opciones {
@@ -279,6 +295,27 @@ const MATRIZ: &[Dato] = &[
         remoto: &["AVIÓN     0D0ABC PRB123", "TRAZA     3 puntos"],
     },
     Dato {
+        que: "avión: unidades métricas junto a las de aviación",
+        api: ("/api/v1/avion/0D0ABC", "/avion/unidades/altitud"),
+        js: &["med(a, 'altitud')", "med(a, 'velocidad')", "med(a, 'vertical')", "med(a, 'distancia')", "med(q, 'altitud')"],
+        mcp: ("avion", r#"{"icao": "0D0ABC"}"#, "/avion/unidades/velocidad"),
+        remoto: &["31 000 ft · 9.4 km", "453 kt · 838 km/h", "+1 280 ft/min · +6.5 m/s", "51.2 km · 27.6 NM"],
+    },
+    Dato {
+        que: "avión: ficha de terceros (adsbdb)",
+        api: ("/api/v1/avion/0D0ABC", "/ficha/ruta_corta"),
+        js: &["rutaCorta", "f.advertencia", "a.foto", "a.matricula", "a.operador", "r.aerolinea"],
+        mcp: ("avion", r#"{"icao": "0D0ABC"}"#, "/ficha/aeronave/matricula"),
+        remoto: &["FICHA     adsbdb.com", "ruta EJA → EJB · Aerolínea de Ejemplo", "matrícula XA-PRB", "foto https://airport-data.com/"],
+    },
+    Dato {
+        que: "avión: enlaces a sitios de rastreo",
+        api: ("/api/v1/avion/0D0ABC", "/enlaces/0/url"),
+        js: &["enlacesAvion", "globe.adsbexchange.com", "flightradar24.com"],
+        mcp: ("avion", r#"{"icao": "0D0ABC"}"#, "/enlaces/5/url"),
+        remoto: &["RASTREO", "https://globe.adsbexchange.com/?icao=0d0abc", "https://www.flightradar24.com/PRB123"],
+    },
+    Dato {
         que: "alertas",
         api: ("/api/v1/estado", "/escaner/alerta/activo"),
         js: &["/api/boletines", "a.canales", "a.ultima_portadora"],
@@ -313,6 +350,7 @@ fn cada_dato_de_la_matriz_esta_en_la_api_la_web_el_mcp_y_el_remoto() {
     let dir = carpeta("matriz");
     let _deck = abrir_deck(&dir);
     con_avion(&dir.join("d.db"));
+    con_ficha(&dir);
     let sock = dir.join("d.sock");
     // Una entrada en la bitácora en vivo, como la que deja `deck explorar`.
     assert!(dogma::control::pedir(&sock, "bitacora nota inicio: explorando de prueba").unwrap().contains("\"ok\":true"));
@@ -506,4 +544,82 @@ fn la_alerta_a_pedido_esta_en_la_api_el_mcp_la_web_y_el_remoto() {
     let deck = Command::new(env!("CARGO_BIN_EXE_deck")).args(["muro", "estado"]).env("DOGMA_SOCKET", &sock).env("DOGMA_DECK", dir.join("deck")).output().unwrap();
     let v: Value = serde_json::from_slice(&deck.stdout).unwrap_or_else(|_| panic!("deck muro estado: {}", String::from_utf8_lossy(&deck.stdout)));
     assert_eq!(v["alerta"]["ultima_pedida"], api["ultima_pedida"]);
+}
+
+// ------------------------- la página de una exploración (SPEC-explorar-en-vivo, ampliación 2)
+
+/// Una exploración guardada (marcha, flujo, un hallazgo e informe) en `dir/deck`.
+fn con_exploracion(dir: &Path) -> &'static str {
+    let id = "20270115-080000";
+    let deck = dir.join("deck");
+    let estado = dogma::explorar::carpeta_estado(&deck);
+    std::fs::create_dir_all(&estado).unwrap();
+    dogma::explorar::Marcha { id: id.into(), tema: "paridad".into(), inicio: 1_800_000_000, fin: 1_800_001_200, minutos: 20.0, max_turnos: 50 }.guardar(&deck).unwrap();
+    let flujo = [
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"h1","name":"Bash","input":{"command":"deck hallazgo --mhz 442.6375 --clase identificado --certeza alta --que baliza --evidencia morse"}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"h1","content":"anotado (identificado): baliza"}]}}),
+    ];
+    std::fs::write(estado.join(format!("{id}.claude.jsonl")), flujo.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    let h = dogma::explorar::Hallazgo { ts: 1_800_000_300, mhz: Some(442.6375), clase: "identificado".into(), que: "baliza de paridad".into(), evidencia: "morse".into(), certeza: "alta".into(), archivo: None };
+    dogma::explorar::anotar_hallazgo(&deck, id, &h).unwrap();
+    let i = dogma::explorar::Informe { id: id.into(), tema: "paridad".into(), inicio: 1_800_000_000, fin: 1_800_000_600, minutos_pedidos: Some(20.0), parcial: None, resumen: "Una baliza de paridad.".into(), hallazgos: vec![h], escuchas: vec![], turnos: 2 };
+    dogma::explorar::guardar_informe(&deck, &i).unwrap();
+    id
+}
+
+#[test]
+fn la_pagina_de_una_exploracion_esta_en_la_api_la_web_el_mcp_y_el_remoto() {
+    let dir = carpeta("pagina");
+    let id = con_exploracion(&dir);
+    let servidor = web::servir(opciones(&dir)).unwrap();
+    let a = servidor.direccion();
+    // API: la lista enlaza la página y la página trae lo suyo.
+    assert_eq!(get(a, "/api/v1/exploraciones")["filas"][0]["pagina"], format!("/exploracion/{id}"));
+    let v = get(a, &format!("/api/v1/exploracion/{id}/resumen"));
+    assert_eq!(v["hallazgos"][0]["que"], "baliza de paridad");
+    assert!(v["texto"].as_str().unwrap().contains(&format!("/exploracion/{id}")));
+    // Web: la vista la pide y pinta sus partes.
+    let js = include_str!("../src/web/app.js");
+    for t in ["/api/exploracion/${id}/resumen", "vistaPagina", "lineaDeTiempo", "mapaFrecuencias", "tarjetaHallazgo", "trazasVentana", "d.estadisticas"] {
+        assert!(js.contains(t), "app.js no trae «{t}»");
+    }
+    // MCP: el enlace y el resumen en texto (sin id, la más reciente).
+    let mut mcp = Mcp::abrir(&dir);
+    let r = mcp.llamar("exploracion_pagina", json!({}));
+    assert_eq!(r["pagina"], format!("/exploracion/{id}"));
+    assert!(r["texto"].as_str().unwrap().contains("baliza de paridad"), "{r}");
+    assert!(r.get("eventos").is_none(), "sin completo=true no trae la línea de tiempo entera");
+    assert!(mcp.llamar("exploracion_pagina", json!({ "id": id, "completo": true }))["eventos"].is_array());
+    // dogma-remoto por un ssh falso (`dogma --ctl-exploracion` allá).
+    let o = Command::new(env!("CARGO_BIN_EXE_dogma-remoto"))
+        .arg("--ssh")
+        .arg(ssh_falso(&dir))
+        .arg("--deck-bin")
+        .arg(env!("CARGO_BIN_EXE_dogma"))
+        .args(["pi", "exploracion", id])
+        .env("DOGMA_DECK", dir.join("deck"))
+        .env("DOGMA_ESCUCHAS", dir.join("escucha"))
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let texto = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for t in [format!("EXPLORACIÓN {id} · paridad"), format!("página: /exploracion/{id}"), "442.6375 MHz [identificado, certeza alta] baliza de paridad".into(), "hallazgos: identificados 1".into()] {
+        assert!(texto.contains(&t), "dogma-remoto no dice «{t}»:\n{texto}");
+    }
+    // Una que no existe: el deck dice que no (código 1), sin tumbarse.
+    let o = Command::new(env!("CARGO_BIN_EXE_dogma-remoto"))
+        .arg("--ssh")
+        .arg(ssh_falso(&dir))
+        .arg("--deck-bin")
+        .arg(env!("CARGO_BIN_EXE_dogma"))
+        .args(["pi", "exploracion", "20990101-000000"])
+        .env("DOGMA_DECK", dir.join("deck"))
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }

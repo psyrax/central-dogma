@@ -12,7 +12,12 @@
 //!   escáner y no del navegador. No se siguen redirecciones.
 //! - **Lo que vuelve es de un desconocido.** Tope de tamaño, y cada campo se valida (largo y
 //!   juego de caracteres) antes de guardarlo; lo que no cumple se tira. Al leer la caché se
-//!   valida otra vez. Las direcciones de fotos que manda el servicio no se usan.
+//!   valida otra vez. De las fotos solo se guarda la dirección, y solo si es https a
+//!   airport-data.com (`foto_valida`): la página la pone como enlace y la app la carga al abrir
+//!   el detalle; el deck no la baja.
+//!
+//! Lo guardado lo leen también, sin salir a la red y en solo lectura, quienes no tienen la opción
+//! (el control de `dogma` para el muro, `dogma-remoto` y `deck`; el MCP): ver `Guardadas`.
 //! - **No colgarse ni martillar.** Tope de segundos por consulta, una a la vez, caché con
 //!   caducidad (también de los «no existe»), tope por minuto y descanso tras varios fallos.
 //!
@@ -122,6 +127,27 @@ enum Regla {
     Codigo(usize, usize),
     /// Nombre de persona, empresa, modelo o lugar: letras, dígitos, espacio y poca puntuación; hasta 64.
     Nombre,
+    /// La dirección de una foto: https, a un anfitrión de fotos conocido y con una ruta sencilla.
+    Foto,
+}
+
+/// De dónde puede venir una foto. adsbdb acredita sus fotos a airport-data.com; una dirección a
+/// cualquier otro anfitrión se descarta (no se pone en un enlace una dirección arbitraria).
+const ANFITRION_FOTOS: &str = "airport-data.com";
+
+/// ¿Sirve como dirección de una foto? `https://`, anfitrión `airport-data.com` o un subdominio
+/// suyo, ruta de letras, dígitos, `/ . _ -` sin `..`, terminada en `.jpg`, `.jpeg` o `.png`, y
+/// 200 caracteres a lo sumo. Sin consulta, sin fragmento, sin usuario ni puerto.
+pub fn foto_valida(texto: &str) -> bool {
+    let Some(resto) = texto.strip_prefix("https://") else { return false };
+    let Some((anfitrion, ruta)) = resto.split_once('/') else { return false };
+    let anfitrion_bien = anfitrion == ANFITRION_FOTOS || anfitrion.strip_suffix(ANFITRION_FOTOS).is_some_and(|s| s.ends_with('.') && s.len() > 1 && s[..s.len() - 1].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    let minusculas = ruta.to_ascii_lowercase();
+    texto.len() <= 200
+        && anfitrion_bien
+        && !ruta.contains("..")
+        && ruta.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        && [".jpg", ".jpeg", ".png"].iter().any(|e| minusculas.ends_with(e))
 }
 
 /// Un campo de texto que cumple su regla, o nada. No se «arregla» lo que trae algo raro (una
@@ -133,6 +159,7 @@ fn campo(v: &Value, regla: Regla) -> Option<String> {
         Regla::Matricula => (2..=12).contains(&largo) && texto.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-'),
         Regla::Codigo(min, max) => (min..=max).contains(&largo) && texto.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
         Regla::Nombre => (1..=64).contains(&largo) && texto.chars().all(|c| c.is_alphanumeric() || " .,'()-/&+:".contains(c)),
+        Regla::Foto => foto_valida(texto),
     };
     cumple.then(|| texto.to_string())
 }
@@ -144,7 +171,7 @@ fn campos(origen: &Value, lista: &[(&str, &str, Regla)]) -> Map<String, Value> {
 
 /// Los nombres de los campos: en la respuesta del servicio y en lo que aquí se guarda.
 struct Nombres {
-    aeronave: [(&'static str, &'static str, Regla); 6],
+    aeronave: [(&'static str, &'static str, Regla); 8],
     aeropuerto: [(&'static str, &'static str, Regla); 5],
 }
 
@@ -156,6 +183,8 @@ const DE_FUERA: Nombres = Nombres {
         ("fabricante", "manufacturer", Regla::Nombre),
         ("operador", "registered_owner", Regla::Nombre),
         ("pais", "registered_owner_country_name", Regla::Nombre),
+        ("foto", "url_photo", Regla::Foto),
+        ("foto_miniatura", "url_photo_thumbnail", Regla::Foto),
     ],
     aeropuerto: [("icao", "icao_code", Regla::Codigo(4, 4)), ("iata", "iata_code", Regla::Codigo(3, 3)), ("nombre", "name", Regla::Nombre), ("ciudad", "municipality", Regla::Nombre), ("pais", "country_name", Regla::Nombre)],
 };
@@ -168,6 +197,8 @@ const GUARDADO: Nombres = Nombres {
         ("fabricante", "fabricante", Regla::Nombre),
         ("operador", "operador", Regla::Nombre),
         ("pais", "pais", Regla::Nombre),
+        ("foto", "foto", Regla::Foto),
+        ("foto_miniatura", "foto_miniatura", Regla::Foto),
     ],
     aeropuerto: [("icao", "icao", Regla::Codigo(4, 4)), ("iata", "iata", Regla::Codigo(3, 3)), ("nombre", "nombre", Regla::Nombre), ("ciudad", "ciudad", Regla::Nombre), ("pais", "pais", Regla::Nombre)],
 };
@@ -320,6 +351,20 @@ pub(crate) fn curl(programa: &Path, protocolo: &str, tope: Duration, max_bytes: 
 
 // ------------------------------------------------------------------- caché y ritmo
 
+/// Lee una fila. Lo guardado pasa otra vez por las mismas reglas: el archivo está en disco y no
+/// se le cree más que a la red.
+fn leer_fila(db: &Connection, tabla: &str, clave: &str) -> Option<Fila> {
+    let (ts, texto): (i64, Option<String>) = db.query_row(&format!("SELECT ts, datos FROM {tabla} WHERE {} = ?1", if tabla == "rutas" { "indicativo" } else { "icao" }), [clave], |f| Ok((f.get(0)?, f.get(1)?))).optional().ok()??;
+    let datos = match texto {
+        None => None,
+        Some(t) => {
+            let v: Value = serde_json::from_str(&t).ok()?;
+            Some(if tabla == "rutas" { ruta(&v["aerolinea"], &v["origen"], &v["destino"], &GUARDADO)? } else { aeronave(&v, &GUARDADO)? })
+        }
+    };
+    Some(Fila { ts, datos })
+}
+
 /// Una fila de la caché: cuándo se preguntó y qué se supo (`None` = el servicio no lo conoce).
 struct Fila {
     ts: i64,
@@ -407,19 +452,8 @@ impl DatosDeVuelos {
         Ok(DatosDeVuelos { aj, db: Mutex::new(db), turno: Mutex::new(()), ritmo: Mutex::new(Ritmo::default()) })
     }
 
-    /// Lee una fila. Lo guardado pasa otra vez por las mismas reglas: el archivo está en disco
-    /// y no se le cree más que a la red.
     fn leer(&self, tabla: &str, clave: &str) -> Option<Fila> {
-        let db = candado(&self.db);
-        let (ts, texto): (i64, Option<String>) = db.query_row(&format!("SELECT ts, datos FROM {tabla} WHERE {} = ?1", if tabla == "rutas" { "indicativo" } else { "icao" }), [clave], |f| Ok((f.get(0)?, f.get(1)?))).optional().ok()??;
-        let datos = match texto {
-            None => None,
-            Some(t) => {
-                let v: Value = serde_json::from_str(&t).ok()?;
-                Some(if tabla == "rutas" { ruta(&v["aerolinea"], &v["origen"], &v["destino"], &GUARDADO)? } else { aeronave(&v, &GUARDADO)? })
-            }
-        };
-        Some(Fila { ts, datos })
+        leer_fila(&candado(&self.db), tabla, clave)
     }
 
     /// Guarda una fila y, de paso, tira lo caducado: la caché no es un archivo histórico.
@@ -556,17 +590,121 @@ impl DatosDeVuelos {
                 problema = Some(("ocupado", "hay otra consulta en curso; esta espera su turno".into()));
             }
         }
-        json!({
-            "estado": problema.as_ref().map_or("ok", |p| p.0),
-            "mensaje": problema.map(|p| p.1),
-            "fuente": FUENTE,
-            // `*_consultada`: ya se le preguntó al servicio; si el dato es nulo, es que no lo conoce.
-            "aeronave_consultada": a.is_some(),
-            "aeronave": a.map_or(Value::Null, |f| f.json()),
-            "ruta_consultada": r.is_some(),
-            "ruta": r.map_or(Value::Null, |f| f.json()),
-        })
+        armar(problema.as_ref().map_or("ok", |p| p.0), problema.as_ref().map(|p| p.1.as_str()), "dogma-web", a, r)
     }
+}
+
+/// La advertencia que acompaña a toda ficha, en todas las interfaces.
+pub const ADVERTENCIA: &str = "dato de un tercero (adsbdb.com), no lo dijo el avión: puede estar mal o desactualizado; la ruta es la habitual de ese indicativo, no necesariamente la de hoy";
+
+/// La ficha en su forma de siempre. `consulta`: quién la armó (`dogma-web`, que sí pregunta al
+/// servicio, o `cache`, que solo lee lo que dogma-web guardó).
+fn armar(estado: &str, mensaje: Option<&str>, consulta: &str, a: Option<Fila>, r: Option<Fila>) -> Value {
+    let ruta = r.as_ref().map_or(Value::Null, Fila::json);
+    json!({
+        "estado": estado,
+        "mensaje": mensaje,
+        "fuente": FUENTE,
+        "advertencia": ADVERTENCIA,
+        "consulta": consulta,
+        // `*_consultada`: ya se le preguntó al servicio; si el dato es nulo, es que no lo conoce.
+        "aeronave_consultada": a.is_some(),
+        "aeronave": a.map_or(Value::Null, |f| f.json()),
+        "ruta_consultada": r.is_some(),
+        "ruta_corta": ruta_corta(&ruta),
+        "ruta": ruta,
+    })
+}
+
+/// La ficha cuando la opción está apagada en quien pregunta y no hay nada guardado.
+pub fn apagada() -> Value {
+    json!({
+        "estado": "apagada",
+        "mensaje": "la ficha de vuelos está apagada: se enciende con dogma-web --datos-de-vuelos (sale a adsbdb.com; ver AYUDA de la web)",
+        "fuente": FUENTE,
+        "advertencia": ADVERTENCIA,
+        "consulta": Value::Null,
+        "aeronave_consultada": false,
+        "aeronave": Value::Null,
+        "ruta_consultada": false,
+        "ruta_corta": Value::Null,
+        "ruta": Value::Null,
+    })
+}
+
+/// «MEX → CUN»: los códigos IATA de origen y destino (o los de la OACI si falta alguno).
+pub fn ruta_corta(ruta: &Value) -> Option<String> {
+    let codigo = |x: &Value| x["iata"].as_str().or_else(|| x["icao"].as_str()).map(String::from);
+    Some(format!("{} → {}", codigo(&ruta["origen"])?, codigo(&ruta["destino"])?))
+}
+
+/// Lo que `dogma-web --datos-de-vuelos` dejó en su caché, leído en solo lectura y sin salir a la
+/// red: para quien no tiene la opción (el control de `dogma`, el MCP, dogma-web sin ella). Si el
+/// archivo no existe, la ficha está apagada (o nunca se encendió).
+pub struct Guardadas {
+    db: Option<Connection>,
+}
+
+impl Guardadas {
+    pub fn abrir(cache: &Path) -> Guardadas {
+        use rusqlite::OpenFlags;
+        let db = cache.exists().then(|| Connection::open_with_flags(cache, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()).flatten();
+        if let Some(db) = &db {
+            let _ = db.busy_timeout(Duration::from_millis(500));
+        }
+        Guardadas { db }
+    }
+
+    /// ¿Hay caché que leer?
+    pub fn hay(&self) -> bool {
+        self.db.is_some()
+    }
+
+    /// La ficha de un avión con lo vigente de la caché. Lo caducado no se enseña: dogma-web lo
+    /// borra en cuanto escribe, y la ruta de adsbdb no se debe conservar más de lo acordado.
+    pub fn ficha(&self, icao: &str, indicativo: Option<&str>) -> Value {
+        let Some(db) = &self.db else { return apagada() };
+        if !adsb::icao_valido(icao) {
+            return json!({ "estado": "fallo", "mensaje": "esa no es una dirección ICAO", "fuente": FUENTE, "advertencia": ADVERTENCIA });
+        }
+        let ahora = crate::registro::ahora();
+        let indicativo = indicativo.filter(|i| indicativo_de_ruta(i));
+        let a = leer_fila(db, "aeronaves", icao).filter(|f| f.vigente(ahora, VALE_AERONAVE));
+        let r = indicativo.and_then(|i| leer_fila(db, "rutas", i)).filter(|f| f.vigente(ahora, VALE_RUTA));
+        let falta = a.is_none() || (indicativo.is_some() && r.is_none());
+        let (estado, mensaje) = if falta { ("pendiente", Some("todavía no está en lo que consultó dogma-web --datos-de-vuelos (se consulta al abrir el avión en la web o en la app)")) } else { ("ok", None) };
+        armar(estado, mensaje, "cache", a, r)
+    }
+
+    /// Solo la ruta corta de un indicativo, si está vigente (para el muro).
+    pub fn ruta_corta(&self, indicativo: &str) -> Option<String> {
+        let db = self.db.as_ref()?;
+        let indicativo = indicativo.trim();
+        if !indicativo_de_ruta(indicativo) {
+            return None;
+        }
+        let r = leer_fila(db, "rutas", indicativo).filter(|f| f.vigente(crate::registro::ahora(), VALE_RUTA))?;
+        ruta_corta(&r.datos?)
+    }
+}
+
+/// Los sitios de rastreo en vivo de un avión (los mismos que la web y la app): direcciones https
+/// fijas armadas solo con la ICAO de seis hex y el indicativo de letras y dígitos. Nadie sale a
+/// ellos desde el deck: son enlaces para que los abra quien mira.
+pub fn enlaces(icao: &str, indicativo: Option<&str>) -> Value {
+    let mut l = Vec::new();
+    if adsb::icao_valido(icao) {
+        let hex = icao.to_ascii_lowercase();
+        l.push(json!({ "sitio": "ADS-B Exchange", "url": format!("https://globe.adsbexchange.com/?icao={hex}") }));
+        l.push(json!({ "sitio": "airplanes.live", "url": format!("https://globe.airplanes.live/?icao={hex}") }));
+        l.push(json!({ "sitio": "adsb.lol", "url": format!("https://adsb.lol/?icao={hex}") }));
+        l.push(json!({ "sitio": "FlightAware", "url": format!("https://www.flightaware.com/live/modes/{hex}/redirect") }));
+    }
+    if let Some(v) = indicativo.map(str::trim).filter(|i| (2..=8).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())) {
+        l.push(json!({ "sitio": "FlightAware · vuelo", "url": format!("https://www.flightaware.com/live/flight/{v}") }));
+        l.push(json!({ "sitio": "Flightradar24 · vuelo", "url": format!("https://www.flightradar24.com/{v}") }));
+    }
+    Value::Array(l)
 }
 
 #[cfg(test)]
@@ -586,6 +724,78 @@ mod pruebas {
         }
         assert!(campo(&json!("Ciudad\nde Ejemplo"), Regla::Nombre).is_none());
         assert!(campo(&json!("a\u{200f}b"), Regla::Nombre).is_none(), "marcas de dirección de escritura");
+    }
+
+    #[test]
+    fn la_foto_solo_si_es_https_a_airport_data() {
+        for buena in ["https://airport-data.com/images/aircraft/001/493/001493582.jpg", "https://image.airport-data.com/aircraft/thumbnails/001493582.JPG", "https://www.airport-data.com/a/b-c_d.png"] {
+            assert!(foto_valida(buena), "{buena}");
+        }
+        for mala in [
+            "http://airport-data.com/images/a.jpg",
+            "https://airport-data.com.ejemplo.net/a.jpg",
+            "https://otro.example/a.jpg",
+            "https://evilairport-data.com/a.jpg",
+            "https://.airport-data.com/a.jpg",
+            "https://airport-data.com/a.jpg?x=1",
+            "https://airport-data.com/../a.jpg",
+            "https://user@airport-data.com/a.jpg",
+            "https://airport-data.com:8443/a.jpg",
+            "https://airport-data.com/a.svg",
+            "https://airport-data.com",
+            "javascript:alert(1)//a.jpg",
+        ] {
+            assert!(!foto_valida(mala), "{mala}");
+        }
+        let v = json!({ "registration": "XA-PRB", "url_photo": "https://airport-data.com/images/aircraft/1.jpg", "url_photo_thumbnail": "https://otro.example/1.jpg" });
+        let a = aeronave(&v, &DE_FUERA).unwrap();
+        assert_eq!(a, json!({ "matricula": "XA-PRB", "foto": "https://airport-data.com/images/aircraft/1.jpg" }));
+        assert_eq!(aeronave(&a, &GUARDADO).unwrap(), a);
+    }
+
+    #[test]
+    fn la_ruta_corta_usa_iata_y_si_no_icao() {
+        assert_eq!(ruta_corta(&json!({ "origen": { "iata": "EJA", "icao": "EJAA" }, "destino": { "icao": "EJBB" } })).as_deref(), Some("EJA → EJBB"));
+        assert_eq!(ruta_corta(&json!({ "origen": { "iata": "EJA" } })), None);
+        assert_eq!(ruta_corta(&Value::Null), None);
+    }
+
+    #[test]
+    fn lo_guardado_se_lee_sin_red_y_sin_caducados() {
+        let dir = std::env::temp_dir().join(format!("dv-guardadas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("aviones-ficha.db");
+        assert_eq!(Guardadas::abrir(&cache).ficha("0D0123", Some("PRB123"))["estado"], "apagada", "sin archivo, apagada");
+        assert!(!cache.exists(), "leer no crea la caché");
+        let aj = Ajustes { servicio: Servicio::de_prueba("127.0.0.1:9".parse().unwrap(), Duration::from_millis(100)).unwrap(), cache: cache.clone(), programa: PathBuf::from("/no/existe/curl"), por_minuto: 0, fallos_para_descanso: 3, descanso: DESCANSO };
+        let dv = DatosDeVuelos::abrir(aj).unwrap();
+        dv.guardar("aeronaves", "0D0123", Some(&json!({ "matricula": "XA-PRB", "tipo_icao": "B38M" })));
+        let r = ruta(&json!("Aerolínea de Ejemplo"), &json!({ "icao_code": "EJAA", "iata_code": "EJA" }), &json!({ "icao_code": "EJBB", "iata_code": "EJB" }), &DE_FUERA).unwrap();
+        dv.guardar("rutas", "PRB123", Some(&r));
+        // Una ruta caducada (de hace 13 h) no se enseña.
+        candado(&dv.db).execute("INSERT INTO rutas (indicativo, ts, datos) VALUES ('PRB999', ?1, ?2)", params![crate::registro::ahora() - 13 * 3600, r.to_string()]).unwrap();
+        let g = Guardadas::abrir(&cache);
+        let f = g.ficha("0D0123", Some("PRB123"));
+        assert_eq!(f["estado"], "ok", "{f}");
+        assert_eq!(f["consulta"], "cache");
+        assert_eq!(f["aeronave"]["matricula"], "XA-PRB");
+        assert_eq!(f["ruta_corta"], "EJA → EJB");
+        assert!(f["advertencia"].as_str().unwrap().contains("tercero"));
+        assert_eq!(g.ruta_corta("PRB123").as_deref(), Some("EJA → EJB"));
+        assert_eq!(g.ruta_corta("PRB999"), None, "caducada");
+        assert_eq!(g.ficha("0D0123", Some("PRB999"))["estado"], "pendiente");
+        assert_eq!(g.ficha("0D0456", None)["estado"], "pendiente");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn los_enlaces_solo_con_valores_limpios() {
+        let l = enlaces("0D0ABC", Some("PRB123"));
+        assert_eq!(l.as_array().unwrap().len(), 6);
+        assert_eq!(l[0]["url"], "https://globe.adsbexchange.com/?icao=0d0abc");
+        assert_eq!(enlaces("0D0ABC", Some("PRB 12")).as_array().unwrap().len(), 4);
+        assert_eq!(enlaces("xyz", None).as_array().unwrap().len(), 0);
     }
 
     #[test]

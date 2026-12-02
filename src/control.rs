@@ -569,33 +569,45 @@ fn avion(tablero: &Tablero, resto: &str) -> Value {
     let puntos = reg.puntos_de(&icao).unwrap_or_default();
     let desde = puntos.len().saturating_sub(PUNTOS_EN_AVION);
     let decima = |v: f64| (v * 10.0).round() / 10.0;
+    let indicativo = a.indicativo.as_deref().filter(|i| adsb::indicativo_valido(i));
+    // La ficha de terceros: solo lo que dogma-web --datos-de-vuelos dejó en su caché, en solo
+    // lectura. El control nunca sale a la red.
+    let ficha = crate::datos_vuelos::Guardadas::abrir(&crate::datos_vuelos::ruta_cache(&ruta)).ficha(&icao, indicativo);
+    let mut avion = json!({
+        "icao": a.icao,
+        "indicativo": indicativo,
+        "pais": adsb::pais_de_texto(&a.icao),
+        "categoria": a.categoria.as_deref().and_then(adsb::categoria_nombre),
+        "primera_vez": a.primera_vez,
+        "ultima_vez": a.ultima_vez,
+        "veces": a.veces,
+        "altitud_ft": a.altitud_ft,
+        "altitud_min_ft": a.altitud_min_ft,
+        "altitud_max_ft": a.altitud_max_ft,
+        "lat": a.posicion.map(|p| (p.0 * 1e5).round() / 1e5),
+        "lon": a.posicion.map(|p| (p.1 * 1e5).round() / 1e5),
+        "ts_posicion": a.ts_posicion,
+        "posiciones": a.posiciones,
+        "velocidad_kt": a.velocidad_kt.map(decima),
+        "rumbo": a.rumbo.map(decima),
+        "vertical_fpm": a.vertical_fpm,
+        "codigo": a.codigo.as_deref().filter(|k| adsb::codigo_valido(k)),
+        "distancia_km": a.distancia_km.map(decima),
+        "marcacion": a.marcacion.map(decima),
+        "distancia_max_km": a.distancia_max_km.map(decima),
+    });
+    crate::unidades::agregar(&mut avion);
     json!({
         "ok": true,
-        "avion": {
-            "icao": a.icao,
-            "indicativo": a.indicativo.as_deref().filter(|i| adsb::indicativo_valido(i)),
-            "pais": adsb::pais_de_texto(&a.icao),
-            "categoria": a.categoria.as_deref().and_then(adsb::categoria_nombre),
-            "primera_vez": a.primera_vez,
-            "ultima_vez": a.ultima_vez,
-            "veces": a.veces,
-            "altitud_ft": a.altitud_ft,
-            "altitud_min_ft": a.altitud_min_ft,
-            "altitud_max_ft": a.altitud_max_ft,
-            "lat": a.posicion.map(|p| (p.0 * 1e5).round() / 1e5),
-            "lon": a.posicion.map(|p| (p.1 * 1e5).round() / 1e5),
-            "ts_posicion": a.ts_posicion,
-            "posiciones": a.posiciones,
-            "velocidad_kt": a.velocidad_kt.map(decima),
-            "rumbo": a.rumbo.map(decima),
-            "vertical_fpm": a.vertical_fpm,
-            "codigo": a.codigo.as_deref().filter(|k| adsb::codigo_valido(k)),
-            "distancia_km": a.distancia_km.map(decima),
-            "marcacion": a.marcacion.map(decima),
-            "distancia_max_km": a.distancia_max_km.map(decima),
-        },
+        "avion": avion,
+        "ficha": ficha,
+        "enlaces": crate::datos_vuelos::enlaces(&icao, indicativo),
         "puntos_total": puntos.len(),
-        "puntos": puntos[desde..].iter().map(|p| json!({ "ts": p.ts, "lat": (p.lat * 1e5).round() / 1e5, "lon": (p.lon * 1e5).round() / 1e5, "altitud_ft": p.altitud_ft })).collect::<Vec<_>>(),
+        "puntos": puntos[desde..].iter().map(|p| {
+            let mut q = json!({ "ts": p.ts, "lat": (p.lat * 1e5).round() / 1e5, "lon": (p.lon * 1e5).round() / 1e5, "altitud_ft": p.altitud_ft });
+            crate::unidades::agregar(&mut q);
+            q
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -913,7 +925,7 @@ fn aviones(a: &crate::tablero::EstadoAviones) -> Value {
         "con_posicion_en_base": a.con_posicion_en_base,
         "tramas": { "recibidas": c.lineas, "validas": c.validas, "crc_malo": c.crc_malo, "ilegibles": c.ilegibles, "ajenas": c.ajenas },
         "posiciones": { "aceptadas": c.posiciones, "sin_pareja": c.sin_pareja, "por_confirmar": c.en_espera, "saltos_descartados": c.saltos, "fuera_de_alcance": c.fuera_de_alcance },
-        "recientes": a.recientes.iter().filter(|v| adsb::icao_valido(&v.icao)).take(AVIONES_EN_ESTADO).map(|v| json!({
+        "recientes": a.recientes.iter().filter(|v| adsb::icao_valido(&v.icao)).take(AVIONES_EN_ESTADO).map(|v| { let mut x = json!({
             "icao": v.icao,
             "indicativo": v.indicativo.as_deref().filter(|i| adsb::indicativo_valido(i)),
             "pais": adsb::pais_de_texto(&v.icao),
@@ -930,7 +942,9 @@ fn aviones(a: &crate::tablero::EstadoAviones) -> Value {
             "marcacion": v.marcacion.map(decima),
             "ultima_vez": v.ultima_vez,
             "tramas": v.mensajes,
-        })).collect::<Vec<_>>(),
+            // De la caché de dogma-web --datos-de-vuelos (tercero, adsbdb.com); null si no hay.
+            "ruta": a.ruta_de(v.indicativo.as_deref()),
+        }); crate::unidades::agregar(&mut x); x }).collect::<Vec<_>>(),
     })
 }
 

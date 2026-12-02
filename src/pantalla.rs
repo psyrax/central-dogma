@@ -3042,9 +3042,14 @@ fn posicion(l: &L, r: Rect, e: &Estado, ahora: Instant) {
 }
 
 /// Los aviones de la sesión, los más recientes primero: dirección, indicativo (validado), altitud,
-/// velocidad, distancia y código. Lo que no cabe se queda fuera; el detalle con su traza está en
-/// la web, la API, la app, el MCP y `dogma-remoto avion <ICAO>`.
+/// velocidad y distancia con sus dos unidades (`unidades`), código y, si `dogma-web
+/// --datos-de-vuelos` la guardó, la ruta corta («MEX → CUN»). Cada renglón se arma de lo más
+/// completo a lo más corto y se usa el primero que cabe sin achicar la letra de más: primero se
+/// suelta la ruta, luego las millas náuticas, luego lo métrico de la velocidad. Lo que no cabe se
+/// queda fuera; el detalle con su traza y su ficha está en la web, la API, la app, el MCP y
+/// `dogma-remoto avion <ICAO>`.
 fn aviones_muro(l: &L, r: Rect, e: &Estado) {
+    use crate::unidades;
     let a = &e.aviones;
     let d = l.panel(r, "D-03", &format!("AVIONES / {}", l.l2("航空機", "AIRCRAFT")), VERDE_MEDIO);
     let alto = l.s(21.0).max(12.0);
@@ -3052,6 +3057,7 @@ fn aviones_muro(l: &L, r: Rect, e: &Estado) {
     let cabeza = format!("{} EN LA SESIÓN · {} EN LA BASE", a.en_sesion, a.en_base.map_or("—".into(), |n| n.to_string()));
     l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, &cabeza, 15.0, 13.0, VERDE_MEDIO, d.width());
     y += alto + l.s(4.0);
+    let letra = 13.0f32.max(LETRA_MINIMA);
     for v in a.recientes.iter().filter(|v| crate::adsb::icao_valido(&v.icao)) {
         if y + alto > d.bottom() {
             break;
@@ -3059,16 +3065,20 @@ fn aviones_muro(l: &L, r: Rect, e: &Estado) {
         let indicativo = v.indicativo.as_deref().filter(|i| crate::adsb::indicativo_valido(i)).unwrap_or("—");
         let codigo = v.codigo.as_deref().filter(|k| crate::adsb::codigo_valido(k));
         let emergencia = codigo.is_some_and(|k| ["7500", "7600", "7700"].contains(&k));
-        let linea = format!(
-            "{} {:<8} {:>6} ft {:>4} kt {:>6} km {}",
-            v.icao,
-            indicativo,
-            v.altitud_ft.map_or("—".into(), |x| x.to_string()),
-            v.velocidad_kt.map_or("—".into(), |x| format!("{x:.0}")),
-            v.distancia_km.map_or("—".into(), |x| format!("{x:.1}")),
-            codigo.unwrap_or("")
-        );
-        l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, linea.trim_end(), 15.0, 13.0, if emergencia { ROJO } else { VERDE }, d.width());
+        let altitud = v.altitud_ft.map_or("—".into(), |x| unidades::altitud(x as f64));
+        let (vel_doble, vel_sola) = v.velocidad_kt.map_or(("—".into(), "—".into()), |x| (unidades::velocidad(x), format!("{} kt", unidades::miles(x.round() as i64))));
+        let (dist_doble, dist_km) = v.distancia_km.map_or(("—".into(), "—".into()), |x| (unidades::distancia(x), format!("{x:.1} km")));
+        let ruta = a.ruta_de(v.indicativo.as_deref()).map(|r| format!(" {r}")).unwrap_or_default();
+        let codigo = codigo.unwrap_or("");
+        let renglon = |vel: &str, dist: &str, ruta: &str| format!("{} {:<8} {:>17} {:>16} {:>17} {codigo}{ruta}", v.icao, indicativo, altitud, vel, dist).trim_end().to_string();
+        let opciones = [
+            renglon(&vel_doble, &dist_doble, &ruta),
+            renglon(&vel_doble, &dist_km, &ruta),
+            renglon(&vel_doble, &dist_km, ""),
+            renglon(&vel_sola, &dist_km, ""),
+        ];
+        let linea = opciones.iter().find(|o| l.ancho(o, letra, FontFamily::Monospace) <= d.width()).unwrap_or(&opciones[3]);
+        l.mono_cabe(pos2(d.left(), y), Align2::LEFT_TOP, linea, 15.0, 13.0, if emergencia { ROJO } else { VERDE }, d.width());
         y += alto;
     }
 }

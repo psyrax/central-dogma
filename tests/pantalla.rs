@@ -717,12 +717,19 @@ fn los_aviones_de_la_sesion_caben_en_posicion_en_todos_los_tamanos() {
             e.aviones.recientes = aviones.clone();
             e.aviones.en_sesion = aviones.len();
             e.aviones.en_base = Some(120);
+            // Rutas inventadas, como las que deja la caché de dogma-web --datos-de-vuelos.
+            e.aviones.rutas = (0..30).map(|i| (format!("PRB{i:03}"), "EJA → EJB".to_string())).collect();
             if sin_fix {
                 e.posicion = None;
             }
             let c = banco.cuadro(ancho, alto, "posicion", false, &e);
             let dice = |que: &str| c.textos.iter().any(|t| t.texto.contains(que));
             assert!(dice("30 EN LA SESIÓN") && dice("0D0A00"), "{ancho}x{alto}: falta la lista de aviones");
+            // La altitud siempre con su valor métrico al lado (31 000 ft = 9.4 km).
+            assert!(dice("31 000 ft · 9.4 km"), "{ancho}x{alto}: falta la altitud en km junto a los pies");
+            if ancho >= 1920.0 && ancho > alto {
+                assert!(dice("EJA → EJB"), "{ancho}x{alto}: en pantalla ancha cabe la ruta");
+            }
             for falla in fallas(&c, true) {
                 malas.push(format!("{ancho}x{alto} aviones{}: {falla}", if sin_fix { " sin GPS" } else { "" }));
             }

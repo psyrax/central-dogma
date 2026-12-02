@@ -24,6 +24,7 @@ pub mod huella;
 pub mod mapa;
 pub mod mascota;
 pub mod mcp;
+pub mod oir;
 pub mod memoria;
 pub mod rds;
 pub mod recuperar;
@@ -40,6 +41,7 @@ pub mod tablero;
 pub mod transcribir;
 pub mod turnos;
 pub mod tv;
+pub mod unidades;
 pub mod voz;
 pub mod web;
 

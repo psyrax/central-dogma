@@ -341,3 +341,107 @@ button.principal { border-color: var(--verde); font-size: 15px; padding: 10px 18
 .paso pre { margin: 0 0 0 2ch; padding: 6px 8px; color: #2a7c45; background: var(--fondo); border-left: 2px solid var(--oscuro); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow-y: auto; }
 .p-error pre { color: var(--rojo); border-color: var(--rojo); }
 .p-orden { margin-top: 14px; overflow-wrap: anywhere; }
+
+/* Markdown del agente: armado con nodos (nunca HTML). Los enlaces quedan como texto. */
+.md { font: 16px/1.5 var(--titulo); color: #e8ffe9; overflow-wrap: anywhere; }
+.md.ambar { color: var(--ambar); }
+.md p { margin: 0 0 8px; white-space: normal; font-size: inherit; font-family: inherit; }
+.md h3, .md h4, .md h5, .md h6 { margin: 14px 0 6px; color: var(--ambar); font-family: var(--titulo); letter-spacing: 0.04em; }
+.md .md-h1 { font-size: 24px; border-bottom: 1px solid var(--ambar); }
+.md .md-h2 { font-size: 20px; border-bottom: 1px solid var(--oscuro); }
+.md .md-h3, .md .md-h4, .md .md-h5, .md .md-h6 { font-size: 17px; color: var(--verde); }
+.md ul, .md ol { margin: 0 0 8px; padding-left: 3ch; }
+.md li { margin: 2px 0; }
+.md code { font: 0.9em var(--dato); color: var(--verde); background: var(--fondo); padding: 0 3px; }
+.md pre.md-codigo { font: 13px/1.45 var(--dato); color: var(--verde); background: var(--fondo); border-left: 2px solid var(--oscuro); padding: 6px 8px; overflow-x: auto; white-space: pre; margin: 0 0 8px; max-height: none; }
+.md blockquote { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid var(--medio); font-style: italic; }
+.md strong { color: #fff; }
+.md.ambar strong { color: #ffd479; }
+.md hr { border: 0; border-top: 1px solid var(--oscuro); }
+.md .md-enlace { text-decoration: underline dotted; }
+.md .md-enlace small { color: var(--medio); font-size: 0.8em; }
+.md-tabla table { font: 14px/1.4 var(--titulo); }
+.md-tabla th { color: var(--ambar); text-align: left; }
+.md-respuesta { margin-left: 2ch; font-size: 15px; }
+.informe { margin-top: 10px; }
+h3.md-h2 { color: var(--ambar); font: 600 18px var(--titulo); letter-spacing: 0.06em; }
+
+/* Oír una escucha: botón, barra del reproductor y candado si es privada. */
+.escuchas-citadas { margin: 6px 0 0 2ch; }
+.escucha-oir { margin: 6px 0; padding: 6px 8px; border: 1px solid var(--oscuro); }
+.escucha-oir .linea { display: flex; gap: 1ch; align-items: center; flex-wrap: wrap; }
+.escucha-oir code { font: 12px var(--dato); color: var(--medio); overflow-wrap: anywhere; }
+.escucha-oir audio { width: 100%; margin-top: 6px; }
+.oir-negado { font: 600 12px var(--dato); color: var(--rojo); letter-spacing: 0.08em; }
+.candado { display: grid; grid-template-columns: 18px 1fr; gap: 2px 8px; align-items: center; margin-top: 6px; padding: 6px 8px; border: 1px solid var(--rojo); color: var(--rojo); }
+.candado b { font: 600 12px var(--dato); letter-spacing: 0.08em; }
+.candado small { grid-column: 2; color: #ffb3ab; font: 13px/1.35 var(--titulo); }
+
+/* La página de una exploración (/exploracion/<id>): cabecera, cuentas, línea de tiempo, mapa de
+   frecuencias, tarjetas de hallazgos. Verde = identificado, ámbar = sin identificar, rojo =
+   interferencia, gris verdoso = escuchada sin hallazgo. */
+.c-ident { --c: var(--verde); }
+.c-duda { --c: var(--ambar); }
+.c-ruido { --c: var(--rojo); }
+.c-explorada { --c: var(--medio); }
+.pagina-tema { color: var(--ambar); }
+.titular .md { font-size: 20px; color: #e8ffe9; }
+.titular { margin: 0 0 14px; max-width: 80ch; }
+.faltan { margin: 14px 0 0; }
+.faltan b { display: block; font-size: 12px; letter-spacing: 0.08em; }
+.faltan ul { margin: 4px 0 0; padding-left: 2ch; }
+.cifras { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.cifra { border: 1px solid var(--oscuro); border-left: 3px solid var(--c, var(--medio)); padding: 8px 10px; min-width: 0; }
+.cifra b { display: block; color: var(--c, var(--verde)); font: 600 38px/1 var(--titulo); }
+.cifra small { display: block; color: var(--medio); font-size: 11px; letter-spacing: 0.08em; margin-top: 4px; overflow-wrap: anywhere; }
+svg.tiempo, svg.espectro-mapa { display: block; width: 100%; min-width: 640px; height: auto; background: var(--negro); border: 1px solid var(--oscuro); }
+.tiempo .carril { stroke: var(--oscuro); stroke-width: 1; }
+.tiempo .marca-t, .espectro-mapa .marca-f { stroke: #0a2a13; stroke-width: 1; }
+.espectro-mapa .marca-f { stroke: var(--medio); }
+.tiempo .rotulo-carril { fill: var(--medio); font: 11px var(--dato); letter-spacing: 0.06em; }
+.tiempo .hora-t, .espectro-mapa .hora-t { fill: var(--medio); font: 11px var(--dato); }
+.tiempo [role="button"], .espectro-mapa [role="button"] { cursor: pointer; }
+.tiempo [role="button"]:focus, .espectro-mapa [role="button"]:focus { outline: none; stroke: #fff; stroke-width: 2; }
+.tiempo .m-orden { fill: var(--verde); }
+.tiempo .m-orden.a-escuchar { fill: #9dffb6; }
+.tiempo .m-orden.a-hallazgo { fill: var(--ambar); }
+.tiempo .m-orden.a-informe { fill: #fff4d6; }
+.tiempo .aprox { fill-opacity: 0.15; stroke: currentColor; }
+.tiempo .m-orden.aprox { stroke: var(--verde); stroke-width: 1; }
+.tiempo .m-escucha { fill: #2a7c45; stroke: var(--verde); stroke-width: 1; }
+.tiempo .m-escucha.fuera { fill: none; stroke-dasharray: 3 2; }
+.tiempo .m-hallazgo { fill: var(--c); stroke: var(--negro); stroke-width: 1.5; }
+.tiempo .m-agente { fill: var(--ambar); }
+.tiempo .m-agente.aprox { fill: var(--ambar); fill-opacity: 0.2; stroke: var(--ambar); stroke-width: 1.2; }
+.tiempo .m-cierre { stroke: var(--rojo); stroke-width: 1; stroke-dasharray: 4 3; }
+.espectro-mapa .eje-f { stroke: var(--medio); stroke-width: 2; }
+.espectro-mapa .tallo { stroke: var(--c); stroke-width: 1; opacity: 0.6; }
+.espectro-mapa .m-frec { fill: var(--c); fill-opacity: 0.75; stroke: var(--c); stroke-width: 1.5; }
+.espectro-mapa .rotulo-f { fill: var(--c); font: 12px var(--dato); paint-order: stroke; stroke: var(--negro); stroke-width: 3px; }
+.leyenda { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; color: var(--medio); font-size: 12px; }
+.leyenda span { display: inline-flex; align-items: center; gap: 5px; }
+.leyenda i { display: inline-block; width: 10px; height: 10px; }
+.leyenda .l-orden { background: var(--verde); width: 4px; height: 14px; }
+.leyenda .l-escucha { background: #2a7c45; border: 1px solid var(--verde); width: 18px; }
+.leyenda .l-hallazgo { background: var(--c); transform: rotate(45deg); }
+.leyenda .l-agente { background: var(--ambar); border-radius: 50%; }
+.leyenda .l-aprox { border: 1px solid var(--verde); background: transparent; }
+.detalle-t { margin-top: 10px; }
+.detalle-t:empty { display: none; }
+.hallazgos { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.hallazgo { border: 1px solid var(--c); border-left-width: 4px; padding: 10px 12px; min-width: 0; background: var(--negro); }
+.hallazgo .h-cabeza { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.hallazgo .h-clase { background: var(--c); color: var(--negro); font: 600 13px/1 var(--titulo); letter-spacing: 0.08em; padding: 3px 7px; }
+.hallazgo .h-mhz { color: var(--c); font: 600 24px/1 var(--titulo); }
+.hallazgo .h-que { margin: 8px 0 4px; color: #e8ffe9; font: 600 20px/1.2 var(--titulo); overflow-wrap: anywhere; }
+.hallazgo .h-evidencia { margin: 0; overflow-wrap: anywhere; }
+.hallazgo .h-evidencia small { display: block; color: var(--medio); font-size: 10px; letter-spacing: 0.1em; }
+.certeza { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }
+.certeza i { display: inline-block; width: 12px; height: 8px; border: 1px solid var(--c, var(--medio)); }
+.certeza i.llena { background: var(--c, var(--medio)); }
+.certeza small { margin-left: 6px; color: var(--medio); font-size: 10px; letter-spacing: 0.08em; }
+@media (max-width: 720px) {
+  .cifra b { font-size: 30px; }
+  .hallazgos { grid-template-columns: 1fr; }
+  .titular .md { font-size: 17px; }
+}

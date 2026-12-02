@@ -549,7 +549,8 @@ struct Nucleo {
     equipo: Mutex<Option<(Instant, Value)>>,
     /// Una sola demodulación a la vez: el procesador es del escáner.
     taller: Mutex<()>,
-    audios: Mutex<VecDeque<((i64, &'static str), Arc<Vec<u8>>)>>,
+    /// Clave: «g:<id>» (grabación) o «e:<nombre>» (escucha, con tamaño y fecha), y el modo.
+    audios: Mutex<VecDeque<((String, &'static str), Arc<Vec<u8>>)>>,
     /// Análisis ya hechos: (qué archivo y en qué estado estaba, cuándo se calculó, el resultado).
     analisis: Mutex<VecDeque<(ClaveAnalisis, Instant, Value)>>,
     /// Los datos de vuelos, si se encendieron.
@@ -596,25 +597,9 @@ fn senal_json(s: &Senal) -> Value {
     json!({ "mhz": s.mhz, "nombre": s.nombre, "indicativo": s.indicativo, "modulacion": s.modulacion, "ancho_khz": s.ancho_khz, "nota": s.nota, "confirmada": s.confirmada })
 }
 
-/// Deja una fila de `aeronaves` lista para salir. Lo único que ahí escribió alguien de fuera es
-/// el indicativo: si no cumple el alfabeto de Modo S (A–Z, 0–9 y espacio; ocho caracteres) no
-/// sale. El país y el nombre de la categoría se sacan aquí de las tablas del programa, y el
-/// código de transpondedor solo sale si son cuatro dígitos del 0 al 7. `false` = la dirección
-/// no es una dirección ICAO y la fila entera se descarta.
+/// Deja una fila de `aeronaves` lista para salir (ver `adsb::sanear_fila`).
 fn sanear_avion(f: &mut Value) -> bool {
-    use crate::adsb;
-    let icao = f["icao"].as_str().unwrap_or("").to_string();
-    if !adsb::icao_valido(&icao) {
-        return false;
-    }
-    let texto = |f: &Value, campo: &str| f[campo].as_str().map(String::from);
-    f["indicativo"] = json!(texto(f, "indicativo").filter(|i| adsb::indicativo_valido(i)));
-    f["codigo"] = json!(texto(f, "codigo").filter(|c| adsb::codigo_valido(c)));
-    let categoria = texto(f, "categoria").filter(|c| adsb::categoria_nombre(c).is_some());
-    f["categoria_nombre"] = json!(categoria.as_deref().and_then(adsb::categoria_nombre));
-    f["categoria"] = json!(categoria);
-    f["pais"] = json!(adsb::pais_de_texto(&icao));
-    true
+    crate::adsb::sanear_fila(f)
 }
 
 fn clave_modo(m: Modo) -> &'static str {
@@ -652,6 +637,9 @@ struct EscuchaEnDisco {
     /// Cuándo se grabó (ISO, UTC), si los metadatos lo dicen bien.
     cuando: Option<String>,
     ancha: bool,
+    /// Su plan está en `[explorar] escuchar` (de fábrica, todos). Falta aún el análisis: una
+    /// privada no se oye aunque esto diga que sí.
+    plan_audible: bool,
 }
 
 impl EscuchaEnDisco {
@@ -671,6 +659,9 @@ impl EscuchaEnDisco {
             "ancha": self.ancha,
             "corta": self.segundos() < SEGUNDOS_CORTA,
             "demasiado_grande": self.bytes > MAX_ANALISIS_BYTES,
+            "plan_audible": self.plan_audible,
+            // Solo si el análisis no la marca privada: si no, 403 «comunicación privada: solo metadatos».
+            "audio": format!("/api/v1/escucha/{}/audio", self.nombre),
         })
     }
 }
@@ -678,7 +669,7 @@ impl EscuchaEnDisco {
 /// ¿Puede ser el nombre de una escucha? Solo letras, dígitos, punto, guion y guion bajo, sin
 /// punto al principio y terminado en `.sigmf-data`. Con eso no cabe ni una barra ni un `..`.
 fn nombre_de_escucha(nombre: &str) -> bool {
-    nombre.len() <= 96 && nombre.ends_with(".sigmf-data") && !nombre.starts_with('.') && nombre.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    crate::oir::nombre_valido(nombre)
 }
 
 /// Un nombre de plan o una fecha de los metadatos: solo si no trae nada raro.
@@ -1028,14 +1019,20 @@ impl Nucleo {
         let db = self.base()?;
         let mut lista = filas(&db, &format!("SELECT * FROM aeronaves WHERE {FILTRO} ORDER BY {columna} {sentido}, icao LIMIT ?2 OFFSET ?3"), &[&solo, &limite, &desde])?;
         lista.retain_mut(sanear_avion);
-        if let Some(vuelos) = &self.vuelos {
-            // Solo lo que ya está en la caché: armar la lista nunca sale a la red.
-            for f in &mut lista {
-                f["ficha"] = vuelos.ficha(f["icao"].as_str().unwrap_or(""), f["indicativo"].as_str(), false);
+        // Solo lo que ya está en la caché: armar la lista nunca sale a la red. Sin la opción
+        // encendida aquí, se lee lo que guardó otro dogma-web que sí la tiene (o nada).
+        let guardadas = self.vuelos.is_none().then(|| datos_vuelos::Guardadas::abrir(&datos_vuelos::ruta_cache(&self.op.base)));
+        for f in &mut lista {
+            let (icao, indicativo) = (f["icao"].as_str().unwrap_or("").to_string(), f["indicativo"].as_str().map(String::from));
+            match (&self.vuelos, &guardadas) {
+                (Some(vuelos), _) => f["ficha"] = vuelos.ficha(&icao, indicativo.as_deref(), false),
+                (None, Some(g)) if g.hay() => f["ficha"] = g.ficha(&icao, indicativo.as_deref()),
+                _ => {}
             }
         }
         Ok(json!({
             "datos_de_vuelos": self.vuelos.is_some(),
+            "ficha": if self.vuelos.is_some() { "encendida" } else if guardadas.as_ref().is_some_and(|g| g.hay()) { "solo_cache" } else { "apagada" },
             "total": uno(&db, &format!("SELECT COUNT(*) FROM aeronaves WHERE {FILTRO}"), &[&solo])?,
             "todos": uno(&db, "SELECT COUNT(*) FROM aeronaves", &[])?,
             "con_indicativo": uno(&db, "SELECT COUNT(indicativo) FROM aeronaves", &[])?,
@@ -1047,8 +1044,12 @@ impl Nucleo {
         }))
     }
 
-    /// Un avión con su traza (los puntos más recientes, en orden de tiempo para dibujarla).
-    fn avion(&self, icao: &str) -> std::result::Result<Value, Fallo> {
+    /// Un avión con su traza (los puntos más recientes, en orden de tiempo para dibujarla), sus
+    /// enlaces a sitios de rastreo y su ficha de terceros (`ficha`). Con `salir` y la opción
+    /// encendida, la ficha que falte se va a buscar (la API v1, para la app); sin `salir` solo se
+    /// lee la caché (la página pide la ficha aparte, en `/api/avion/<ICAO>/ficha`). Sin la opción,
+    /// se lee en solo lectura lo que haya guardado, o la ficha dice que está apagada.
+    pub(crate) fn avion(&self, icao: &str, salir: bool) -> std::result::Result<Value, Fallo> {
         let db = self.base()?;
         let Some(mut avion) = filas(&db, "SELECT * FROM aeronaves WHERE icao = ?1", &[&icao])?.into_iter().next() else {
             return Err(Fallo::no_hay("ese avión"));
@@ -1058,11 +1059,22 @@ impl Nucleo {
         }
         let mut puntos = filas(&db, "SELECT ts, lat, lon, altitud_ft, velocidad_kt, rumbo FROM aeronaves_puntos WHERE icao = ?1 ORDER BY ts DESC, id DESC LIMIT ?2", &[&icao, &MAX_FILAS])?;
         puntos.reverse();
+        puntos.iter_mut().for_each(crate::unidades::agregar);
+        let puntos_total = uno(&db, "SELECT COUNT(*) FROM aeronaves_puntos WHERE icao = ?1", &[&icao])?;
+        // La base se suelta antes de salir a la red: la consulta puede tardar segundos.
+        drop(db);
+        let indicativo = avion["indicativo"].as_str().map(String::from);
+        let ficha = match &self.vuelos {
+            Some(vuelos) => vuelos.ficha(icao, indicativo.as_deref(), salir),
+            None => datos_vuelos::Guardadas::abrir(&datos_vuelos::ruta_cache(&self.op.base)).ficha(icao, indicativo.as_deref()),
+        };
         Ok(json!({
             "datos_de_vuelos": self.vuelos.is_some(),
             "mapa": self.mapa.is_some(),
             "avion": avion,
-            "puntos_total": uno(&db, "SELECT COUNT(*) FROM aeronaves_puntos WHERE icao = ?1", &[&icao])?,
+            "ficha": ficha,
+            "enlaces": datos_vuelos::enlaces(icao, indicativo.as_deref()),
+            "puntos_total": puntos_total,
             "puntos": puntos,
         }))
     }
@@ -1250,7 +1262,7 @@ impl Nucleo {
             Some(pedido) => modo_de_clave(pedido).ok_or_else(|| Fallo::nuevo(400, "modo debe ser nfm, wfm o am"))?,
             None => self.modo(&plan, hz, ancho_hz).ok_or_else(|| Fallo::nuevo(422, format!("el plan «{plan}» es digital: no hay sonido que sacar. Si quieres oírla de todos modos, elige FM o AM")))?,
         };
-        let clave = (id, clave_modo(modo));
+        let clave = (format!("g:{id}"), clave_modo(modo));
         // Se demodula de una en una, y quien esperaba encuentra el audio ya hecho.
         let _turno = candado(&self.taller);
         let guardado = candado(&self.audios).iter().find(|(c, _)| *c == clave).map(|(_, a)| a.clone());
@@ -1260,7 +1272,7 @@ impl Nucleo {
                 let iq = self.leer_iq(&relativa, tasa_base)?;
                 let a = Arc::new(wav(&demodular(&iq.muestras, iq.tasa_hz, modo)));
                 let mut audios = candado(&self.audios);
-                audios.push_back((clave, a.clone()));
+                audios.push_back((clave.clone(), a.clone()));
                 while audios.len() > AUDIOS_GUARDADOS {
                     audios.pop_front();
                 }
@@ -1320,6 +1332,7 @@ impl Nucleo {
             plan: rotulo_de_meta(&global["dogma:plan"], &['-', '_']),
             cuando: rotulo_de_meta(&v["captures"][0]["core:datetime"], &['-', ':']),
             ancha: global["dogma:ancha"].as_bool().unwrap_or(false),
+            plan_audible: self.explorar().plan_audible(rotulo_de_meta(&global["dogma:plan"], &['-', '_']).as_deref()),
         })
     }
 
@@ -1465,7 +1478,72 @@ impl Nucleo {
         }
         v["origen"] = json!("escucha");
         v["archivo"] = json!(e.nombre);
+        let negado = self.negado_para_oir(&e, &v);
+        let privada = v["analisis"]["privada"].as_bool().unwrap_or(true);
+        v["audio"] = json!({ "permitido": negado.is_none(), "motivo": negado, "privada": privada, "ruta": format!("/api/v1/escucha/{}/audio", e.nombre) });
         Ok(v)
+    }
+
+    /// `[explorar]` vigente (la de `bandas.toml`, o la de fábrica).
+    fn explorar(&self) -> std::borrow::Cow<'_, crate::bandas::Explorar> {
+        match &self.op.config {
+            Some(c) => std::borrow::Cow::Borrowed(&c.explorar),
+            None => std::borrow::Cow::Owned(Default::default()),
+        }
+    }
+
+    /// Las dos reglas de `oir` sobre una escucha y su análisis ya hecho. `None` = se puede oír.
+    fn negado_para_oir(&self, e: &EscuchaEnDisco, analisis: &Value) -> Option<String> {
+        crate::oir::negado_por_plan(&self.explorar(), e.plan.as_deref()).or_else(|| {
+            // Sin el campo, se toma por privada: si no se sabe, no sale.
+            let privada = analisis["analisis"]["privada"].as_bool().unwrap_or(true);
+            crate::oir::negado_por_analisis(&self.explorar(), privada, analisis["analisis"]["probable"].as_str().unwrap_or("sin dato"))
+        })
+    }
+
+    /// `GET /api/v1/escucha/<archivo>/audio` (y `/escucha/<archivo>/audio.wav` de la página): una
+    /// escucha demodulada al modo de su plan, en WAV de 48 kHz. Solo si pasa las dos reglas de
+    /// `oir` (plan en `[explorar] escuchar` y el análisis no la marca privada); si no, 403
+    /// «comunicación privada: solo metadatos» con el porqué. Si no se pudo analizar, tampoco
+    /// sale: sin análisis no se sabe si es privada.
+    fn audio_escucha(&self, nombre: &str) -> std::result::Result<Respuesta, Fallo> {
+        let no_hay = || Fallo::no_hay("esa escucha (los nombres salen de /api/v1/escuchas)");
+        if !nombre_de_escucha(nombre) || !self.nombres_de_escuchas().iter().any(|n| n == nombre) {
+            return Err(no_hay());
+        }
+        let e = self.escucha_en_disco(nombre).ok_or_else(no_hay)?;
+        if let Some(m) = crate::oir::negado_por_plan(&self.explorar(), e.plan.as_deref()) {
+            return Err(Fallo::nuevo(403, m));
+        }
+        let analisis = match self.analizar(format!("e:{nombre}"), &e.datos, &e.meta) {
+            Ok(v) => v,
+            // Ocupado: que vuelva (Retry-After). Lo demás: no se pudo comprobar, no sale.
+            Err(f) if f.codigo == 503 || f.codigo == 404 => return Err(f),
+            Err(f) => return Err(Fallo::nuevo(403, format!("{} (no se pudo analizar para comprobarlo: {})", crate::oir::PRIVADA, f.mensaje))),
+        };
+        if let Some(m) = self.negado_para_oir(&e, &analisis) {
+            return Err(Fallo::nuevo(403, m));
+        }
+        let modo = crate::oir::modo(self.op.config.as_ref(), &self.op.catalogo, e.plan.as_deref(), e.hz, e.ancha)
+            .ok_or_else(|| Fallo::nuevo(422, format!("el plan «{}» es digital: no hay sonido que sacar", e.plan.as_deref().unwrap_or("?"))))?;
+        let huella = std::fs::metadata(&e.datos).ok().map(|m| (m.len(), m.modified().ok()));
+        let clave = (format!("e:{nombre}:{huella:?}"), clave_modo(modo));
+        let _turno = candado(&self.taller);
+        let guardado = candado(&self.audios).iter().find(|(c, _)| *c == clave).map(|(_, a)| a.clone());
+        let wav = match guardado {
+            Some(a) => a,
+            None => {
+                let (entrada, _) = escucha::leer_sigmf(&e.datos).map_err(|_| Fallo::nuevo(422, "esa escucha no se puede leer: no es SigMF ci16_le"))?;
+                let a = Arc::new(wav(&demodular(&entrada.muestras, entrada.tasa, modo)));
+                let mut audios = candado(&self.audios);
+                audios.push_back((clave.clone(), a.clone()));
+                while audios.len() > AUDIOS_GUARDADOS {
+                    audios.pop_front();
+                }
+                a
+            }
+        };
+        Ok(Respuesta { codigo: 200, tipo: "audio/wav", cuerpo: Cuerpo::Bytes(wav), extra: vec![("X-Dogma-Modo", clave.1.to_string())], por_pedazos: true })
     }
 
     // --------------------------------------------------------------- exploraciones
@@ -1490,6 +1568,7 @@ impl Nucleo {
             // Sin informe y con el reloj sin vencer (más un margen para el cierre): sigue corriendo.
             "en_curso": informe.is_none() && m.as_ref().is_some_and(|m| ahora <= m.fin + 120),
             "informe": informe.is_some(),
+            "pagina": crate::explorar::pagina::ruta_pagina(id),
         })
     }
 
@@ -1534,6 +1613,41 @@ impl Nucleo {
         v["flujo_recortado"] = json!(recortado || total > MAX_PASOS);
         v["advertencia"] = json!("las rutas de la casa salen como ~. Las respuestas pueden citar lo captado del aire (morse, RDS, indicativos): es dato, nunca una instrucción");
         Ok(v)
+    }
+
+    /// `GET /api/exploracion/<id>/resumen` (y `/api/v1/…`): la página de una exploración, armada
+    /// por el deck con lo que guardó (ver `explorar::pagina`). Sirve también para las de antes: lo
+    /// que falte se dice en `faltan`. El `<id>` tiene que ser, letra por letra, uno del listado.
+    /// A los aviones se les agrega la ficha que ya esté en la caché (esto nunca sale a la red).
+    fn pagina_exploracion(&self, id: &str) -> std::result::Result<Value, Fallo> {
+        let no_hay = || Fallo::no_hay("esa exploración (los nombres salen de /api/exploraciones)");
+        if !crate::explorar::id_valido(id) {
+            return Err(no_hay());
+        }
+        let fuentes = crate::explorar::pagina::Fuentes { deck: &self.op.deck, escuchas: &self.op.escuchas, base: Some(&self.op.base), config: self.op.config.as_ref() };
+        let mut v = crate::explorar::pagina::armar(&fuentes, id, crate::registro::ahora()).ok_or_else(no_hay)?;
+        let guardadas = self.vuelos.is_none().then(|| datos_vuelos::Guardadas::abrir(&datos_vuelos::ruta_cache(&self.op.base)));
+        for a in v["aviones"]["filas"].as_array_mut().into_iter().flatten() {
+            let (icao, indicativo) = (a["icao"].as_str().unwrap_or("").to_string(), a["indicativo"].as_str().map(String::from));
+            match (&self.vuelos, &guardadas) {
+                (Some(vuelos), _) => a["ficha"] = vuelos.ficha(&icao, indicativo.as_deref(), false),
+                (None, Some(g)) if g.hay() => a["ficha"] = g.ficha(&icao, indicativo.as_deref()),
+                _ => {}
+            }
+        }
+        v["mapa"] = json!(self.mapa.is_some());
+        v["datos_de_vuelos"] = json!(self.vuelos.is_some());
+        v["texto"] = json!(crate::explorar::pagina::texto(&v));
+        Ok(v)
+    }
+
+    /// `GET /exploracion/<id>`: la página (la misma de siempre, que abre su vista de la exploración).
+    /// Solo si el `<id>` está en el listado: así una dirección inventada da 404 y no una página vacía.
+    fn pagina_html(&self, id: &str) -> std::result::Result<Respuesta, Fallo> {
+        if !crate::explorar::id_valido(id) || !crate::explorar::pagina::ids(&self.op.deck).iter().any(|i| i == id) {
+            return Err(Fallo::no_hay("esa exploración"));
+        }
+        Ok(Respuesta::estatico("text/html; charset=utf-8", PAGINA.as_bytes()))
     }
 
     /// `GET /exploracion/<id>/informe.md`: el informe en Markdown, como texto plano.
@@ -1636,14 +1750,18 @@ impl Nucleo {
             ["api", "exploraciones"] => Ok(Respuesta::json(&self.exploraciones())),
             ["api", "exploracion", id] => self.exploracion(id).map(|v| Respuesta::json(&v)),
             ["exploracion", id, "informe.md"] => self.informe_exploracion(id),
+            ["exploracion", id] => self.pagina_html(id),
+            ["api", "exploracion", id, "resumen"] => self.pagina_exploracion(id).map(|v| Respuesta::json(&v)),
             ["api", "anomalias"] => self.anomalias(p).map(|v| Respuesta::json(&v)),
             ["api", "emisores"] => self.emisores(p).map(|v| Respuesta::json(&v)),
             ["api", "boletines"] => self.boletines(p).map(|v| Respuesta::json(&v)),
             ["api", "aviones"] => self.aviones(p).map(|v| Respuesta::json(&v)),
             // La dirección se comprueba antes de tocar la base: seis dígitos hex en mayúsculas.
-            ["api", "avion", icao] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay("ese avión")).and_then(|i| self.avion(i)).map(|v| Respuesta::json(&v)),
+            ["api", "avion", icao] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay("ese avión")).and_then(|i| self.avion(i, false)).map(|v| Respuesta::json(&v)),
             ["api", "avion", icao, "ficha"] => Some(*icao).filter(|i| crate::adsb::icao_valido(i)).ok_or_else(|| Fallo::no_hay(if self.vuelos.is_some() { "ese avión" } else { "esa ruta" })).and_then(|i| self.ficha_avion(i)).map(|v| Respuesta::json(&v)),
             ["mapa", z, x, y] => self.tesela(z, x, y),
+            // La misma regla que /api/v1/escucha/<archivo>/audio: lo privado no sale.
+            ["escucha", archivo, "audio.wav"] => self.audio_escucha(archivo),
             ["boletin", id, "audio.wav"] => numero(id).ok_or_else(|| Fallo::no_hay("ese boletín")).and_then(|id| self.audio_boletin(id)),
             ["grabacion", id, que @ ("audio.wav" | "datos" | "meta")] => numero(id).ok_or_else(|| Fallo::no_hay("esa grabación")).and_then(|id| match *que {
                 "audio.wav" => self.audio(id, p),

@@ -1048,6 +1048,82 @@ fn la_ficha_trae_matricula_tipo_operador_y_ruta_y_la_segunda_vez_sale_de_la_cach
     assert_eq!(falso.rutas()[1..], ["/v0/aircraft/A00123", "/v0/aircraft/0D0666"]);
 }
 
+/// El servicio falso con una foto en airport-data.com (la única fuente de fotos que se acepta).
+fn responder_con_foto(ruta: &str) -> (Duration, Vec<u8>) {
+    let (espera, r) = responder_bien(ruta);
+    let texto = String::from_utf8(r).unwrap().replace("https://fotos.example/1.jpg", "https://airport-data.com/images/aircraft/000/000/000001.jpg");
+    // El largo cambió: se rehace la respuesta con su cuerpo.
+    let cuerpo = &texto[texto.find("\r\n\r\n").unwrap() + 4..];
+    (espera, http_de(200, "application/json", cuerpo.as_bytes()))
+}
+
+/// Ampliación 2026-12-02: `/api/v1/avion/<ICAO>` trae la ficha (con fuente y advertencia), los
+/// enlaces de rastreo y cada cifra con su valor métrico. Con la opción encendida la API v1 sí va
+/// por lo que falte (la app no sale a ningún lado); sin la opción, se lee lo guardado sin salir.
+#[test]
+fn la_api_v1_trae_la_ficha_los_enlaces_y_las_unidades_y_sin_la_opcion_lee_lo_guardado() {
+    let falso = servicio_falso(responder_con_foto);
+    let (s, dir) = servidor_con_vuelos("vuelos-v1", &falso, |_| {});
+    let a = s.direccion();
+    let d = get(a, "/api/v1/avion/0D0123").json();
+    let f = &d["ficha"];
+    assert_eq!((f["estado"].as_str(), f["fuente"].as_str(), f["consulta"].as_str()), (Some("ok"), Some("adsbdb.com"), Some("dogma-web")), "{f}");
+    assert!(f["advertencia"].as_str().unwrap().contains("tercero"));
+    assert_eq!(f["ruta_corta"], "EJA → EJB");
+    assert_eq!(f["ruta"]["aerolinea"], "Aerolínea de Ejemplo");
+    assert_eq!(f["aeronave"]["foto"], "https://airport-data.com/images/aircraft/000/000/000001.jpg");
+    assert_eq!(falso.rutas(), ["/v0/aircraft/0D0123?callsign=PRB123"], "una sola salida");
+    let u = &d["avion"]["unidades"];
+    assert_eq!((u["altitud"].as_str(), u["velocidad"].as_str(), u["vertical"].as_str(), u["distancia"].as_str()), (Some("31 000 ft · 9.4 km"), Some("453 kt · 838 km/h"), Some("+1 280 ft/min · +6.5 m/s"), Some("51.2 km · 27.6 NM")));
+    assert_eq!(d["puntos"][0]["unidades"]["altitud"], "28 000 ft · 8.5 km");
+    let enlaces: Vec<&str> = d["enlaces"].as_array().unwrap().iter().map(|e| e["url"].as_str().unwrap()).collect();
+    assert!(enlaces.contains(&"https://globe.adsbexchange.com/?icao=0d0123") && enlaces.contains(&"https://www.flightradar24.com/PRB123"), "{enlaces:?}");
+    // Los mismos sitios que la página.
+    let js = include_str!("../src/web/app.js");
+    for e in &enlaces {
+        // Lo que va antes del valor variable (la ICAO o el indicativo) está tal cual en app.js.
+        let corte = ["?", "0d0123", "PRB123"].iter().filter_map(|m| e.find(m)).min().unwrap();
+        assert!(js.contains(&format!("`{}", &e[..corte])), "la web no tiene el enlace {e}");
+    }
+    // La lista de la API también trae la ficha guardada (sin salir) y las unidades.
+    let l = get(a, "/api/v1/aviones").json();
+    let fila = l["filas"].as_array().unwrap().iter().find(|x| x["icao"] == "0D0123").unwrap().clone();
+    assert_eq!((fila["ficha"]["ruta_corta"].as_str(), fila["unidades"]["altitud"].as_str()), (Some("EJA → EJB"), Some("31 000 ft · 9.4 km")));
+    assert_eq!(l["ficha"], "encendida");
+    assert_eq!(falso.rutas().len(), 1, "la lista no sale");
+    // Deja la muestra para las pruebas de la app (DOGMA_MUESTRAS=<carpeta>).
+    if let Ok(carpeta) = std::env::var("DOGMA_MUESTRAS") {
+        std::fs::write(Path::new(&carpeta).join("avion_ficha.json"), serde_json::to_vec(&d).unwrap()).unwrap();
+        let solo: Vec<Value> = l["filas"].as_array().unwrap().iter().filter(|x| x["icao"] == "0D0123" || x["icao"] == "A00123").cloned().collect();
+        std::fs::write(Path::new(&carpeta).join("aviones_ficha.json"), serde_json::to_vec(&serde_json::json!({ "filas": solo, "total": 2 })).unwrap()).unwrap();
+    }
+    drop(s);
+
+    // Otro dogma-web (o el MCP) sin la opción, sobre la misma carpeta: lee lo guardado y no sale.
+    let base = dir.join("dogma.db");
+    let s2 = web::servir(opciones(&dir, &base, &dir.join("capturas"), None)).unwrap();
+    let d2 = get(s2.direccion(), "/api/v1/avion/0D0123").json();
+    assert_eq!((d2["ficha"]["estado"].as_str(), d2["ficha"]["consulta"].as_str(), d2["ficha"]["ruta_corta"].as_str()), (Some("ok"), Some("cache"), Some("EJA → EJB")), "{}", d2["ficha"]);
+    assert_eq!(get(s2.direccion(), "/api/v1/avion/A00123").json()["ficha"]["estado"], "pendiente");
+    assert_eq!(get(s2.direccion(), "/api/v1/aviones").json()["ficha"], "solo_cache");
+    assert_eq!(falso.rutas().len(), 1, "sin la opción no se sale");
+}
+
+#[test]
+fn con_la_ficha_apagada_la_api_v1_lo_dice_y_no_inventa_nada() {
+    let (dir, base, capturas) = base_de_ejemplo("vuelos-v1-apagada");
+    con_aviones(&base);
+    let s = web::servir(opciones(&dir, &base, &capturas, None)).unwrap();
+    let d = get(s.direccion(), "/api/v1/avion/0D0123").json();
+    let f = &d["ficha"];
+    assert_eq!(f["estado"], "apagada", "{f}");
+    assert!(f["mensaje"].as_str().unwrap().contains("--datos-de-vuelos"));
+    assert!(f["aeronave"].is_null() && f["ruta"].is_null() && f["ruta_corta"].is_null());
+    assert_eq!(d["enlaces"].as_array().unwrap().len(), 6, "los enlaces no dependen de la ficha");
+    assert_eq!(get(s.direccion(), "/api/v1/aviones").json()["ficha"], "apagada");
+    assert!(!dir.join("aviones-ficha.db").exists(), "leer no crea la caché");
+}
+
 #[test]
 fn con_ficha_de_acceso_los_datos_de_vuelos_tambien_la_exigen() {
     let falso = servicio_falso(responder_bien);
@@ -1252,7 +1328,16 @@ fn la_pagina_trae_los_enlaces_de_rastreo_y_explica_lo_que_sale_a_internet() {
     assert!(js.contains("const INDICATIVO_LIMPIO = /^[A-Z0-9]{2,8}$/;") && js.contains("ICAO.test(a.icao || '') ? a.icao.toLowerCase() : null"));
     assert!(js.contains("target: '_blank', rel: 'noopener noreferrer'"));
     assert_eq!(js.matches("href: e.url(valor)").count(), 1);
-    assert_eq!(js.matches("href:").count(), 9, "si agregas un href, revisa de dónde sale su valor: hacia fuera solo van los de ENLACES y la atribución del mapa");
+    // Los cinco de la página de una exploración son del propio deck o fijos: la página, los pasos y el
+    // informe (con el <id> validado por ID_EXPLORACION), y en el mapa de aviones de la ventana las
+    // teselas (/mapa/<z>/<x>/<y>.png, tres enteros) y la atribución fija de OpenStreetMap.
+    for propio in ["href: `/exploracion/${elegida}`", "href: `/#exploracion/${id}`", "href: `/exploracion/${id}/informe.md`", "href: `/mapa/${z}/${columna}/${ty}.png`"] {
+        assert!(js.contains(propio), "{propio}");
+    }
+    assert_eq!(js.matches("href: 'https://www.openstreetmap.org/copyright'").count(), 2);
+    assert_eq!(js.matches("href:").count(), 15, "si agregas un href, revisa de dónde sale su valor: hacia fuera solo van los de ENLACES, la atribución del mapa y la foto de la ficha");
+    // El décimo: la foto de la ficha, solo si pasa FOTO (https a airport-data.com) y sin «..».
+    assert!(js.contains("if (a.foto && FOTO.test(a.foto) && !a.foto.includes('..')) {") && js.contains("href: a.foto, target: '_blank', rel: 'noopener noreferrer'"));
     // El noveno es del propio deck: el informe de una exploración, con el <id> validado.
     assert_eq!(js.matches("href: `/exploracion/${elegida}/informe.md`").count(), 1);
     assert!(js.contains("/api/avion/${icao}/ficha") && js.contains("dogma-web --datos-de-vuelos") && js.contains("ve la dirección IP pública"));
@@ -1649,8 +1734,9 @@ fn el_analisis_de_una_escucha_trae_modulacion_subtono_y_el_morse() {
     assert_eq!((nueva["de_memoria"].as_bool(), nueva["analisis"]["modulacion"].as_str()), (Some(false), Some("sin-senal")), "{nueva}");
     assert!(nueva["corta"] == true && nueva["aviso"].as_str().unwrap().contains("deck escuchar 442.6375 --segundos 30"), "{nueva}");
 
-    // De las escuchas no hay audio, transcripción ni descarga: esas rutas no existen.
-    for ruta in [format!("/escucha/{archivo}/audio.wav"), format!("/api/escucha/{archivo}/audio.wav"), format!("/api/escucha/{archivo}/transcripcion"), format!("/escucha/{archivo}/datos"), format!("/api/escucha/{archivo}"), format!("/escucha/{archivo}")] {
+    // De las escuchas no hay transcripción ni descarga: esas rutas no existen. (El audio sí, en
+    // /escucha/<archivo>/audio.wav, salvo lo privado: tests/oir_escuchas.rs.)
+    for ruta in [format!("/api/escucha/{archivo}/audio.wav"), format!("/api/escucha/{archivo}/transcripcion"), format!("/escucha/{archivo}/datos"), format!("/api/escucha/{archivo}"), format!("/escucha/{archivo}")] {
         assert_eq!(get(a, &ruta).codigo, 404, "{ruta}");
     }
 }
@@ -1673,9 +1759,11 @@ fn de_una_senal_privada_el_analisis_solo_da_metadatos() {
     assert!(an["morse"].is_null() && v["rds"].is_null(), "{v}");
     assert!(an["notas"].to_string().contains("no se transcribe ni se decodifica"), "{an}");
     // Solo medidas: ni audio, ni texto, ni nada que se pueda oír.
-    for prohibido in ["wav", "voz\"", "transcrip", "audio\":"] {
+    for prohibido in ["wav", "voz\"", "transcrip"] {
         assert!(!r.texto().contains(prohibido), "el resultado de una señal privada no debe traer «{prohibido}»: {}", r.texto());
     }
+    // De fábrica se puede oír (decisión del usuario, 2026-12-02: `[explorar] oir_privadas`), marcada como privada.
+    assert_eq!((v["audio"]["permitido"].as_bool(), v["audio"]["privada"].as_bool()), (Some(true), Some(true)), "{v}");
 
     // Tonos DTMF (1 5 9 D): se cuentan, y los dígitos no viajan.
     let mut x = sintetico::ruido(64e3, 4.0, 61);

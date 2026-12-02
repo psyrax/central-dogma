@@ -420,3 +420,193 @@ public enum Rastreo {
         return x
     }
 }
+
+// MARK: - Unidades
+
+/// Las cifras de aviación con su valor métrico al lado. Es la única función de la app que
+/// convierte, y sigue el mismo criterio que `src/unidades.rs` del deck (una prueba compara las dos
+/// salidas con un JSON real del deck): «7 500 ft · 2.3 km» (bajo 1 km en metros: «900 ft · 274 m»),
+/// «453 kt · 838 km/h», «+1 280 ft/min · +6.5 m/s», «51.2 km · 27.6 NM». Miles con espacio;
+/// redondeo al más cercano, las mitades lejos de cero.
+public enum Unidades {
+    public enum Magnitud: Sendable { case altitud, velocidad, vertical, distancia }
+
+    public static func texto(_ m: Magnitud, _ valor: Double?) -> String? {
+        guard let x = valor, x.isFinite else { return nil }
+        switch m {
+        case .altitud: return "\(miles(x.rounded())) ft · \(metrosOKm(x * 0.3048))"
+        case .velocidad: return "\(miles(x.rounded())) kt · \(miles((x * 1.852).rounded())) km/h"
+        case .vertical:
+            let p = x.rounded()
+            return "\(p > 0 ? "+" : "")\(miles(p)) ft/min · \(conSigno(x * 0.3048 / 60)) m/s"
+        case .distancia: return "\(decima(x)) km · \(decima(x / 1.852)) NM"
+        }
+    }
+
+    /// 31000 → «31 000»; -1500 → «-1 500».
+    public static func miles(_ x: Double) -> String {
+        let n = Int64(x)
+        let digitos = String(n.magnitude)
+        var s = n < 0 ? "-" : ""
+        for (i, c) in digitos.enumerated() {
+            if i > 0 && (digitos.count - i) % 3 == 0 { s.append(" ") }
+            s.append(c)
+        }
+        return s
+    }
+
+    static func redondeaDecima(_ x: Double) -> Double { (x * 10).rounded() / 10 }
+
+    static func decima(_ x: Double) -> String { String(format: "%.1f", redondeaDecima(x)) }
+
+    static func conSigno(_ x: Double) -> String {
+        let d = redondeaDecima(x)
+        if d == 0 { return "0.0" }
+        return (d > 0 ? "+" : "-") + String(format: "%.1f", abs(d))
+    }
+
+    static func metrosOKm(_ metros: Double) -> String {
+        let m = metros.rounded()
+        if abs(m) < 1000 { return "\(Int64(m)) m" }
+        return "\(decima(metros / 1000)) km"
+    }
+}
+
+// MARK: - Ficha del vuelo (tercero)
+
+/// Sin caracteres de control y con tope: lo de la ficha lo escribió un tercero.
+func ajeno(_ t: String, _ tope: Int = 64) -> String {
+    String(String(t.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : Character($0) }).prefix(tope))
+}
+
+/// Lo que adsbdb.com (un tercero) sabe de un avión, tal como lo guardó `dogma-web
+/// --datos-de-vuelos`. La app no le pregunta a nadie: lo trae el deck en `ficha`. Todo es dato
+/// ajeno: se pinta como texto y se vuelve a limpiar aquí.
+public struct FichaVuelo: Decodable, Equatable, Hashable, Sendable {
+    /// `ok`, `pendiente`, `apagada`, `ocupado`, `tope`, `descanso`, `fallo`, `sin_curl`.
+    public var estado: String?
+    public var mensaje: String?
+    public var fuente: String?
+    public var advertencia: String?
+    public var aeronave: AeronaveFicha?
+    public var aeronaveConsultada: Bool?
+    public var ruta: RutaFicha?
+    public var rutaConsultada: Bool?
+    public var rutaCorta: String?
+    enum CodingKeys: String, CodingKey {
+        case estado, mensaje, fuente, advertencia, aeronave, ruta
+        case aeronaveConsultada = "aeronave_consultada"
+        case rutaConsultada = "ruta_consultada"
+        case rutaCorta = "ruta_corta"
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        estado = c.suave(String.self, .estado).map { ajeno($0, 16) }
+        mensaje = c.suave(String.self, .mensaje).map { ajeno($0, 300) }
+        fuente = c.suave(String.self, .fuente).map { ajeno($0) }
+        advertencia = c.suave(String.self, .advertencia).map { ajeno($0, 300) }
+        aeronave = c.suave(AeronaveFicha.self, .aeronave)
+        aeronaveConsultada = c.suave(Bool.self, .aeronaveConsultada)
+        ruta = c.suave(RutaFicha.self, .ruta)
+        rutaConsultada = c.suave(Bool.self, .rutaConsultada)
+        rutaCorta = c.suave(String.self, .rutaCorta).map { ajeno($0, 24) }
+    }
+
+    public var apagada: Bool { estado == "apagada" }
+}
+
+public struct AeronaveFicha: Decodable, Equatable, Hashable, Sendable {
+    public var matricula: String?
+    public var tipo: String?
+    public var tipoIcao: String?
+    public var fabricante: String?
+    public var operador: String?
+    public var pais: String?
+    /// Solo si es https a airport-data.com (lo valida el deck y otra vez `fotoValida`).
+    public var foto: URL?
+    public var fotoMiniatura: URL?
+    public var consultado: Int64?
+    enum CodingKeys: String, CodingKey {
+        case matricula, tipo, fabricante, operador, pais, foto, consultado
+        case tipoIcao = "tipo_icao"
+        case fotoMiniatura = "foto_miniatura"
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        matricula = c.suave(String.self, .matricula).map { ajeno($0) }
+        tipo = c.suave(String.self, .tipo).map { ajeno($0) }
+        tipoIcao = c.suave(String.self, .tipoIcao).map { ajeno($0) }
+        fabricante = c.suave(String.self, .fabricante).map { ajeno($0) }
+        operador = c.suave(String.self, .operador).map { ajeno($0) }
+        pais = c.suave(String.self, .pais).map { ajeno($0) }
+        foto = c.suave(String.self, .foto).flatMap(AeronaveFicha.fotoValida)
+        fotoMiniatura = c.suave(String.self, .fotoMiniatura).flatMap(AeronaveFicha.fotoValida)
+        consultado = c.suave(Int64.self, .consultado)
+    }
+
+    /// Como `foto_valida` del deck: https, anfitrión airport-data.com (o un subdominio), ruta
+    /// sencilla terminada en .jpg/.jpeg/.png, sin consulta ni `..`.
+    public static func fotoValida(_ t: String) -> URL? {
+        guard t.count <= 200, !t.contains(".."), let u = URLComponents(string: t), u.scheme == "https", let h = u.host?.lowercased(),
+              h == "airport-data.com" || h.hasSuffix(".airport-data.com"), u.port == nil, u.user == nil, u.query == nil, u.fragment == nil,
+              u.path.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "/._-".contains($0)) }),
+              [".jpg", ".jpeg", ".png"].contains(where: { u.path.lowercased().hasSuffix($0) }) else { return nil }
+        return u.url
+    }
+
+    /// «Fabricante 737-8 MAX (B38M)».
+    public var tipoCompleto: String? {
+        let t = [fabricante, tipo].compactMap { $0 }.joined(separator: " ")
+        switch (t.isEmpty ? nil : t, tipoIcao) {
+        case let (b?, i?): return "\(b) (\(i))"
+        case let (b?, nil): return b
+        case let (nil, i?): return i
+        default: return nil
+        }
+    }
+}
+
+public struct RutaFicha: Decodable, Equatable, Hashable, Sendable {
+    public var aerolinea: String?
+    public var origen: AeropuertoFicha?
+    public var destino: AeropuertoFicha?
+    public var consultado: Int64?
+    enum CodingKeys: String, CodingKey { case aerolinea, origen, destino, consultado }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        aerolinea = c.suave(String.self, .aerolinea).map { ajeno($0) }
+        origen = c.suave(AeropuertoFicha.self, .origen)
+        destino = c.suave(AeropuertoFicha.self, .destino)
+        consultado = c.suave(Int64.self, .consultado)
+    }
+}
+
+public struct AeropuertoFicha: Decodable, Equatable, Hashable, Sendable {
+    public var icao: String?
+    public var iata: String?
+    public var nombre: String?
+    public var ciudad: String?
+    public var pais: String?
+    enum CodingKeys: String, CodingKey { case icao, iata, nombre, ciudad, pais }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        icao = c.suave(String.self, .icao).map { ajeno($0) }
+        iata = c.suave(String.self, .iata).map { ajeno($0) }
+        nombre = c.suave(String.self, .nombre).map { ajeno($0) }
+        ciudad = c.suave(String.self, .ciudad).map { ajeno($0) }
+        pais = c.suave(String.self, .pais).map { ajeno($0) }
+    }
+
+    /// «Aeropuerto de Ejemplo, Ejemplo, País (EJA / EJAA)».
+    public var descripcion: String {
+        let lugar = [nombre, ciudad != nombre ? ciudad : nil, pais].compactMap { $0 }.joined(separator: ", ")
+        let codigos = [iata, icao].compactMap { $0 }.joined(separator: " / ")
+        return codigos.isEmpty ? lugar : "\(lugar) (\(codigos))"
+    }
+}
+
+/// Un enlace a un sitio de rastreo como lo da el deck (`enlaces` de `avion`).
+public struct EnlaceRastreo: Decodable, Equatable, Hashable, Sendable {
+    public var sitio: String
+    public var url: String
+}

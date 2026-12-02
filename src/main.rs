@@ -167,6 +167,22 @@ struct Args {
     #[arg(long, value_name = "TASA", num_args = 0..=1, default_missing_value = "48000", conflicts_with = "ctl")]
     ctl_audio: Option<u32>,
 
+    /// Vuelca a la salida estándar una escucha grabada (`deck escuchar`, el modo exploración)
+    /// demodulada al modo de su plan: PCM crudo S16LE mono a 48000 Hz; la cabecera JSON sale por
+    /// stderr. El nombre tiene que ser uno del listado de la carpeta de escuchas. Si el análisis
+    /// la marca privada (radio de dos vías), no sale audio: «comunicación privada: solo
+    /// metadatos». Es lo que abre `dogma-remoto oir` por ssh; no necesita a dogma corriendo.
+    #[arg(long, value_name = "ARCHIVO", conflicts_with_all = ["ctl", "ctl_audio"])]
+    ctl_escucha: Option<String>,
+
+    /// Imprime en JSON la página de una exploración del agente (la misma que arma dogma-web en
+    /// /exploracion/<id>), con su resumen en texto en «texto». Sin id, la más reciente. Lee la
+    /// carpeta del deck, las escuchas y la base (en solo lectura; sin --base, ~/dogma/dogma.db si
+    /// no hay dogma.db aquí). Es lo que pide `dogma-remoto exploracion` por ssh; no necesita a
+    /// dogma corriendo.
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["ctl", "ctl_audio", "ctl_escucha"])]
+    ctl_exploracion: Option<String>,
+
     /// Imprime el estado del dogma que está corriendo, una línea JSON cada vez que cambia o cada
     /// segundo, y atiende órdenes que lleguen por la entrada estándar (una por línea; su respuesta
     /// sale como {"respuesta": …}). Es la conexión de la consola de `dogma-remoto`.
@@ -240,6 +256,43 @@ fn correr() -> Result<()> {
         }
         let mut salida = std::io::stdout().lock();
         return dogma::remoto::volcar_audio(&dogma::control::ruta(), tasa, &mut salida, &mut std::io::stderr());
+    }
+    if let Some(nombre) = &args.ctl_escucha {
+        let cfg = Config::leer(&args.bandas).ok();
+        let catalogo = Catalogo::leer(&args.catalogo).unwrap_or_default();
+        let dir = dogma::explorar::carpeta_escuchas(&cfg.as_ref().map(|c| c.explorar.clone()).unwrap_or_default());
+        let (modo, pcm) = dogma::oir::oir(&dir, nombre, cfg.as_ref(), &catalogo).map_err(|n| anyhow::anyhow!("{}", n.mensaje()))?;
+        eprintln!("{}", serde_json::json!({ "formato": "pcm", "tasa": dogma::audio::TASA_AUDIO, "modo": modo.rotulo(), "segundos": pcm.len() as f64 / dogma::audio::TASA_AUDIO as f64 }));
+        let crudo: Vec<u8> = pcm.iter().flat_map(|m| m.to_le_bytes()).collect();
+        let mut salida = std::io::stdout().lock();
+        // Quien escucha puede cerrar antes de que acabe: no es un error.
+        let _ = std::io::Write::write_all(&mut salida, &crudo).and_then(|_| std::io::Write::flush(&mut salida));
+        return Ok(());
+    }
+    if let Some(id) = &args.ctl_exploracion {
+        use dogma::explorar::{carpeta_deck, carpeta_escuchas, pagina};
+        let cfg = Config::leer(&args.bandas).ok();
+        let deck = carpeta_deck();
+        let escuchas = carpeta_escuchas(&cfg.as_ref().map(|c| c.explorar.clone()).unwrap_or_default());
+        let mut base = PathBuf::from(&args.base);
+        if !base.exists() && args.base == "dogma.db" {
+            if let Some(casa) = std::env::var_os("HOME") {
+                base = PathBuf::from(casa).join("dogma/dogma.db");
+            }
+        }
+        let id = if id.is_empty() { pagina::ids(&deck).into_iter().next().unwrap_or_default() } else { id.clone() };
+        let fuentes = pagina::Fuentes { deck: &deck, escuchas: &escuchas, base: Some(&base), config: cfg.as_ref() };
+        let respuesta = match pagina::armar(&fuentes, &id, dogma::registro::ahora()) {
+            Some(mut v) => {
+                v["texto"] = serde_json::json!(pagina::texto(&v));
+                v["ok"] = serde_json::json!(true);
+                v
+            }
+            None if id.is_empty() => serde_json::json!({ "ok": false, "error": "todavía no hay exploraciones en la carpeta del deck (deck explorar)" }),
+            None => serde_json::json!({ "ok": false, "error": "esa exploración no existe (los nombres son fechas: AAAAMMDD-HHMMSS)" }),
+        };
+        println!("{respuesta}");
+        return Ok(());
     }
     if args.ctl_estado {
         let salida: Arc<Mutex<dyn std::io::Write + Send>> = Arc::new(Mutex::new(std::io::stdout()));

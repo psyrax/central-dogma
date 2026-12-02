@@ -316,6 +316,11 @@ modo = "panel"
 
 [explorar]
 transcribir = ["fm", "alerta"]
+# Planes cuyas escuchas grabadas se pueden OÍR (web, app, dogma-remoto). ["*"] = todos (de fábrica).
+# Sea cual sea la lista, una escucha que el análisis marca privada (radio de dos vías: voz en FM
+# angosta, con o sin subtono) nunca se entrega como audio: de ella solo salen metadatos.
+escuchar = ["*"]
+oir_privadas = true    # decisión del usuario (2026-12-02): las privadas se oyen, con etiqueta; nunca se transcriben
 minutos = 20            # lo que dura si no se dice; el tope es 120
 max_turnos = 150        # tope de órdenes del agente por exploración
 directorio = "~/dogma/escucha"   # las escuchas a pedido (IQ en SigMF)

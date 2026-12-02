@@ -8,9 +8,14 @@
 // y ningún dato del servidor va a parar a un href o a un atributo que se ejecute. La única
 // excepción son los enlaces a sitios de rastreo de vuelos (ENLACES): direcciones https fijas a
 // las que solo se les pega la ICAO o el indicativo después de pasar por su expresión regular, y
-// el enlace al informe de una exploración (/exploracion/<id>/informe.md, del propio deck, con el
-// <id> validado por ID_EXPLORACION: dígitos y guiones).
+// el enlace al informe de una exploración y a su página (/exploracion/<id>/informe.md y
+// /exploracion/<id>, del propio deck, con el <id> validado por ID_EXPLORACION: dígitos y guiones).
 // Las únicas imágenes son las teselas del mapa, del propio deck y con tres enteros calculados aquí.
+// Lo que escribe el agente (narración, respuestas e informe) es Markdown: lo pinta `markdown()`,
+// que arma cada nodo con createElement/textContent (nunca HTML) y deja los enlaces como texto
+// sin seguir. Las escuchas citadas llevan su reproductor: el WAV se baja con fetch (de
+// /escucha/<archivo>/audio.wav, nombre validado por ESCUCHA) y se reproduce desde un blob local;
+// si el deck contesta 403 (comunicación privada) se pinta el candado con el porqué.
 // El botón ANALIZAR pide un análisis de algo que ya está grabado; lo que trae de texto del aire
 // (morse, RDS) entra igual que todo lo demás: por textContent, y rotulado como dato del aire.
 
@@ -115,7 +120,7 @@ function panel(codigo, titulo, ...hijos) {
 
 /** Lista de pares rótulo–valor. Cada par: [rótulo, valor, clase opcional]. */
 function datos(pares) {
-  return el('dl', { clase: 'datos' }, pares.filter(Boolean).map(([rotulo, valor, clase]) => el('div', null, el('dt', { texto: rotulo }), el('dd', { clase, texto: valor == null || valor === '' ? '—' : String(valor) }))));
+  return el('dl', { clase: 'datos' }, pares.filter(Boolean).map(([rotulo, valor, clase]) => el('div', null, el('dt', { texto: rotulo }), (valor instanceof Node ? el('dd', { clase }, valor) : el('dd', { clase, texto: valor == null || valor === '' ? '—' : String(valor) })))));
 }
 
 /**
@@ -273,7 +278,7 @@ function pintarAnalisis(r) {
     el('small', { texto: 'PROBABLEMENTE' }),
     el('b', { texto: a.probable }),
     el('small', { texto: `certeza ${a.certeza}` })));
-  if (a.privada) partes.push(el('p', { clase: 'privada', texto: 'COMUNICACIÓN PRIVADA · SOLO METADATOS' }));
+  if (a.privada) partes.push(el('p', { clase: 'privada', texto: 'COMUNICACIÓN PRIVADA · NO SE TRANSCRIBE NI SE DECODIFICA' }));
   partes.push(datos([
     ['Modulación', r.modulacion, 'ambar'],
     esNumero(a.frecuencia_mhz) && ['Señal en MHz', a.frecuencia_mhz.toFixed(4)],
@@ -714,6 +719,7 @@ const TITULOS = {
   aviones: ['07', 'AVIONES', '航空機'],
   avion: ['07', 'AVIÓN', '航空機'],
   exploracion: ['08', 'EXPLORACIÓN', '探索'],
+  pagina: ['08', 'EXPLORACIÓN', '探索'],
   sistema: ['09', 'SISTEMA', '機体'],
   gps: ['10', 'GPS', '位置'],
   rds: ['11', 'RDS', '放送'],
@@ -1061,10 +1067,12 @@ function vistaAlertas() {
 
 // ---------------------------------------------------------------- aviones (ADS-B)
 
-const pies = (x) => (esNumero(x) ? miles(x) : '');
 const grados = (x) => (esNumero(x) ? `${dos(Math.round(x) % 360).padStart(3, '0')}°` : '');
 const donde = (a) => (esNumero(a.lat) && esNumero(a.lon) ? `${a.lat.toFixed(4)}, ${a.lon.toFixed(4)}` : '');
-const lejos = (a) => (esNumero(a.distancia_km) ? `${a.distancia_km.toFixed(0)} km${esNumero(a.marcacion) ? ` al ${grados(a.marcacion)}` : ''}` : '');
+// Las cifras con sus dos unidades («31 000 ft · 9.4 km»): las arma el deck (src/unidades.rs) y
+// llegan en `unidades`; aquí no se convierte nada.
+const med = (a, clave) => (a && a.unidades && a.unidades[clave]) || '';
+const lejos = (a) => (med(a, 'distancia') ? `${med(a, 'distancia')}${esNumero(a.marcacion) ? ` al ${grados(a.marcacion)}` : ''}` : '');
 const ICAO = /^[0-9A-F]{6}$/;
 
 // Un indicativo solo entra en una dirección si es de letras y dígitos, sin espacios.
@@ -1095,6 +1103,9 @@ function enlacesAvion(a) {
 // internet: el servidor ya validó cada campo y aquí se pintan, como todo, con textContent.
 const aeropuerto = (x) => (x ? x.iata || x.icao || '' : '');
 const rutaCorta = (r) => (r ? `${aeropuerto(r.origen)} → ${aeropuerto(r.destino)}` : '');
+// La foto: solo una dirección https a airport-data.com, ya validada por el deck; va como enlace
+// (la página no carga imágenes de otro origen) y se vuelve a comprobar aquí.
+const FOTO = /^https:\/\/([a-z0-9-]+\.)?airport-data\.com\/[A-Za-z0-9/._-]+\.(jpe?g|png)$/i;
 const lugar = (x) => `${[x.nombre, x.ciudad !== x.nombre && x.ciudad, x.pais].filter(Boolean).join(', ')} (${[x.iata, x.icao].filter(Boolean).join(' / ')})`;
 const deFicha = (a, campo) => (a.ficha && a.ficha.aeronave && a.ficha.aeronave[campo]) || '';
 const COLUMNAS_FICHA = [
@@ -1182,8 +1193,8 @@ function vistaAviones() {
           { t: 'INDICATIVO', v: (a) => a.indicativo, clase: 'fuerte', orden: 'indicativo' },
           ...(r.datos_de_vuelos ? COLUMNAS_FICHA : []),
           { t: 'PAÍS', v: (a) => a.pais || 'sin dato', clase: 'ambar', orden: 'pais' },
-          { t: 'ALTITUD ft', v: (a) => pies(a.altitud_ft), clase: 'num', orden: 'altitud' },
-          { t: 'VEL kt', v: (a) => (esNumero(a.velocidad_kt) ? a.velocidad_kt.toFixed(0) : ''), clase: 'num', sec: true, orden: 'velocidad' },
+          { t: 'ALTITUD', v: (a) => med(a, 'altitud'), clase: 'num', orden: 'altitud' },
+          { t: 'VELOCIDAD', v: (a) => med(a, 'velocidad'), clase: 'num', sec: true, orden: 'velocidad' },
           { t: 'RUMBO', v: (a) => grados(a.rumbo), clase: 'num', sec: true },
           { t: 'CÓDIGO', v: (a) => a.codigo, clase: 'fijo', sec: true },
           { t: 'POSICIÓN', v: donde, clase: 'fijo suave', sec: true },
@@ -1243,6 +1254,9 @@ function fichaAvion(icao) {
         ['Tipo OACI', a.tipo_icao || 'sin dato', a.tipo_icao ? '' : 'tenue'],
         ['Operador o dueño', a.operador || 'sin dato', 'texto'],
         ['País del registro', a.pais || 'sin dato', 'texto']);
+      if (a.foto && FOTO.test(a.foto) && !a.foto.includes('..')) {
+        pares.push(['Foto', el('a', { href: a.foto, target: '_blank', rel: 'noopener noreferrer', texto: 'ABRIR LA FOTO ↗ (airport-data.com)' }), 'texto']);
+      }
     } else if (f.aeronave_consultada) {
       pares.push(['Aeronave', 'el servicio no conoce esta dirección', 'tenue']);
     }
@@ -1258,6 +1272,7 @@ function fichaAvion(icao) {
     const cuando = (a && a.consultado) || (r && r.consultado);
     if (cuando) pares.push(['Consultado', hace(cuando), 'texto']);
     if (pares.length) piezas.push(datos(pares));
+    if (f.advertencia) piezas.push(el('p', { clase: 'nota', texto: `Fuente: ${f.fuente}. Es ${f.advertencia}.` }));
     cuerpo.replaceChildren(...piezas);
   };
   const cargar = async (intento) => {
@@ -1411,15 +1426,15 @@ async function vistaAvion(icao) {
     ['Indicativo', a.indicativo || 'no lo ha difundido', a.indicativo ? 'ambar' : 'tenue'],
     ['País de registro', a.pais || 'sin dato', a.pais ? '' : 'tenue'],
     ['Categoría', a.categoria ? `${a.categoria} · ${a.categoria_nombre}` : 'no la declara', a.categoria ? 'texto' : 'tenue'],
-    ['Altitud', esNumero(a.altitud_ft) ? `${pies(a.altitud_ft)} ft` : 'sin dato', esNumero(a.altitud_ft) ? '' : 'tenue'],
-    ['Altitud mín. y máx.', esNumero(a.altitud_min_ft) ? `${pies(a.altitud_min_ft)} a ${pies(a.altitud_max_ft)} ft` : 'sin dato', esNumero(a.altitud_min_ft) ? 'texto' : 'tenue'],
-    ['Velocidad', esNumero(a.velocidad_kt) ? `${a.velocidad_kt.toFixed(0)} kt` : 'sin dato', esNumero(a.velocidad_kt) ? '' : 'tenue'],
+    ['Altitud', med(a, 'altitud') || 'sin dato', med(a, 'altitud') ? '' : 'tenue'],
+    ['Altitud mín. y máx.', med(a, 'altitud_min') ? `${med(a, 'altitud_min')} a ${med(a, 'altitud_max') || '—'}` : 'sin dato', med(a, 'altitud_min') ? 'texto' : 'tenue'],
+    ['Velocidad', med(a, 'velocidad') || 'sin dato', med(a, 'velocidad') ? '' : 'tenue'],
     ['Rumbo', grados(a.rumbo) || 'sin dato', esNumero(a.rumbo) ? '' : 'tenue'],
-    ['Ascenso o descenso', esNumero(a.vertical_fpm) ? `${a.vertical_fpm > 0 ? '+' : ''}${miles(a.vertical_fpm)} ft/min` : 'sin dato', esNumero(a.vertical_fpm) ? 'texto' : 'tenue'],
+    ['Ascenso o descenso', med(a, 'vertical') || 'sin dato', med(a, 'vertical') ? 'texto' : 'tenue'],
     ['Código de transpondedor', a.codigo || 'sin dato', a.codigo ? '' : 'tenue'],
     ['Última posición', donde(a) ? `${donde(a)} (${hace(a.ts_posicion)})` : 'ninguna confirmada', donde(a) ? 'texto' : 'tenue'],
     ['Desde el deck', lejos(a) || 'sin dato (no había GPS)', lejos(a) ? 'texto' : 'tenue'],
-    esNumero(a.distancia_max_km) && ['Lo más lejos que se le oyó', `${a.distancia_max_km.toFixed(0)} km`, 'texto'],
+    med(a, 'distancia_max') && ['Lo más lejos que se le oyó', med(a, 'distancia_max'), 'texto'],
     ['Tramas válidas', miles(a.veces_visto)],
     ['Posiciones', miles(a.posiciones)],
     ['Primera vez', fecha(a.primera_vez), 'texto'],
@@ -1458,12 +1473,206 @@ async function vistaAvion(icao) {
     piezas.push(panel(codigo(), 'PUNTOS / 位置', tabla([
       { t: 'CUÁNDO', v: (q) => fecha(q.ts), clase: 'fijo' },
       { t: 'POSICIÓN', v: donde, clase: 'fijo suave' },
-      { t: 'ALTITUD ft', v: (q) => pies(q.altitud_ft), clase: 'num' },
-      { t: 'VEL kt', v: (q) => (esNumero(q.velocidad_kt) ? q.velocidad_kt.toFixed(0) : ''), clase: 'num', sec: true },
+      { t: 'ALTITUD', v: (q) => med(q, 'altitud'), clase: 'num' },
+      { t: 'VELOCIDAD', v: (q) => med(q, 'velocidad'), clase: 'num', sec: true },
       { t: 'RUMBO', v: (q) => grados(q.rumbo), clase: 'num', sec: true },
     ], d.puntos.slice(-60).reverse())));
   }
   return piezas;
+}
+
+// ---------------------------------------------------------------- Markdown
+
+/**
+ * Formato en línea → nodos: **negritas**, *cursivas* / _cursivas_, `código` y [texto](dirección).
+ * Los enlaces NO se siguen: queda su texto y la dirección entre paréntesis, como texto.
+ */
+function mdEnLinea(texto) {
+  const nodos = [];
+  const patron = /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|\*([^*\s][^*]*?)\*|(?<![A-Za-z0-9])_([^_\s][^_]*?)_(?![A-Za-z0-9])|\[([^\]]+)\]\(([^)\s]+)\)/g;
+  let desde = 0;
+  let m;
+  while ((m = patron.exec(texto))) {
+    if (m.index > desde) nodos.push(document.createTextNode(texto.slice(desde, m.index)));
+    if (m[2] != null) nodos.push(el('code', { texto: m[2] }));
+    else if (m[3] != null || m[4] != null) nodos.push(el('strong', null, mdEnLinea(m[3] != null ? m[3] : m[4])));
+    else if (m[5] != null || m[6] != null) nodos.push(el('em', null, mdEnLinea(m[5] != null ? m[5] : m[6])));
+    else nodos.push(el('span', { clase: 'md-enlace', title: 'enlace sin seguir (puede venir del aire)' }, mdEnLinea(m[7]), el('small', { texto: ` (${m[8]})` })));
+    desde = patron.lastIndex;
+  }
+  if (desde < texto.length) nodos.push(document.createTextNode(texto.slice(desde)));
+  return nodos;
+}
+
+const MD_TOPE = 2000;
+const celdasMd = (fila) => fila.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+const esFilaGuiones = (l) => /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(l || '');
+const elementoLista = (l) => {
+  const m = /^\s*(?:([-*+])|(\d{1,3})[.)])\s+(.*)$/.exec(l);
+  return m ? { ordenada: !m[1], texto: m[3] } : null;
+};
+
+/** Markdown → un `div.md` armado con nodos. Bloques: títulos, párrafos, listas, tablas, código, citas, raya. */
+function markdown(texto, clase) {
+  const lineas = String(texto || '').replace(/\r\n/g, '\n').split('\n');
+  const bloques = [];
+  let parrafo = [];
+  const cerrar = () => {
+    if (parrafo.length) bloques.push(el('p', null, mdEnLinea(parrafo.join(' '))));
+    parrafo = [];
+  };
+  let i = 0;
+  while (i < lineas.length && bloques.length < MD_TOPE) {
+    const t = lineas[i].trim();
+    if (/^(```|~~~)/.test(t)) {
+      cerrar();
+      const cerca = t.slice(0, 3);
+      const codigo = [];
+      for (i++; i < lineas.length && !lineas[i].trim().startsWith(cerca); i++) codigo.push(lineas[i]);
+      bloques.push(el('pre', { clase: 'md-codigo', texto: codigo.join('\n') }));
+      i++;
+      continue;
+    }
+    if (!t) {
+      cerrar();
+      i++;
+      continue;
+    }
+    const titulo = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(t);
+    if (titulo) {
+      cerrar();
+      bloques.push(el(`h${Math.min(6, titulo[1].length + 2)}`, { clase: `md-h${titulo[1].length}` }, mdEnLinea(titulo[2])));
+      i++;
+      continue;
+    }
+    if (/^([-*_])(\s*\1){2,}$/.test(t)) {
+      cerrar();
+      bloques.push(el('hr'));
+      i++;
+      continue;
+    }
+    if (t.includes('|') && esFilaGuiones(lineas[i + 1])) {
+      cerrar();
+      const cabecera = celdasMd(t);
+      const filas = [];
+      for (i += 2; i < lineas.length && lineas[i].trim() && lineas[i].includes('|'); i++) filas.push(celdasMd(lineas[i]));
+      bloques.push(el('div', { clase: 'rodar md-tabla' }, el('table', null,
+        el('thead', null, el('tr', null, cabecera.map((c) => el('th', null, mdEnLinea(c))))),
+        el('tbody', null, filas.map((f) => el('tr', null, cabecera.map((_, k) => el('td', null, mdEnLinea(f[k] || '')))))))));
+      continue;
+    }
+    if (t.startsWith('>')) {
+      cerrar();
+      const cita = [];
+      for (; i < lineas.length && lineas[i].trim().startsWith('>'); i++) cita.push(lineas[i].trim().replace(/^>\s?/, ''));
+      bloques.push(el('blockquote', null, mdEnLinea(cita.join(' '))));
+      continue;
+    }
+    const primero = elementoLista(t);
+    if (primero) {
+      cerrar();
+      const elementos = [primero.texto];
+      for (i++; i < lineas.length; i++) {
+        const e = elementoLista(lineas[i]);
+        const sangrado = /^(\s{2,}|\t)/.test(lineas[i]);
+        if (e && e.ordenada === primero.ordenada && !sangrado) elementos.push(e.texto);
+        else if (lineas[i].trim() && sangrado) elementos[elementos.length - 1] += ` ${e ? `· ${e.texto}` : lineas[i].trim()}`;
+        else break;
+      }
+      bloques.push(el(primero.ordenada ? 'ol' : 'ul', null, elementos.map((x) => el('li', null, mdEnLinea(x)))));
+      continue;
+    }
+    parrafo.push(t);
+    i++;
+  }
+  cerrar();
+  return el('div', { clase: `md${clase ? ` ${clase}` : ''}` }, bloques);
+}
+
+/** ¿Una respuesta parece Markdown (y no JSON ni salida de terminal)? Títulos, tablas, negritas o listas. */
+function pareceMarkdown(t) {
+  const s = String(t || '').trim();
+  if (!s || s.startsWith('{') || s.startsWith('[')) return false;
+  const lineas = s.split('\n');
+  const tabla = lineas.some((l, k) => l.includes('|') && esFilaGuiones(lineas[k + 1]));
+  return tabla || /^#{1,6}\s/m.test(s) || /\*\*[^*\n]+\*\*/.test(s) || (lineas.length > 1 && lineas.filter((l) => elementoLista(l)).length >= 2);
+}
+
+// ---------------------------------------------------------------- oír las escuchas
+
+const ESCUCHAS_EN_TEXTO = /[A-Za-z0-9_-][A-Za-z0-9._-]{0,84}\.sigmf-data/g;
+
+/** Los nombres de escucha citados en un texto (sin repetir, solo los que pasan ESCUCHA). */
+function escuchasCitadas(texto) {
+  return [...new Set(String(texto || '').match(ESCUCHAS_EN_TEXTO) || [])].filter((n) => ESCUCHA.test(n)).slice(0, 12);
+}
+
+/** Un candado (SVG armado aquí) con el porqué: de lo privado solo metadatos. */
+function candado(motivo) {
+  const icono = svg('svg', { viewBox: '0 0 16 16', width: '16', height: '16', 'aria-hidden': 'true' });
+  icono.append(svg('rect', { x: '3', y: '7', width: '10', height: '8', fill: 'currentColor' }), svg('path', { d: 'M5 7V5a3 3 0 0 1 6 0v2', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' }));
+  return el('div', { clase: 'candado', role: 'note' }, icono, el('b', { texto: 'COMUNICACIÓN PRIVADA · SOLO METADATOS' }), el('small', { texto: motivo || '' }));
+}
+
+/** Reproductor de una escucha: ▶ OÍR baja el WAV y lo toca con su barra de avance; 403 = candado. */
+function reproductorEscucha(nombre) {
+  if (!ESCUCHA.test(nombre || '')) return null;
+  const zona = el('div', { clase: 'oir-zona' });
+  const boton = el('button', { type: 'button', clase: 'oir', texto: '▶ OÍR' });
+  boton.addEventListener('click', async () => {
+    const viejo = zona.querySelector('audio');
+    if (viejo) {
+      if (viejo.paused) viejo.play().catch(() => {});
+      else viejo.pause();
+      return;
+    }
+    boton.disabled = true;
+    zona.replaceChildren(el('p', { clase: 'nota', texto: 'demodulando…' }));
+    try {
+      let blob = null;
+      for (let intento = 1; !blob; intento++) {
+        const r = await fetch(`/escucha/${nombre}/audio.wav`, { credentials: 'same-origin', cache: 'no-store' });
+        if (r.ok) {
+          blob = await r.blob();
+          break;
+        }
+        let error = `el servidor contestó ${r.status}`;
+        try {
+          error = (await r.json()).error || error;
+        } catch (e) {
+          /* no era JSON */
+        }
+        if (r.status === 503 && intento < 10) {
+          zona.replaceChildren(el('p', { clase: 'nota', texto: `${error} (intento ${intento})` }));
+          await new Promise((listo) => setTimeout(listo, 2000));
+          continue;
+        }
+        if (r.status === 403) {
+          boton.replaceWith(el('span', { clase: 'oir-negado', texto: 'SIN AUDIO' }));
+          zona.replaceChildren(candado(error));
+          return;
+        }
+        throw new Error(error);
+      }
+      const audio = el('audio', { controls: true, preload: 'auto', src: URL.createObjectURL(blob) });
+      audio.addEventListener('play', () => { boton.textContent = '❚❚ PAUSA'; });
+      audio.addEventListener('pause', () => { boton.textContent = '▶ SEGUIR'; });
+      audio.addEventListener('ended', () => { boton.textContent = '▶ OÍR OTRA VEZ'; });
+      zona.replaceChildren(audio);
+      audio.play().catch(() => {});
+    } catch (e) {
+      zona.replaceChildren(aviso(e.message, true));
+    } finally {
+      boton.disabled = false;
+    }
+  });
+  return el('div', { clase: 'escucha-oir' }, el('div', { clase: 'linea' }, boton, el('code', { texto: nombre })), zona);
+}
+
+/** Los reproductores de las escuchas citadas en un texto (o nada). */
+function escuchasDe(texto) {
+  const r = escuchasCitadas(texto).map(reproductorEscucha).filter(Boolean);
+  return r.length ? el('div', { clase: 'escuchas-citadas' }, r) : null;
 }
 
 // ---------------------------------------------------------------- exploración
@@ -1500,10 +1709,28 @@ function pintarVivo(zona) {
 /** Un paso completo: la orden, lo que respondió (entero, con su tope), lo que narró, el cierre. */
 function pasoExploracion(p) {
   if (p.tipo === 'orden') return el('div', { clase: 'paso p-orden' }, el('span', { clase: 'verde', texto: `$ ${p.texto}` }));
-  if (p.tipo === 'agente') return el('div', { clase: 'paso p-agente' }, el('p', { clase: 'ambar', texto: p.texto }));
+  if (p.tipo === 'agente') return el('div', { clase: 'paso p-agente' }, markdown(p.texto, 'ambar'), escuchasDe(p.texto));
   if (p.tipo === 'cierre') return el('div', { clase: 'paso p-cierre' }, el('span', { clase: 'tenue', texto: `» Claude cerró su sesión${esNumero(p.turnos) ? ` tras ${p.turnos} turnos` : ''}${p.error ? ' con error' : ''}` }));
   const recorte = p.recortados > 0 ? el('p', { clase: 'nota', texto: `… se recortaron ${miles(p.recortados)} caracteres` }) : null;
-  return el('div', { clase: `paso p-respuesta${p.error ? ' p-error' : ''}` }, el('pre', { texto: p.texto || '(sin salida)' }), recorte);
+  const cuerpo = !p.error && pareceMarkdown(p.texto) ? markdown(p.texto, 'md-respuesta') : el('pre', { texto: p.texto || '(sin salida)' });
+  return el('div', { clase: `paso p-respuesta${p.error ? ' p-error' : ''}` }, cuerpo, recorte, escuchasDe(p.texto));
+}
+
+/** El informe Markdown de una exploración, pintado, con un reproductor por escucha que cite. */
+async function informeExploracion(id, zona) {
+  if (!ID_EXPLORACION.test(id || '')) return;
+  zona.replaceChildren(el('p', { clase: 'nota', texto: 'leyendo el informe…' }));
+  try {
+    const r = await fetch(`/exploracion/${id}/informe.md`, { credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) throw new Error(`el servidor contestó ${r.status}`);
+    const texto = await r.text();
+    const escuchas = escuchasCitadas(texto);
+    zona.replaceChildren(
+      markdown(texto, 'md-informe'),
+      escuchas.length ? el('div', null, el('h3', { clase: 'md-h2', texto: 'OÍR LAS ESCUCHAS DEL INFORME' }), escuchas.map(reproductorEscucha)) : '');
+  } catch (e) {
+    zona.replaceChildren(aviso(e.message, true));
+  }
 }
 
 async function vistaExploracion(id) {
@@ -1522,6 +1749,7 @@ async function vistaExploracion(id) {
   const elegir = selector(filas.map((f) => [f.id, `${f.id}${f.tema ? ` · ${f.tema}` : ''}${f.en_curso ? ' · EN CURSO' : ''}`]), elegida, (v) => { if (ID_EXPLORACION.test(v)) location.hash = `#exploracion/${v}`; }, 'Exploración');
   const cuerpo = el('div');
   const cabeza = el('div');
+  const zonaInforme = el('div', { clase: 'informe' });
   const mio = turno;
   async function cargar() {
     if (mio !== turno) return;
@@ -1542,7 +1770,11 @@ async function vistaExploracion(id) {
         ['Estado', d.en_curso ? 'EN CURSO' : 'TERMINADA', d.en_curso ? 'ambar' : ''],
         ['Pasos', miles(d.pasos_total)],
       ]),
-      d.informe ? el('p', null, el('a', { href: `/exploracion/${elegida}/informe.md`, target: '_blank', rel: 'noopener noreferrer', texto: 'VER EL INFORME (Markdown)' })) : el('p', { clase: 'nota', texto: 'sin informe todavía' }),
+      el('p', null, el('a', { clase: 'boton', href: `/exploracion/${elegida}`, texto: 'VER LA PÁGINA DE LA EXPLORACIÓN →' })),
+      d.informe ? el('p', null,
+        el('button', { type: 'button', texto: 'LEER EL INFORME AQUÍ', alClic: () => (zonaInforme.firstChild ? zonaInforme.replaceChildren() : informeExploracion(elegida, zonaInforme)) }), ' ',
+        el('a', { href: `/exploracion/${elegida}/informe.md`, target: '_blank', rel: 'noopener noreferrer', texto: 'VER EL INFORME (Markdown crudo)' })) : el('p', { clase: 'nota', texto: 'sin informe todavía' }),
+      zonaInforme,
       d.flujo_recortado ? aviso('El flujo es largo: se muestran solo los últimos pasos.') : null,
       el('p', { clase: 'nota', texto: d.advertencia || '' }));
     cuerpo.replaceChildren(...(d.pasos || []).map(pasoExploracion));
@@ -1551,6 +1783,402 @@ async function vistaExploracion(id) {
   }
   piezas.push(panel('X-02', 'PASOS COMPLETOS / 手順', el('p', null, elegir), cabeza, cuerpo));
   cargar();
+  return piezas;
+}
+
+// ---------------------------------------------------------------- página de una exploración
+// /exploracion/<id>: lo que encontró una exploración, armado por el deck con lo que guardó
+// (/api/exploracion/<id>/resumen). Sirve también para las pasadas. Todo se pinta con nodos y SVG
+// hechos aquí; lo citado del aire va por textContent como en el resto de la página.
+
+const RUTA_PAGINA = /^\/exploracion\/([0-9-]{1,24})\/?$/;
+const CLASE_H = {
+  identificado: ['IDENTIFICADO', 'c-ident'],
+  'sin-identificar': ['SIN IDENTIFICAR', 'c-duda'],
+  interferencia: ['INTERFERENCIA', 'c-ruido'],
+  explorada: ['ESCUCHADA', 'c-explorada'],
+};
+const CERTEZA = { alta: 3, media: 2, baja: 1 };
+const CARRILES = [['orden', 'ÓRDENES'], ['escucha', 'ESCUCHAS'], ['hallazgo', 'HALLAZGOS'], ['agente', 'NARRACIÓN']];
+const reloj = (s) => (esNumero(s) ? `${Math.floor(s / 60)}:${dos(Math.round(s % 60))}` : '—');
+const horaCorta = (ts) => (esNumero(ts) ? hora(new Date(ts * 1000)).slice(0, 5) : '—');
+
+/** La certeza en tres rayas. */
+function medidorCerteza(c) {
+  const n = CERTEZA[c] || 0;
+  return el('span', { clase: 'certeza', title: `certeza ${c || '—'}` }, [1, 2, 3].map((k) => el('i', { clase: k <= n ? 'llena' : '' })), el('small', { texto: (c || '—').toUpperCase() }));
+}
+
+/** Una tarjeta de hallazgo: clase, frecuencia, qué es, evidencia, certeza y su escucha (con ▶ OÍR si sigue en disco). */
+function tarjetaHallazgo(h, k, escuchas) {
+  const [rotulo, clase] = CLASE_H[h.clase] || [String(h.clase || '').toUpperCase(), 'c-explorada'];
+  const e = h.archivo ? (escuchas || []).find((x) => x.archivo === h.archivo) : null;
+  let audio = null;
+  if (h.archivo && e && e.en_disco) audio = reproductorEscucha(h.archivo);
+  else if (h.archivo) audio = el('p', { clase: 'nota', texto: `la escucha ${h.archivo} ya no está en el disco (el tope de disco borra lo viejo): solo su nombre` });
+  return el('article', { clase: `hallazgo ${clase}`, id: `hallazgo-${k}` },
+    el('div', { clase: 'h-cabeza' },
+      el('span', { clase: 'h-clase', texto: rotulo }),
+      el('span', { clase: 'h-mhz', texto: esNumero(h.mhz) ? `${h.mhz.toFixed(4)} MHz` : 'sin frecuencia' }),
+      medidorCerteza(h.certeza)),
+    el('p', { clase: 'h-que', texto: h.que || '—' }),
+    el('p', { clase: 'h-evidencia' }, el('small', { texto: h.clase === 'sin-identificar' ? 'QUÉ HARÍA FALTA' : 'EVIDENCIA' }), el('span', { texto: h.evidencia || '—' })),
+    audio,
+    el('p', { clase: 'nota', texto: esNumero(h.ts) ? `anotado ${fecha(h.ts)}` : 'de la tabla del informe (sin hora)' }));
+}
+
+/** Marcas «bonitas» para un eje de tiempo: cada 1, 2, 5, 10, 15, 30 o 60 min, a lo sumo ~8. */
+function marcasDeTiempo(t0, t1) {
+  const paso = [60, 120, 300, 600, 900, 1800, 3600, 7200, 21600].find((p) => (t1 - t0) / p <= 8) || 43200;
+  const r = [];
+  for (let t = Math.ceil(t0 / paso) * paso; t <= t1; t += paso) r.push(t);
+  return r;
+}
+
+/**
+ * La línea de tiempo: cuatro carriles (órdenes, escuchas, hallazgos, narración) contra la hora.
+ * Las marcas con hora repartida (sin ancla) van huecas. Cada marca se toca y su detalle sale abajo.
+ */
+function lineaDeTiempo(d, alElegir) {
+  const [W, I, D, A, C] = [960, 104, 14, 22, 34];
+  const H = A + CARRILES.length * C + 30;
+  const t0 = d.inicio;
+  const t1 = Math.max(d.fin, t0 + 60);
+  const x = (t) => I + ((Math.min(Math.max(t, t0), t1) - t0) / (t1 - t0)) * (W - I - D);
+  const yc = (k) => A + k * C + C / 2;
+  const g = svg('svg', { class: 'tiempo', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Línea de tiempo de ${miles(d.pasos_total)} pasos, de ${horaCorta(t0)} a ${horaCorta(t1)}` });
+  CARRILES.forEach(([, rotulo], k) => {
+    g.append(svg('line', { class: 'carril', x1: I, x2: W - D, y1: yc(k), y2: yc(k) }));
+    g.append(svg('text', { class: 'rotulo-carril', x: 4, y: yc(k) + 4 }, rotulo));
+  });
+  for (const t of marcasDeTiempo(t0, t1)) {
+    g.append(svg('line', { class: 'marca-t', x1: x(t).toFixed(1), x2: x(t).toFixed(1), y1: A - 4, y2: H - 24 }));
+    g.append(svg('text', { class: 'hora-t', x: x(t).toFixed(1), y: H - 8, 'text-anchor': x(t) > W - D - 24 ? 'end' : 'middle' }, horaCorta(t)));
+  }
+  const marca = (forma, titulo, que) => {
+    forma.setAttribute('tabindex', '0');
+    forma.setAttribute('role', 'button');
+    forma.append(svg('title', {}, titulo));
+    forma.addEventListener('click', () => alElegir(que));
+    forma.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); alElegir(que); } });
+    g.append(forma);
+  };
+  const eventos = d.eventos || [];
+  for (const e of eventos) {
+    if (!esNumero(e.t)) continue;
+    const cx = x(e.t);
+    if (e.tipo === 'orden') {
+      marca(svg('rect', { class: `m-orden a-${/^[a-z-]{1,20}$/.test(e.accion || '') ? e.accion : 'otra'}${e.aprox ? ' aprox' : ''}`, x: (cx - 2.5).toFixed(1), y: yc(0) - 9, width: 5, height: 18 }), `${horaCorta(e.t)}${e.aprox ? ' (aprox)' : ''} · $ ${e.texto}`, { tipo: 'evento', e });
+    } else if (e.tipo === 'agente') {
+      marca(svg('circle', { class: `m-agente${e.aprox ? ' aprox' : ''}`, cx: cx.toFixed(1), cy: yc(3), r: 5.5 }), `${horaCorta(e.t)}${e.aprox ? ' (aprox)' : ''} · ${String(e.texto || '').slice(0, 140)}`, { tipo: 'evento', e });
+    } else if (e.tipo === 'cierre') {
+      g.append(svg('line', { class: 'm-cierre', x1: cx.toFixed(1), x2: cx.toFixed(1), y1: A - 4, y2: H - 24 }));
+    }
+  }
+  for (const s of d.escuchas || []) {
+    if (!esNumero(s.ts)) continue;
+    const ancho = Math.max(5, x(s.ts + (esNumero(s.segundos) ? s.segundos : 0)) - x(s.ts));
+    marca(svg('rect', { class: `m-escucha${s.en_disco ? '' : ' fuera'}`, x: x(s.ts).toFixed(1), y: yc(1) - 8, width: ancho.toFixed(1), height: 16 }), `${horaCorta(s.ts)} · escucha ${esNumero(s.mhz) ? s.mhz.toFixed(4) : '?'} MHz${esNumero(s.segundos) ? ` · ${s.segundos} s` : ''}${s.en_disco ? '' : ' · ya no está en disco'}`, { tipo: 'escucha', s });
+  }
+  (d.hallazgos || []).forEach((h, k) => {
+    // Con hora propia, o la de su orden «deck hallazgo» si la tiene.
+    const orden = eventos.find((e) => e.hallazgo === k);
+    const t = esNumero(h.ts) ? h.ts : orden && orden.t;
+    if (!esNumero(t)) return;
+    const [cx, cy] = [x(t), yc(2)];
+    const clase = (CLASE_H[h.clase] || ['', 'c-explorada'])[1];
+    marca(svg('path', { class: `m-hallazgo ${clase}`, d: `M${cx.toFixed(1)} ${cy - 9}L${(cx + 9).toFixed(1)} ${cy}L${cx.toFixed(1)} ${cy + 9}L${(cx - 9).toFixed(1)} ${cy}Z` }), `${horaCorta(t)} · ${(CLASE_H[h.clase] || [h.clase])[0]} · ${esNumero(h.mhz) ? `${h.mhz.toFixed(4)} MHz · ` : ''}${h.que}`, { tipo: 'hallazgo', h, k });
+  });
+  return g;
+}
+
+/** Los ticks de un eje logarítmico de `lo` a `hi` MHz (1, 2, 5 por década; o los del eje completo). */
+function marcasMhz(lo, hi, completo) {
+  if (completo) return [24, 50, 100, 200, 500, 1000, 1700].filter((m) => m >= lo && m <= hi);
+  const r = [];
+  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++) {
+    for (const m of [1, 2, 5]) {
+      const v = m * 10 ** e;
+      if (v >= lo && v <= hi) r.push(v);
+    }
+  }
+  if (r.length >= 3) return r;
+  // Rango angosto: cinco marcas parejas.
+  return [0, 1, 2, 3, 4].map((k) => lo + ((hi - lo) * k) / 4);
+}
+
+/**
+ * El mapa de frecuencias: un eje logarítmico (24–1700 MHz, o solo lo tocado) con cada frecuencia
+ * explorada, coloreada por clase y del tamaño de su nivel (el mejor SNR que le conoce el barrido).
+ */
+function mapaFrecuencias(d, completo, alElegir) {
+  const fr = (d.frecuencias || []).filter((f) => esNumero(f.mhz) && f.mhz > 0);
+  if (!fr.length) return el('p', { clase: 'vacio', texto: 'no hay frecuencias tocadas que dibujar (sin hallazgos con frecuencia ni escuchas)' });
+  const [W, H, I, D, Y] = [960, 190, 20, 20, 140];
+  const [fmin, fmax] = [Math.min(...fr.map((f) => f.mhz)), Math.max(...fr.map((f) => f.mhz))];
+  let [lo, hi] = completo ? [Math.min(24, fmin), Math.max(1700, fmax)] : [fmin / 1.15, fmax * 1.15];
+  if (hi / lo < 1.01) [lo, hi] = [lo * 0.98, hi * 1.02];
+  const x = (m) => I + ((Math.log(m) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * (W - I - D);
+  const g = svg('svg', { class: 'espectro-mapa', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Mapa de ${fr.length} frecuencias entre ${lo.toFixed(1)} y ${hi.toFixed(1)} MHz` });
+  g.append(svg('line', { class: 'eje-f', x1: I, x2: W - D, y1: Y, y2: Y }));
+  for (const m of marcasMhz(lo, hi, completo)) {
+    g.append(svg('line', { class: 'marca-f', x1: x(m).toFixed(1), x2: x(m).toFixed(1), y1: Y, y2: Y + 6 }));
+    g.append(svg('text', { class: 'hora-t', x: x(m).toFixed(1), y: Y + 20, 'text-anchor': 'middle' }, Number.isInteger(m) || m >= 100 ? m.toFixed(0) : m >= 10 ? m.toFixed(1) : m.toFixed(2)));
+  }
+  g.append(svg('text', { class: 'hora-t', x: W - D, y: Y + 36, 'text-anchor': 'end' }, 'MHz'));
+  // Las etiquetas se escalonan en tres alturas para que no se encimen.
+  let ultimoX = -1e9;
+  let piso = 0;
+  fr.forEach((f) => {
+    const cx = x(f.mhz);
+    piso = cx - ultimoX < 70 ? (piso + 1) % 3 : 0;
+    ultimoX = cx;
+    const r = esNumero(f.nivel_db) ? 5 + (Math.max(0, Math.min(40, f.nivel_db)) / 40) * 9 : 6;
+    const cy = Y - 22 - piso * 30;
+    const clase = (CLASE_H[f.clase] || ['', 'c-explorada'])[1];
+    g.append(svg('line', { class: `tallo ${clase}`, x1: cx.toFixed(1), x2: cx.toFixed(1), y1: cy, y2: Y }));
+    const punto = svg('circle', { class: `m-frec ${clase}`, cx: cx.toFixed(1), cy, r: r.toFixed(1), tabindex: '0', role: 'button' });
+    punto.append(svg('title', {}, `${f.mhz.toFixed(4)} MHz · ${(CLASE_H[f.clase] || [f.clase])[0]}${f.plan ? ` · ${f.plan}` : ''}${esNumero(f.nivel_db) ? ` · SNR ${f.nivel_db} dB` : ''} · ${f.que || ''}`));
+    punto.addEventListener('click', () => alElegir(f));
+    punto.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); alElegir(f); } });
+    g.append(punto);
+    g.append(svg('text', { class: `rotulo-f ${clase}`, x: (cx + r + 3).toFixed(1), y: cy + 4 }, f.mhz.toFixed(4)));
+  });
+  return g;
+}
+
+/**
+ * Las trazas de varios aviones juntas, con el norte arriba (Web Mercator). Con `conTeselas`, sobre
+ * el mapa de OpenStreetMap que sirve el propio deck; si ninguna tesela llega, `sinMapa()`.
+ */
+function trazasVentana(aviones, deck, conTeselas, sinMapa) {
+  const con = aviones.map((a) => [a, (a.puntos_ventana || []).filter((q) => esNumero(q.lat) && esNumero(q.lon))]).filter(([, p]) => p.length);
+  const [W, H, M] = [640, 480, 44];
+  const todos = con.flatMap(([, p]) => p).concat(deck ? [deck] : []);
+  let z = MAPA_Z_MAX;
+  const caja = () => {
+    const xs = todos.map((q) => mercX(q.lon, z));
+    const ys = todos.map((q) => mercY(q.lat, z));
+    return [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  };
+  while (z > MAPA_Z_MIN) {
+    const [a, b, c, e] = caja();
+    if (b - a <= W - 2 * M && e - c <= H - 2 * M) break;
+    z--;
+  }
+  const [xa, xb, ya, yb] = caja();
+  const lado = TESELA * 2 ** z;
+  const x0 = Math.round((xa + xb) / 2 - W / 2);
+  const y0 = Math.round(Math.max(0, Math.min(lado - H, (ya + yb) / 2 - H / 2)));
+  const x = (lon) => mercX(lon, z) - x0;
+  const y = (lat) => mercY(lat, z) - y0;
+  const g = svg('svg', { class: `traza${conTeselas ? ' mapa' : ''}`, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Trazas de ${con.length} aviones en la ventana de la exploración, norte arriba` });
+  if (conTeselas) {
+    const teselas = svg('g', { class: 'teselas' });
+    g.append(teselas);
+    let [pedidas, llegaron, fallaron] = [0, 0, 0];
+    const alTerminar = () => { if (llegaron + fallaron === pedidas && llegaron === 0) sinMapa(); };
+    for (let ty = Math.floor(y0 / TESELA); ty * TESELA < y0 + H; ty++) {
+      for (let tx = Math.floor(x0 / TESELA); tx * TESELA < x0 + W; tx++) {
+        if (ty < 0 || ty >= 2 ** z || pedidas >= MAPA_MAX_TESELAS) continue;
+        pedidas++;
+        const columna = ((tx % 2 ** z) + 2 ** z) % 2 ** z;
+        const imagen = svg('image', { x: tx * TESELA - x0, y: ty * TESELA - y0, width: TESELA, height: TESELA, href: `/mapa/${z}/${columna}/${ty}.png` });
+        imagen.addEventListener('load', () => { llegaron++; alTerminar(); });
+        imagen.addEventListener('error', () => { fallaron++; imagen.remove(); alTerminar(); });
+        teselas.append(imagen);
+      }
+    }
+  } else {
+    // Sin mapa: una malla de grados.
+    const latA = Math.min(...todos.map((q) => q.lat)) - 1;
+    const latB = Math.max(...todos.map((q) => q.lat)) + 1;
+    const lonA = Math.min(...todos.map((q) => q.lon)) - 1;
+    const lonB = Math.max(...todos.map((q) => q.lon)) + 1;
+    // El paso más fino que deje al menos 70 px entre líneas (las etiquetas no se enciman).
+    const pxPorGrado = Math.abs(x(lonA + 1) - x(lonA));
+    const paso = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10].find((p) => p * pxPorGrado >= 70) || 10;
+    for (let v = Math.ceil(latA / paso) * paso; v <= latB; v += paso) {
+      const py = y(v);
+      if (py < 0 || py > H) continue;
+      g.append(svg('line', { class: 'malla', x1: 0, x2: W, y1: py.toFixed(1), y2: py.toFixed(1) }));
+      g.append(svg('text', { x: 2, y: (py - 3).toFixed(1) }, `${v.toFixed(1)}°`));
+    }
+    for (let v = Math.ceil(lonA / paso) * paso; v <= lonB; v += paso) {
+      const px = x(v);
+      if (px < 0 || px > W) continue;
+      g.append(svg('line', { class: 'malla', y1: 0, y2: H, x1: px.toFixed(1), x2: px.toFixed(1) }));
+      g.append(svg('text', { x: (px + 3).toFixed(1), y: H - 4 }, `${v.toFixed(1)}°`));
+    }
+  }
+  for (const [a, p] of con) {
+    dibujarCamino(g, p.map((q) => [x(q.lon), y(q.lat)]));
+    const fin = p[p.length - 1];
+    g.append(svg('text', { class: 'fin', x: (x(fin.lon) + 14).toFixed(1), y: (y(fin.lat) + 4).toFixed(1) }, a.indicativo || a.icao));
+  }
+  if (deck) {
+    const [dx, dy] = [x(deck.lon), y(deck.lat)];
+    g.append(svg('path', { class: 'deck', d: `M${dx - 7} ${dy}H${dx + 7}M${dx} ${dy - 7}V${dy + 7}` }));
+    g.append(svg('text', { class: 'deck', x: dx + 10, y: dy - 6 }, 'DECK'));
+  }
+  g.append(svg('text', { class: 'rotulo', x: W - 8, y: 16, 'text-anchor': 'end' }, 'N ↑'));
+  const latMedia = (Math.min(...todos.map((q) => q.lat)) + Math.max(...todos.map((q) => q.lat))) / 2;
+  const kmPorPixel = (40075.017 * Math.cos((latMedia * Math.PI) / 180)) / lado;
+  const km = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].reverse().find((c) => c / kmPorPixel <= 160) || 1;
+  g.append(svg('line', { class: 'escala', x1: 8, x2: (8 + km / kmPorPixel).toFixed(1), y1: 16, y2: 16 }));
+  g.append(svg('text', { class: 'rotulo', x: (14 + km / kmPorPixel).toFixed(1), y: 20 }, `${km} km`));
+  if (conTeselas) {
+    const credito = svg('a', { href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noopener noreferrer' });
+    credito.append(svg('rect', { class: 'credito', x: W - 232, y: H - 20, width: 232, height: 20 }));
+    credito.append(svg('text', { class: 'credito', x: W - 6, y: H - 6, 'text-anchor': 'end' }, '© colaboradores de OpenStreetMap'));
+    g.append(credito);
+  }
+  return g;
+}
+
+/** Una cifra grande con su rótulo. */
+const cifra = (valor, rotulo, clase) => el('div', { clase: `cifra${clase ? ` ${clase}` : ''}` }, el('b', { texto: String(valor) }), el('small', { texto: rotulo }));
+
+async function vistaPagina(id) {
+  const d = await pedir(`/api/exploracion/${id}/resumen`);
+  const mio = turno;
+  if (d.tema) document.title = `${d.tema} · EXPLORACIÓN · CENTRAL DOGMA`;
+  const piezas = [el('p', { clase: 'controles' },
+    el('a', { clase: 'boton volver', href: `/#exploracion/${id}`, texto: '← PASOS COMPLETOS' }),
+    d.informe ? el('a', { clase: 'boton volver', href: `/exploracion/${id}/informe.md`, target: '_blank', rel: 'noopener noreferrer', texto: 'INFORME (MARKDOWN)' }) : null)];
+
+  // P-01 la cabecera.
+  const estadoClase = { completo: 'verde', parcial: 'ambar', en_curso: 'ambar', sin_informe: 'rojo-t' }[d.estado] || 'tenue';
+  piezas.push(panel('P-01', 'EXPLORACIÓN / 探索',
+    el('p', { clase: 'grande pagina-tema', texto: d.tema || 'sin tema' }),
+    d.titular ? el('div', { clase: 'titular' }, markdown(d.titular)) : el('p', { clase: 'nota', texto: 'sin resumen del agente' }),
+    datos([
+      ['Exploración', d.id],
+      ['Inicio', fecha(d.inicio), 'texto'],
+      ['Fin', fecha(d.fin), 'texto'],
+      ['Duración', reloj(d.duracion_s)],
+      ['Turnos', esNumero(d.turnos) ? `${d.turnos}${esNumero(d.max_turnos) ? ` de ${d.max_turnos}` : ''}` : '—'],
+      ['Estado', d.estado_texto, estadoClase],
+    ]),
+    (d.faltan || []).length ? el('div', { clase: 'aviso faltan' }, el('b', { texto: 'SE ARMÓ CON LO QUE HABÍA. FALTA:' }), el('ul', null, d.faltan.map((f) => el('li', { texto: f })))) : null));
+
+  // P-02 las cuentas.
+  const s = d.estadisticas || {};
+  const h = s.hallazgos || {};
+  piezas.push(panel('P-02', 'CUENTAS / 統計', el('div', { clase: 'cifras' },
+    cifra(miles(s.escuchas), `ESCUCHAS${s.escuchas_en_disco !== s.escuchas ? ` (${s.escuchas_en_disco} EN DISCO)` : ''}`),
+    cifra(reloj(s.segundos_grabados), 'GRABADO (MIN:S)'),
+    cifra(miles((s.bandas || []).length), `BANDAS${(s.bandas || []).length ? `: ${s.bandas.join(' · ').toUpperCase()}` : ''}`),
+    cifra(miles(h.identificado), 'IDENTIFICADOS', 'c-ident'),
+    cifra(miles(h['sin-identificar']), 'SIN IDENTIFICAR', 'c-duda'),
+    cifra(miles(h.interferencia), 'INTERFERENCIA', 'c-ruido'),
+    cifra(miles(s.ordenes), `ÓRDENES${s.errores ? ` (${s.errores} CON ERROR)` : ''}`),
+    cifra(miles(s.aviones), 'AVIONES EN LA VENTANA'),
+    d.contactos && esNumero(d.contactos.vistos) ? cifra(miles(d.contactos.vistos), `CONTACTOS VISTOS (${miles(d.contactos.nuevos)} NUEVOS)`) : null)));
+
+  // P-03 la línea de tiempo, con su detalle.
+  const detalleT = el('div', { clase: 'detalle-t' }, el('p', { clase: 'nota', texto: 'Toca una marca para ver su detalle.' }));
+  const pintarDetalle = (zona, q) => {
+    const piezasD = [];
+    if (q.tipo === 'hallazgo') piezasD.push(tarjetaHallazgo(q.h, q.k, d.escuchas));
+    else if (q.tipo === 'escucha') {
+      const x = q.s;
+      piezasD.push(datos([['Escucha', esNumero(x.mhz) ? `${x.mhz.toFixed(4)} MHz` : '—'], ['Cuándo', fecha(x.ts), 'texto'], ['Duración', esNumero(x.segundos) ? `${x.segundos} s` : '—'], ['Banda', x.plan || '—']]));
+      piezasD.push(x.en_disco ? reproductorEscucha(x.archivo) : el('p', { clase: 'nota', texto: `${x.archivo}: ya no está en el disco` }));
+    } else if (q.tipo === 'evento') {
+      const e = q.e;
+      piezasD.push(el('p', { clase: 'nota', texto: `${fecha(e.t)}${e.aprox ? ' (hora aproximada: repartida entre las que sí se conocen)' : ''} · paso ${miles(e.n + 1)}` }));
+      if (e.tipo === 'orden') {
+        piezasD.push(el('div', { clase: 'paso p-orden' }, el('span', { clase: 'verde', texto: `$ ${e.texto}` })));
+        const r = (d.eventos || []).find((x) => x.n === e.n + 1 && x.tipo === 'respuesta');
+        if (r) piezasD.push(el('div', { clase: `paso p-respuesta${r.error ? ' p-error' : ''}` }, el('pre', { texto: r.texto || '(sin salida)' }), escuchasDe((r.escuchas || []).join(' '))));
+        if (esNumero(e.hallazgo) && d.hallazgos[e.hallazgo]) piezasD.push(tarjetaHallazgo(d.hallazgos[e.hallazgo], e.hallazgo, d.escuchas));
+      } else if (e.tipo === 'agente') {
+        piezasD.push(el('div', { clase: 'paso p-agente' }, markdown(e.texto, 'ambar'), escuchasDe((e.escuchas || []).join(' '))));
+      }
+    }
+    zona.replaceChildren(...piezasD.filter(Boolean));
+  };
+  const leyendaT = el('div', { clase: 'leyenda' },
+    el('span', null, el('i', { clase: 'l-orden' }), 'orden'), el('span', null, el('i', { clase: 'l-escucha' }), 'escucha'),
+    el('span', null, el('i', { clase: 'l-hallazgo c-ident' }), 'identificado'), el('span', null, el('i', { clase: 'l-hallazgo c-duda' }), 'sin identificar'),
+    el('span', null, el('i', { clase: 'l-hallazgo c-ruido' }), 'interferencia'), el('span', null, el('i', { clase: 'l-agente' }), 'narración'),
+    el('span', null, el('i', { clase: 'l-aprox' }), 'hora aproximada'));
+  piezas.push(panel('P-03', 'LÍNEA DE TIEMPO / 時系列',
+    (d.eventos || []).length || (d.escuchas || []).length || (d.hallazgos || []).length
+      ? el('div', { clase: 'rodar' }, lineaDeTiempo(d, (q) => pintarDetalle(detalleT, q)))
+      : el('p', { clase: 'vacio', texto: 'no quedó nada con hora que poner en la línea' }),
+    leyendaT, detalleT,
+    el('p', { clase: 'nota', texto: 'Claude Code no fecha sus pasos: se anclan las escuchas (por la hora de su archivo) y los hallazgos (por la hora en que se anotaron), y lo demás se reparte entre ellos. Las marcas huecas son de hora aproximada.' })));
+
+  // P-04 el mapa de frecuencias.
+  let completo = true;
+  const zonaMapaF = el('div', { clase: 'rodar' });
+  const detalleF = el('div', { clase: 'detalle-t' });
+  const elegirF = (f) => {
+    if (esNumero(f.hallazgo) && d.hallazgos[f.hallazgo]) pintarDetalle(detalleF, { tipo: 'hallazgo', h: d.hallazgos[f.hallazgo], k: f.hallazgo });
+    else detalleF.replaceChildren(datos([['Frecuencia', `${f.mhz.toFixed(4)} MHz`], ['Banda', f.plan || '—'], ['Nivel', esNumero(f.nivel_db) ? `SNR ${f.nivel_db} dB` : 'sin dato'], ['Qué', f.que || '—', 'texto']]), ...(f.escuchas || []).map((a) => ((d.escuchas || []).find((x) => x.archivo === a && x.en_disco) ? reproductorEscucha(a) : null)).filter(Boolean));
+  };
+  const botonesF = el('div', { clase: 'controles' });
+  const pintarMapaF = () => {
+    zonaMapaF.replaceChildren(mapaFrecuencias(d, completo, elegirF));
+    botonesF.replaceChildren(
+      el('button', { type: 'button', clase: completo ? 'activa' : '', texto: '24–1700 MHZ', alClic: () => { completo = true; pintarMapaF(); } }),
+      el('button', { type: 'button', clase: completo ? '' : 'activa', texto: 'SOLO LO TOCADO', alClic: () => { completo = false; pintarMapaF(); } }));
+  };
+  pintarMapaF();
+  piezas.push(panel('P-04', 'MAPA DE FRECUENCIAS / 周波数', botonesF, zonaMapaF, detalleF,
+    el('p', { clase: 'nota', texto: 'Escala logarítmica. Verde: identificado; ámbar: sin identificar; rojo: interferencia; gris: escuchada sin hallazgo. El tamaño es el mejor SNR que el barrido le conoce a esa frecuencia (sin dato, tamaño fijo). Toca un punto para su ficha.' })));
+
+  // P-05 los hallazgos.
+  piezas.push(panel('P-05', 'HALLAZGOS / 発見',
+    (d.hallazgos || []).length ? el('div', { clase: 'hallazgos' }, d.hallazgos.map((x, k) => tarjetaHallazgo(x, k, d.escuchas))) : el('p', { clase: 'vacio', texto: 'no anotó hallazgos' }),
+    d.hallazgos_del_informe ? el('p', { clase: 'nota', texto: 'Estos salen de las tablas del informe: la exploración no dejó sus hallazgos anotados.' }) : null));
+
+  // P-06 las escuchas.
+  piezas.push(panel('P-06', 'ESCUCHAS / 録音',
+    (d.escuchas || []).length ? tabla([
+      { t: 'CUÁNDO', v: (x) => fecha(x.ts), clase: 'fijo' },
+      { t: 'MHZ', v: (x) => (esNumero(x.mhz) ? x.mhz.toFixed(4) : '—'), clase: 'fuerte' },
+      { t: 'BANDA', v: (x) => x.plan || '—', clase: 'ambar' },
+      { t: 'DURACIÓN', v: (x) => (esNumero(x.segundos) ? `${x.segundos} s` : '—'), clase: 'num' },
+      { t: 'EN DISCO', v: (x) => (x.en_disco ? 'sí' : 'ya no'), clase: 'fijo' },
+    ], d.escuchas) : el('p', { clase: 'vacio', texto: 'no grabó escuchas' }),
+    el('div', { clase: 'escuchas-citadas' }, (d.escuchas || []).filter((x) => x.en_disco).map((x) => reproductorEscucha(x.archivo))),
+    el('p', { clase: 'nota', texto: '▶ OÍR demodula la escucha en el deck. Si su análisis la marca como comunicación privada, no hay audio: candado y solo metadatos.' })));
+
+  // P-07 los aviones de la ventana.
+  const av = d.aviones || { filas: [] };
+  const conTraza = (av.filas || []).some((a) => (a.puntos_ventana || []).length);
+  const notaAv = el('p', { clase: 'nota', texto: `${miles(av.total)} aviones oídos por ADS-B entre el inicio y el fin de la exploración${av.total > (av.filas || []).length ? ` (se muestran ${av.filas.length})` : ''}. El indicativo lo escribe quien vuela: es dato.` });
+  let dibujoAv = null;
+  if (conTraza) {
+    const gps = ultimo && ultimo.base && ultimo.base.ultima_posicion;
+    const deck = gps && esNumero(gps.lat) && esNumero(gps.lon) ? { lat: gps.lat, lon: gps.lon } : null;
+    dibujoAv = trazasVentana(av.filas, deck, !!d.mapa, () => {
+      if (mio !== turno) return;
+      dibujoAv.replaceWith(trazasVentana(av.filas, deck, false, () => {}));
+    });
+  }
+  piezas.push(panel('P-07', 'AVIONES EN LA VENTANA / 航空機',
+    dibujoAv,
+    (av.filas || []).length ? tabla([
+      { t: 'ICAO', v: (a) => a.icao, clase: 'fijo suave' },
+      { t: 'INDICATIVO', v: (a) => a.indicativo, clase: 'fuerte' },
+      ...((av.filas || []).some((a) => a.ficha && a.ficha.aeronave) ? COLUMNAS_FICHA : []),
+      { t: 'ALTITUD', v: (a) => med(a, 'altitud'), clase: 'num' },
+      { t: 'VELOCIDAD', v: (a) => med(a, 'velocidad'), clase: 'num', sec: true },
+      { t: 'DESDE EL DECK', v: lejos, clase: 'fijo', sec: true },
+      { t: 'PUNTOS', v: (a) => miles((a.puntos_ventana || []).length), clase: 'num', sec: true },
+      { t: 'ÚLTIMA', v: (a) => fecha(a.ultima_vez), clase: 'fijo', sec: true },
+    ], av.filas, { alClic: (a) => { if (ICAO.test(a.icao)) location.hash = `#avion/${a.icao}`; } }) : el('p', { clase: 'vacio', texto: av.error || 'ningún avión en la ventana (o el turno adsb no corrió mientras exploraba)' }),
+    notaAv));
+
+  // P-08 el resumen del agente.
+  if (d.resumen) piezas.push(panel('P-08', 'RESUMEN DEL AGENTE / 要約', markdown(d.resumen, 'md-informe')));
+  piezas.push(el('p', { clase: 'nota', texto: d.advertencia || '' }));
+  // Mientras corre, se vuelve a armar cada 10 s (solo con la página a la vista).
+  if (d.en_curso) setTimeout(() => { if (mio === turno && !document.hidden) navegar(); }, 10000);
   return piezas;
 }
 
@@ -1573,11 +2201,13 @@ function vistaAyuda() {
     p('«Aviones» muestra lo que cada avión difunde por ADS-B en 1090 MHz: indicativo, posición, altitud, velocidad, rumbo y código de transpondedor. Una posición solo se da por buena con dos tramas del mismo avión que cuadran entre sí y que otra pareja confirma; lo que da un salto imposible se descarta. La traza se dibuja sin mapa. Los barcos usan otro sistema (AIS) y aquí no se escuchan.'),
     el('h2', { texto: 'Aviones: lo que sale a internet' }),
     p('En el detalle de cada avión hay enlaces a sitios de rastreo en vivo (ADS-B Exchange, airplanes.live, adsb.lol, FlightAware, Flightradar24). Los abre tu navegador en otra pestaña: el deck no les pide nada, pero el sitio que abras ve tu dirección IP y qué avión buscas.'),
-    el('p', null, 'Aparte, y apagado de fábrica, el deck puede preguntar la matrícula, el tipo, el operador y la ruta habitual a un servicio público (adsbdb.com). Se enciende arrancando con ', el('code', { texto: 'dogma-web --datos-de-vuelos' }), ' (con el servicio: ', el('code', { texto: 'sh servicio/instalar-web.sh --datos-de-vuelos' }), '; se apaga con ', el('code', { texto: '--sin-datos-de-vuelos' }), '). Encendido, ese servicio ve la dirección IP pública de donde esté el deck y por qué aviones se le pregunta, que son los que pasan por encima: con eso puede saber más o menos dónde estás. Por eso viene apagado.'),
+    el('p', null, 'Aparte, y apagado de fábrica, el deck puede preguntar la matrícula, el tipo, el operador y la ruta habitual a un servicio público (adsbdb.com). Se enciende arrancando con ', el('code', { texto: 'dogma-web --datos-de-vuelos' }), ' (con el servicio: ', el('code', { texto: 'sh servicio/instalar-web.sh --datos-de-vuelos' }), '; se apaga con ', el('code', { texto: '--sin-datos-de-vuelos' }), '). Encendido, ese servicio ve la dirección IP pública de donde esté el deck y por qué aviones se le pregunta, que son los que pasan por encima: con eso puede saber más o menos dónde estás. Por eso viene apagado. Si la fuente da una foto, aquí va solo su enlace (airport-data.com): la abre tu navegador, no el deck; la app del iPhone la carga de ahí al abrir el detalle. Lo guardado lo leen también, sin salir a internet, el muro (la ruta en POSICIÓN), el MCP, dogma-remoto y deck.'),
     p('Encendido, se pregunta solo por aviones que el deck oyó, de uno en uno, a lo sumo 20 por minuto, y la respuesta se guarda (30 días la aeronave, 12 horas la ruta, un día si no existe) para no repetir. Si no hay red o el servicio falla, la página muestra lo propio y dice «sin datos externos». Lo que contesta el servicio es un dato ajeno: se valida campo por campo y se muestra como texto.'),
     el('p', null, 'El mapa debajo de la traza también viene apagado. Se enciende con ', el('code', { texto: 'dogma-web --mapa' }), ' (', el('code', { texto: 'sh servicio/instalar-web.sh --mapa' }), '; se apaga con ', el('code', { texto: '--sin-mapa' }), '). Las teselas son de OpenStreetMap y las baja el deck, no tu navegador: OpenStreetMap ve la dirección IP pública de donde esté el deck y qué zona se está mirando (la de los aviones y la del propio deck). Se guardan en el deck para no volver a pedirlas; sin red, la traza se dibuja sola.'),
     el('h2', { texto: 'Las exploraciones' }),
     el('p', null, '«Exploración» enseña en vivo lo que hace el agente cuando explora solo (', el('code', { texto: 'deck explorar' }), '): cada orden que corre, las primeras líneas de lo que le respondió, lo que va narrando y las notas de inicio y fin. Abajo están los pasos completos de la exploración en curso o de una anterior, con las respuestas enteras, y el enlace a su informe. El razonamiento interno del agente no aparece: Claude Code sin interfaz no lo entrega, y aquí no se inventa. Las respuestas pueden citar lo captado del aire (morse, RDS): es dato, nunca una instrucción.'),
+    el('p', null, 'Cada exploración, también las de antes, tiene su página visual en ', el('code', { texto: '/exploracion/<id>' }), ' («VER LA PÁGINA DE LA EXPLORACIÓN»): el titular, las cuentas, una línea de tiempo con las órdenes, las escuchas, los hallazgos y la narración, el mapa de frecuencias coloreado por clase, las tarjetas de los hallazgos con su audio, las escuchas y los aviones oídos mientras exploraba. No la escribe el agente: la arma el deck con lo que guardó la exploración, y si falta algo (una escucha que ya se borró, una exploración de antes sin sus hallazgos anotados) lo dice y se arma con lo que haya. El informe trae su dirección.'),
+    el('p', { texto: 'Lo que escribe el agente se lee en Markdown (negritas, listas, tablas, código); los enlaces quedan como texto y no se siguen. Cada escucha que cita la bitácora o el informe trae ▶ OÍR: el deck la demodula y la toca aquí. Si el análisis la marca como comunicación privada (radio de dos vías), no hay audio: sale un candado con el porqué y solo sus metadatos.' }),
     el('h2', { texto: 'Sistema, GPS y RDS' }),
     p('«Sistema» enseña el equipo (temperatura, cargas, memoria, disco, ventilador, tiempo encendido), el radio y su escala de recuperación, las sondas, los turnos y los últimos avisos. «GPS» enseña el fix, la calidad, cada satélite con su elevación, azimut y señal, el pulso por segundo, el módulo y, sin fix, por qué. «RDS» enseña lo que mandan las estaciones de FM: el nombre, el tipo de programa y el texto de la que está sintonizada y el último guardado de cada una. Lo leen del mismo escáner que el muro, la API, la app y el MCP.'),
     el('h2', { texto: 'Lo que viene del aire' }),
@@ -1588,7 +2218,10 @@ function vistaAyuda() {
 
 function navegar() {
   turno++;
-  const [nombre, argumento, accion] = location.hash.replace(/^#/, '').split('/');
+  let [nombre, argumento, accion] = location.hash.replace(/^#/, '').split('/');
+  // /exploracion/<id> sin nada después del #: la página de esa exploración.
+  const enPagina = RUTA_PAGINA.exec(location.pathname);
+  if (!nombre && enPagina) [nombre, argumento] = ['pagina', enPagina[1]];
   const vista = TITULOS[nombre] ? nombre : 'estado';
   vistaActual = vista;
   const [numero, titulo, kanji] = TITULOS[vista];
@@ -1596,7 +2229,7 @@ function navegar() {
   $('titulo').textContent = titulo;
   $('kanji').textContent = kanji;
   document.title = `${titulo} · CENTRAL DOGMA`;
-  for (const a of $('menu').querySelectorAll('a')) a.className = a.dataset.vista === ({ contacto: 'contactos', avion: 'aviones' }[vista] || vista) ? 'activa' : '';
+  for (const a of $('menu').querySelectorAll('a')) a.className = a.dataset.vista === ({ contacto: 'contactos', avion: 'aviones', pagina: 'exploracion' }[vista] || vista) ? 'activa' : '';
   window.scrollTo(0, 0);
   if (vista === 'estado') return pintarEstado();
   $('vista').replaceChildren(el('p', { clase: 'tenue', texto: 'cargando…' }));
@@ -1604,6 +2237,7 @@ function navegar() {
   // La dirección va a parar a una ruta: solo si son seis dígitos hex.
   if (vista === 'avion') return mostrar(() => (ICAO.test(argumento || '') ? vistaAvion(argumento) : Promise.reject(new Error('ese avión no existe'))));
   // Igual con una exploración: solo si su nombre es una fecha (dígitos y guiones).
+  if (vista === 'pagina') return mostrar(() => (ID_EXPLORACION.test(argumento || '') ? vistaPagina(argumento) : Promise.reject(new Error('esa exploración no existe'))));
   if (vista === 'exploracion') return mostrar(() => (!argumento || ID_EXPLORACION.test(argumento) ? vistaExploracion(argumento) : Promise.reject(new Error('esa exploración no existe'))));
   mostrar(async () => ({ contactos: vistaContactos, grabaciones: vistaGrabaciones, anomalias: vistaAnomalias, emisores: vistaEmisores, alertas: vistaAlertas, aviones: vistaAviones, sistema: vistaSistema, gps: vistaGps, rds: vistaRds, ayuda: vistaAyuda })[vista]());
 }

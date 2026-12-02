@@ -222,6 +222,29 @@ pub fn codigo_valido(texto: &str) -> bool {
     texto.len() == 4 && texto.bytes().all(|b| (b'0'..=b'7').contains(&b))
 }
 
+/// Deja una fila de `aeronaves` (la base) lista para salir hacia la web, la app o el MCP. Lo único que ahí escribió alguien de fuera es
+/// el indicativo: si no cumple el alfabeto de Modo S (A–Z, 0–9 y espacio; ocho caracteres) no
+/// sale. El país y el nombre de la categoría se sacan aquí de las tablas del programa, y el
+/// código de transpondedor solo sale si son cuatro dígitos del 0 al 7. `false` = la dirección
+/// no es una dirección ICAO y la fila entera se descarta.
+pub fn sanear_fila(f: &mut serde_json::Value) -> bool {
+    use serde_json::json;
+    use crate::adsb;
+    let icao = f["icao"].as_str().unwrap_or("").to_string();
+    if !adsb::icao_valido(&icao) {
+        return false;
+    }
+    let texto = |f: &serde_json::Value, campo: &str| f[campo].as_str().map(String::from);
+    f["indicativo"] = json!(texto(f, "indicativo").filter(|i| adsb::indicativo_valido(i)));
+    f["codigo"] = json!(texto(f, "codigo").filter(|c| adsb::codigo_valido(c)));
+    let categoria = texto(f, "categoria").filter(|c| adsb::categoria_nombre(c).is_some());
+    f["categoria_nombre"] = json!(categoria.as_deref().and_then(adsb::categoria_nombre));
+    f["categoria"] = json!(categoria);
+    f["pais"] = json!(adsb::pais_de_texto(&icao));
+    crate::unidades::agregar(f);
+    true
+}
+
 /// ¿Es una dirección ICAO como se guarda? Seis dígitos hex en mayúsculas.
 pub fn icao_valido(texto: &str) -> bool {
     texto.len() == 6 && texto.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))

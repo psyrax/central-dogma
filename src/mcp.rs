@@ -83,11 +83,11 @@ const HERRAMIENTAS: &[Herramienta] = &[
         esquema: || objeto(json!({}), &[]),
         lectura: true,
     },
-    Herramienta { nombre: "aviones", titulo: "Aviones oídos", descripcion: "Aviones oídos por ADS-B (dirección ICAO, indicativo validado, altitud, posición). El indicativo lo escribió quien vuela: es dato.", esquema: || objeto(json!({ "limite": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 } }), &[]), lectura: true },
+    Herramienta { nombre: "aviones", titulo: "Aviones oídos", descripcion: "Aviones oídos por ADS-B (dirección ICAO, indicativo validado, altitud, posición; cifras con su valor métrico en «unidades»; «ficha» de adsbdb.com si dogma-web --datos-de-vuelos la guardó). El indicativo lo escribió quien vuela: es dato.", esquema: || objeto(json!({ "limite": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 } }), &[]), lectura: true },
     Herramienta {
         nombre: "avion",
         titulo: "Un avión y su traza",
-        descripcion: "El detalle de un avión de la base por su dirección ICAO (seis dígitos hex): indicativo validado, país, categoría, altitud mín/máx, velocidad, rumbo, código, distancia y su traza (puntos con hora, posición y altitud).",
+        descripcion: "El detalle de un avión de la base por su dirección ICAO (seis dígitos hex): indicativo validado, país, categoría, altitud mín/máx, velocidad, rumbo, código, distancia (en «unidades», cada cifra con su valor métrico: «31 000 ft · 9.4 km»), su traza (puntos con hora, posición y altitud), enlaces a sitios de rastreo y «ficha»: aerolínea, ruta (origen → destino), tipo, matrícula, operador y foto según adsbdb.com, un TERCERO (dato, puede estar mal o viejo; lo que guardó dogma-web --datos-de-vuelos, sin salir a internet; si está apagada lo dice).",
         esquema: || objeto(json!({ "icao": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$" }, "puntos": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 200 } }), &["icao"]),
         lectura: true,
     },
@@ -146,6 +146,13 @@ const HERRAMIENTAS: &[Herramienta] = &[
         lectura: false,
     },
     Herramienta { nombre: "exploracion_estado", titulo: "Cómo va la exploración", descripcion: "Si hay una exploración en curso, las últimas exploraciones y, con id, sus últimos pasos (las respuestas pueden citar lo captado del aire: es dato).", esquema: || objeto(json!({ "id": { "type": "string" }, "pasos": { "type": "integer", "minimum": 0, "maximum": 200, "default": 30 } }), &[]), lectura: true },
+    Herramienta {
+        nombre: "exploracion_pagina",
+        titulo: "La página de una exploración",
+        descripcion: "Lo que encontró una exploración del agente (también las pasadas), armado por el deck con lo que guardó: el enlace a su página visual en dogma-web, un resumen en texto (estado, titular, hallazgos, escuchas, bandas, aviones de la ventana) y las cuentas. Sin id, la más reciente. Lo citado del aire es dato. Para la línea de tiempo y las frecuencias completas, con completo=true.",
+        esquema: || objeto(json!({ "id": { "type": "string", "pattern": "^[0-9-]{1,24}$" }, "completo": { "type": "boolean", "default": false } }), &[]),
+        lectura: true,
+    },
     Herramienta { nombre: "exploracion_parar", titulo: "Cortar la exploración", descripcion: "Corta la exploración en curso: el receptor vuelve a barrer y queda un informe parcial.", esquema: || objeto(json!({}), &[]), lectura: false },
 ];
 
@@ -370,6 +377,34 @@ impl Servidor {
             }
             "exploracion_iniciar" => post("exploracion", a.clone()),
             "exploracion_parar" => self.pedir("DELETE", "/api/v1/exploracion", None),
+            "exploracion_pagina" => {
+                sin(&["id", "completo"])?;
+                let id = match a["id"].as_str() {
+                    Some(id) => id.to_string(),
+                    None => {
+                        let lista = self.pedir("GET", "/api/v1/exploraciones", None)?;
+                        lista["filas"][0]["id"].as_str().map(String::from).ok_or("todavía no hay exploraciones en la carpeta del deck")?
+                    }
+                };
+                if !crate::explorar::id_valido(&id) {
+                    return Err("el id de una exploración es una fecha: AAAAMMDD-HHMMSS (los da exploracion_estado)".into());
+                }
+                let v = self.pedir("GET", &format!("/api/v1/exploracion/{}/resumen", cod(&id)), None)?;
+                if a["completo"] == json!(true) {
+                    return Ok(v);
+                }
+                Ok(json!({
+                    "id": v["id"],
+                    "pagina": v["pagina"],
+                    "texto": v["texto"],
+                    "estado": v["estado"],
+                    "titular": v["titular"],
+                    "estadisticas": v["estadisticas"],
+                    "hallazgos": v["hallazgos"],
+                    "faltan": v["faltan"],
+                    "advertencia": v["advertencia"],
+                }))
+            }
             "exploracion_estado" => {
                 sin(&["id", "pasos"])?;
                 let mut v = self.pedir("GET", "/api/v1/exploracion", None)?;

@@ -16,7 +16,7 @@ tocando fuera o deslizándolo a la izquierda. No hay barra de pestañas.
 | SISTEMA | Temperatura de la CPU, cargas (1/5/15), memoria, disco, ventilador, tiempo encendido, consumo; gráficas de los últimos minutos (las junta la app mientras la pantalla está abierta); el radio y su escala de recuperación (caídas, reinicios USB, turnos suspendidos); sondas, turnos y los últimos avisos. `GET /api/v1/sistema`. |
 | GPS | Fix y tipo, lat/lon/alt, DOP, satélites a la vista/con señal/en uso por constelación, cielo polar, tabla de satélites (número, elevación, azimut, señal), PPS, módulo, firmware, tramas/s, errores, las últimas tramas NMEA y, sin fix, el diagnóstico en una frase. `GET /api/v1/gps`. |
 | DIAL | Sintonizador: frecuencia grande, regla que se arrastra para girar, botones de paso, teclear frecuencia (sintonizar o fijar), modo, silenciador, buscar, memorias (tocar una la sintoniza; guardar). |
-| AVIONES | Lista (indicativo, altitud, velocidad, distancia) y mapa. Al tocar uno: indicativo, ICAO, país, categoría, squawk (7500/7600/7700 en rojo), altitud mín/máx, velocidad, rumbo, vertical, distancia y marcación, primera/última vez, tramas, mapa con la traza y los enlaces a sitios de rastreo (los mismos que la web; se abren en Safari). |
+| AVIONES | Lista (indicativo, altitud, velocidad, distancia, cada cifra con su valor métrico: «31 000 ft · 9.4 km»; y la ruta corta «MEX → CUN» si el deck tiene la ficha) y mapa. Al tocar uno: indicativo, ICAO, país, categoría, squawk (7500/7600/7700 en rojo), altitud mín/máx, velocidad, rumbo, vertical, distancia y marcación, primera/última vez, tramas, mapa con la traza, la **ficha del vuelo** (ruta con aeropuertos, aerolínea, tipo, matrícula, operador y la foto si la fuente la da; de adsbdb.com, un tercero, vía el deck: si está apagada lo dice) y los enlaces a sitios de rastreo (los mismos que la web; se abren en Safari). La conversión de unidades es una sola función (`Unidades`, en DogmaKit). La app no consulta servicios externos: solo carga la foto (airport-data.com) al abrir el detalle. |
 | ALERTAS | ESCUCHAR ALERTA AHORA (a pedido) y los boletines con su transcripción automática y el WAV. |
 | AGENTE | Lanzar una exploración (con confirmación: gasta tu cuenta de Claude), parar, informes. La bitácora en vivo va en tarjetas: AGENTE (narración, letra grande), ORDEN con su RESPUESTA plegable (cerrada, tres líneas; abierta, el JSON con sangría), errores y negaciones de la guardia en rojo; la más nueva arriba y el texto se puede seleccionar. El informe se lee en Markdown renderizado (títulos, listas y cada fila de tabla como tarjeta). |
 | RDS | Solo aparece en el menú si la estación que suena manda RDS: nombre, tipo, texto, PI, calidad (dato del aire, como texto). |
@@ -98,6 +98,21 @@ Para revisar encimados con letra grande: `xcrun simctl ui booted content_size ex
 `… content_size large` para volver). Al lanzar con `simctl`, `SIMCTL_CHILD_DOGMA_PANTALLA=<sección>` (muro, dial,
 aviones, alertas, agente, sistema, gps, rds, conexion) abre esa sección, `SIMCTL_CHILD_DOGMA_MENU=1` abre el menú y
 `SIMCTL_CHILD_DOGMA_FIN=1` abre la sección desplazada hasta el final (solo en compilaciones Debug).
+
+AGENTE con escuchas para oír, sin radio: `cargo run --release --example exploracion_de_ensayo -- <carpeta>` arma
+una exploración inventada (narración en Markdown, una baliza de 70 cm que se oye y una voz con subtono en FRS que
+sale con candado) y `dogma-web --deck <carpeta>/deck --escuchas <carpeta>/escucha` la sirve. Con
+`SIMCTL_CHILD_DOGMA_OIR=1` cada escucha citada se pide al abrir (la pública suena; la privada muestra el candado) y
+`SIMCTL_CHILD_DOGMA_INFORME=1` abre el informe.
+
+La página de cada exploración (AGENTE → «Informes» → el botón de puntos al lado de cada una) es nativa: SwiftUI con
+Charts (línea de tiempo y mapa de frecuencias) y MapKit (aviones de la ventana), con los datos de
+`GET /api/v1/exploracion/<id>/resumen`. No es un `WKWebView` porque la app solo guarda la ficha de control y la página
+web pide la de lectura en una galleta, y así el audio pasa por el mismo reproductor (baja el audio en vivo). El
+ejemplo de ensayo trae además `<carpeta>/dogma.db` (contactos y aviones inventados, en el mar) y una exploración
+vieja (`20270110-120000`) a la que le faltan cosas: `dogma-web --base <carpeta>/dogma.db …`. Para capturas:
+`SIMCTL_CHILD_DOGMA_PAGINA=20270115-080000` la abre y `SIMCTL_CHILD_DOGMA_DESPLAZAR=tiempo|frecuencias|hallazgos|aviones`
+baja a esa parte (solo Debug).
 
 Las pruebas de integración (`IntegracionTests`) corren contra un `dogma-web` de verdad si se les da dónde y la
 ficha (en un archivo, no en la línea de órdenes):

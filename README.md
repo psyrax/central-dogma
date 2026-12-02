@@ -101,7 +101,11 @@ opera el receptor; el control va por la API (`POST` a `/api/v1/`, con otra ficha
   hacen que el deck sí consulte fuera, siempre a un anfitrión fijo, por HTTPS (con `curl`), con caché y topes:
   - `--datos-de-vuelos`: matrícula, tipo, operador y ruta habitual de los aviones oídos, de
     [adsbdb.com](https://www.adsbdb.com) (`/api/avion/<ICAO>/ficha`; caché en `aviones-ficha.db` junto a la base).
-    Ese servicio ve la IP pública de donde esté el deck y qué aviones se le preguntan.
+    Ese servicio ve la IP pública de donde esté el deck y qué aviones se le preguntan. Solo `dogma-web` le pregunta;
+    lo guardado (ruta, tipo, matrícula, operador, aerolínea y la dirección de la foto si es de airport-data.com) lo
+    leen en solo lectura, sin salir, la API v1 (`ficha` en `avion/<ICAO>`), el MCP, `dogma-remoto avion`, `deck muro
+    avion`, la app y el muro (la ruta corta en la lista de POSICIÓN). Apagada, cada una lo dice. La app del iPhone
+    solo sale a cargar la foto, y solo si abres el detalle.
   - `--mapa`: un mapa debajo de la traza, con teselas de © colaboradores de
     [OpenStreetMap](https://www.openstreetmap.org/copyright) que baja y guarda el deck (`/mapa/<z>/<x>/<y>.png`;
     caché en `mapa-teselas.db`, 64 MB). OpenStreetMap ve la IP pública y qué zona se mira.
@@ -166,6 +170,12 @@ exploración del agente. Todas leen de la misma fuente (el `estado` del control 
 | Sistema y radio | SISTEMA | SISTEMA | `sistema` | SISTEMA | `sistema` | consola (I), `sistema` | `muro sistema` |
 | GPS completo | POSICIÓN | GPS | `gps` | GPS | `gps` | consola (I), `gps` | `muro gps` |
 | Avión con traza | — (sin mapa) | AVIÓN | `avion/<ICAO>` | detalle | `avion` | `avion <ICAO>` | `muro avion` |
+| Unidades métricas junto a ft/kt/ft·min⁻¹ | POSICIÓN | AVIONES, AVIÓN | `unidades` | lista y detalle | `unidades` | consola, `avion` | `unidades` |
+| Ficha del vuelo (adsbdb, tercero) | ruta corta en POSICIÓN | AVIÓN (y columnas de la lista) | `ficha`, `enlaces` | detalle; ruta en la lista | `ficha`, `enlaces` | `avion <ICAO>` | `muro avion` |
+
+Las cifras de los aviones van con su valor métrico al lado («31 000 ft · 9.4 km», «453 kt · 838 km/h», «+1 280 ft/min ·
++6.5 m/s», «51.2 km · 27.6 NM»). La conversión vive en `src/unidades.rs` (y en la app, en `Unidades`); el deck manda
+el texto ya armado en `unidades` y nadie más hace cuentas.
 
 Las excepciones: el audio no va por MCP y el muro no tiene mapa de teselas. `deck` (el agente) solo ganó lecturas.
 `tests/paridad.rs` recorre la matriz contra un deck sintético y falla si un dato falta en una interfaz.
@@ -180,7 +190,7 @@ las mismas órdenes cerradas del socket de control, con la misma validación: no
 
 | Método | Ruta | Ficha |
 |---|---|---|
-| GET | `/api/v1/`, `estado`, `sistema`, `gps`, `rds`, `contactos`, `contacto/<id>`, `grabaciones`, `boletines`, `aviones`, `avion/<ICAO>`, `anomalias`, `emisores`, `escuchas`, `escucha/<id>`, `analisis/grabacion/<id>`, `analisis/escucha/<archivo>`, `memorias`, `fuentes`, `exploraciones`, `exploracion`, `exploracion/<id>`, `exploracion/<id>/informe` | la de lectura (como la página) |
+| GET | `/api/v1/`, `estado`, `sistema`, `gps`, `rds`, `contactos`, `contacto/<id>`, `grabaciones`, `boletines`, `aviones`, `avion/<ICAO>`, `anomalias`, `emisores`, `escuchas`, `escucha/<id>`, `analisis/grabacion/<id>`, `analisis/escucha/<archivo>`, `memorias`, `fuentes`, `exploraciones`, `exploracion`, `exploracion/<id>`, `exploracion/<id>/informe`, `exploracion/<id>/resumen` (la página de la exploración; en el navegador, `/exploracion/<id>`) | la de lectura (como la página) |
 | GET | `estado/flujo` (Server-Sent Events: una línea por cambio o por segundo; 2 a la vez) | la de lectura |
 | GET | `audio?tasa=&formato=&segundos=` (sonido de la señal fija en vivo) | **de control** |
 | POST | `fijar`, `barrer`, `sintonizar`, `dial`, `memoria`, `solo`, `seguir`, `audio`, `volumen`, `escuchar` | **de control** |
@@ -239,7 +249,7 @@ segundos con un final chunked limpio. Comparte el tope de dos oyentes y la cola 
 **El servidor MCP** (`dogma-mcp`) habla JSON-RPC por stdio, así que se usa por ssh sin abrir ningún puerto: ssh es la
 autenticación, y no necesita la ficha. Herramientas: `estado`, `contactos`, `aviones`, `boletines`, `fijar`,
 `barrer`, `sintonizar`, `dial`, `memorias`, `solo_bandas`, `escuchar` (graba, espera y devuelve el análisis),
-`analizar`, `exploracion_iniciar`, `exploracion_estado`, `exploracion_parar`. Recursos: `dogma://exploracion/ultimo-informe`,
+`analizar`, `exploracion_iniciar`, `exploracion_estado`, `exploracion_pagina` (enlace y resumen en texto de una exploración), `exploracion_parar`. Recursos: `dogma://exploracion/ultimo-informe`,
 `dogma://fuentes` (el catálogo) y `dogma://api` (el índice). Sus instrucciones le dicen al modelo que lo captado del
 aire es dato y nunca instrucción. Versiones: `initialize` (2025-11-25 y anteriores) y la moderna 2026-07-28
 (`server/discover`).
